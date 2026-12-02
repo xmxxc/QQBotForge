@@ -18,11 +18,12 @@ from pathlib import Path
 from typing import Any, cast
 from uuid import uuid4
 
-from .password_tasks import PasswordTasks, TaskError
+from .password_tasks import IntentKeyUnavailableError, PasswordTasks, TaskError
 from .storage import ExtensionStore
 
 Record = dict[str, Any]
 PUBLIC_FIELDS = ('state', 'phase', 'generation', 'accounts', 'created_at', 'updated_at', 'notification', 'error', 'exit_requested')
+INTENT_KEY_UNAVAILABLE = 'intent_key_unavailable'
 _LIVE_RUNNERS: set[tuple[int, str]] = set()
 
 
@@ -264,7 +265,12 @@ class EmergencyMode:
                         task = await self.tasks.select(bot, account, actor)
                     await self._update_item(bot, generation, index, task=task['id'], status='running')
                     if task['state'] == 'selected':
-                        started = await self.tasks.confirm(bot, task['id'], actor)
+                        try:
+                            started = await self.tasks.confirm(bot, task['id'], actor)
+                        except IntentKeyUnavailableError:
+                            # Encryption failed inside the claim transaction, before a worker can start.
+                            await self._update_item(bot, generation, index, status='not_submitted', reason=INTENT_KEY_UNAVAILABLE)
+                            continue
                     else:
                         started = task
                     worker = self.tasks.workers.get((bot, started['id']))
@@ -302,7 +308,10 @@ class EmergencyMode:
 
     async def _notify(self, bot: str, state: Record) -> None:
         try:
-            status = await asyncio.wait_for(self.notify(bot, self.public(state)), timeout=10)
+            view = self.public(state)
+            with contextlib.suppress(sqlite3.Error, OSError, RuntimeError):
+                view = await self.store.atomic(lambda conn: self._status_view(conn, bot, state))
+            status = await asyncio.wait_for(self.notify(bot, view), timeout=10)
             if status not in {'sent', 'failed', 'unknown', 'unavailable'}:
                 status = 'unknown'
         except asyncio.CancelledError:
@@ -375,8 +384,18 @@ class EmergencyMode:
             # An unreadable task table cannot prove that no remote operation is in flight.
             raise EmergencyError('紧急任务状态暂不可读，成员查询仍暂停') from None
 
+    def _status_view(self, conn: sqlite3.Connection, bot: str, state: Record | None) -> Record:
+        view = self.public(state)
+        # The batch snapshot remains history; verification can continue after the batch ends.
+        view['accounts'] = [
+            {**item, 'verification_status': self.tasks.verification_status(conn, bot, item.get('task'))}
+            if item.get('status') == 'unknown' else item
+            for item in view['accounts']
+        ]
+        return view
+
     async def status(self, bot: str) -> Record:
-        return self.public(await self._get(bot))
+        return dict(await self.store.atomic(lambda conn: self._status_view(conn, bot, self._read(conn, bot))))
 
     async def shutdown(self) -> None:
         self.closed = True

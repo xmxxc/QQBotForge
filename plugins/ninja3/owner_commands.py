@@ -151,14 +151,15 @@ def mention_target(event):
     return next(iter(targets)) if len(targets) == 1 else None
 
 
-def denials(snapshot, group, member):
-    return [
-        d
-        for d in snapshot['denies']
-        if d['group'] == group
-        and d['member'] == member
-        and d.get('function_scope', {'kind': 'function', 'id': d['function']}) == {'kind': 'function', 'id': service.FUNCTION}
-    ]
+def group_query_denial_scopes(denies, group, member):
+    local_count = sum(
+        bool(group and member)
+        and deny['group'] == group
+        and deny['member'] == member
+        and deny.get('function_scope', {'kind': 'function', 'id': deny['function']}) == {'kind': 'function', 'id': service.FUNCTION}
+        for deny in denies
+    )
+    return local_count > 0, local_count < len(denies)
 
 
 class OwnerCommands:
@@ -378,12 +379,18 @@ class OwnerCommands:
     async def allow(self, t):
         event, acl, member = t['event'], t['acl'], t['member']
         bot, group = event.appid, t.get('group', event.group_id)
-        if not denials(await acl.access_snapshot(bot, service.CONSUMER), group, member):
-            await self.plugin.reply(event, f'{t["who"]}不在 {t["where"]} 的忍3拒绝名单中')
+        decision = await acl.evaluate(bot, service.CONSUMER, service.FUNCTION, group, member, action='invoke')
+        local, broad = group_query_denial_scopes(decision.get('denies', []), group, member)
+        broad_hint = '该成员仍受宽范围拉黑限制，请在后台「授权管理」处理'
+        if not local:
+            await self.plugin.reply(event, broad_hint if broad else f'{t["who"]}不在 {t["where"]} 的忍3拒绝名单中')
             return
-        await acl.manage_access(bot, service.CONSUMER, 'allow', function=service.FUNCTION, group=group, member=member)
+        await acl.manage_access(
+            bot, service.CONSUMER, 'allow', function=service.FUNCTION, group=group, member=member, _expected_version=decision['version'],
+        )
         log.info(f'[{bot}] 解除拉黑 group={group} member={member}')
-        await self.plugin.reply(event, f'已解除 {t["who"]}在 {t["where"]} 的忍3拉黑')
+        summary = f'已解除 {t["who"]}在 {t["where"]} 的忍3拉黑'
+        await self.plugin.reply(event, f'{summary}；{broad_hint}' if broad else summary)
 
     async def explain(self, t):
         event, acl, member = t['event'], t['acl'], t['member']

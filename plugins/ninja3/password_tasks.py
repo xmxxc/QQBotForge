@@ -50,6 +50,10 @@ class TaskError(ValueError):
     """Only fixed, safe messages cross the application boundary."""
 
 
+class IntentKeyUnavailableError(TaskError):
+    """The local encryption key was unavailable before the task could start."""
+
+
 class SupersededError(TaskError):
     """This executor no longer owns the intent: released, cancelled, retried or completed."""
 
@@ -95,7 +99,7 @@ class IntentCipher:
 
     def seal(self, value: Record) -> str:
         if self._fernet is None:
-            raise TaskError('待用密码密钥不可用，改密未开始')
+            raise IntentKeyUnavailableError('待用密码密钥不可用，改密未开始')
         return self._fernet.encrypt(json.dumps(value, ensure_ascii=False).encode()).decode()
 
     def open(self, value: str) -> Record:
@@ -281,6 +285,36 @@ class PasswordTasks:
 
     async def get(self, bot: str, key: str) -> Record:
         return self._view(bot, await self.store.atomic(lambda conn: self._read(conn, bot, key)))
+
+    def _verification_busy(self, bot: str, key: str) -> bool:
+        job = (bot, key)
+        return job in self.workers or job in self.held or job in self.flushing
+
+    @staticmethod
+    def _awaits_verification(task: Record) -> bool:
+        return bool(task['active'] and task['state'] == 'paused' and task['remote'] == RemoteStatus.UNKNOWN)
+
+    def verification_status(self, conn: sqlite3.Connection, bot: str, key: str | None) -> str:
+        """Current owner guidance for a task whose batch recorded an unknown result."""
+        if not key:
+            return 'unavailable'
+        try:
+            task = self._read(conn, bot, key)
+        except TaskError:
+            return 'unavailable'
+        if task['remote'] == RemoteStatus.VERIFIED_SUCCESS:
+            return 'verified' if task['local'] == 'committed' else 'verified_pending_save'
+        if task['state'] == 'verifying' or self._verification_busy(bot, key):
+            return 'in_progress'
+        if self.closed or not self._awaits_verification(task):
+            return 'unavailable'
+        if task.get('verification_attempts', 0) >= MAX_VERIFICATION_ATTEMPTS:
+            return 'exhausted'
+        try:
+            self._verification_input(bot, task)
+        except TaskError:
+            return 'key_unavailable'
+        return 'available'
 
     async def select(self, bot: str, account: str, actor: str) -> Record:
         if not account or self.closed:
@@ -525,26 +559,33 @@ class PasswordTasks:
                 finalizer.cancel()
             await asyncio.gather(finalizer, return_exceptions=True)
 
-    async def _claim_verification(self, bot: str, key: str, runner: str) -> Record:
-        def claim(conn: sqlite3.Connection) -> Record:
-            task = self._read(conn, bot, key)
-            if (
-                not task['active']
-                or task['state'] != 'paused'
-                or task['remote'] != RemoteStatus.UNKNOWN
-                or task.get('verification_attempts', 0) >= MAX_VERIFICATION_ATTEMPTS
-            ):
-                raise SupersededError('未知结果核验条件已变化')
-            task.update(
-                state='verifying',
-                runner=runner,
-                verification='running',
-                verification_attempts=task.get('verification_attempts', 0) + 1,
-            )
-            self._save(conn, bot, task)
-            return task
+    def _verification_input(self, bot: str, task: Record) -> VerifyInput:
+        try:
+            intent = self._intent(bot, task)
+            return VerifyInput(intent['login'], intent['area'], intent['new_password'])
+        except (TaskError, KeyError):
+            raise TaskError('待用密码无法恢复，请恢复同一密钥及读取权限并重载忍3插件，账号保持暂停') from None
 
-        return dict(await self.store.atomic(claim))
+    def _mark_verifying(self, conn: sqlite3.Connection, bot: str, task: Record, runner: str) -> VerifyInput:
+        # Open the matching intent before charging an attempt. Persist the claim before any remote call.
+        values = self._verification_input(bot, task)
+        task.update(
+            state='verifying',
+            runner=runner,
+            verification='running',
+            verification_attempts=task.get('verification_attempts', 0) + 1,
+        )
+        self._save(conn, bot, task)
+        return values
+
+    async def _claim_verification(self, bot: str, key: str, runner: str) -> VerifyInput:
+        def claim(conn: sqlite3.Connection) -> VerifyInput:
+            task = self._read(conn, bot, key)
+            if self.closed or not self._awaits_verification(task) or task.get('verification_attempts', 0) >= MAX_VERIFICATION_ATTEMPTS:
+                raise SupersededError('未知结果核验条件已变化')
+            return self._mark_verifying(conn, bot, task, runner)
+
+        return await self.store.atomic(claim)
 
     async def _call_verifier(self, values: VerifyInput) -> VerifyResult:
         """Run a verifier in a detachable task so unload cannot await a hostile transport."""
@@ -561,11 +602,10 @@ class PasswordTasks:
             verifier.add_done_callback(consume)
             raise
 
-    async def _verify_unknown(self, bot: str, key: str, runner: str, task: Record) -> None:
+    async def _verify_unknown(self, bot: str, key: str, runner: str, values: VerifyInput) -> None:
         """Verify the same sealed intent; a failed check never proves the password unchanged."""
         try:
-            intent = self._intent(bot, task)
-            result = await self._call_verifier(VerifyInput(intent['login'], intent['area'], intent['new_password']))
+            result = await self._call_verifier(values)
             if result.verified:
                 changes = dict(
                     state='paused',
@@ -597,8 +637,8 @@ class PasswordTasks:
     async def _verify_run(self, bot: str, key: str) -> None:
         runner = uuid4().hex
         try:
-            task = await self._claim_verification(bot, key, runner)
-            await self._verify_unknown(bot, key, runner, task)
+            values = await self._claim_verification(bot, key, runner)
+            await self._verify_unknown(bot, key, runner, values)
         except asyncio.CancelledError:
             return
         except SupersededError:
@@ -620,35 +660,26 @@ class PasswordTasks:
         verification_guard = False
         if result is not None and result.remote_status == RemoteStatus.UNKNOWN:
             try:
-                task = await self.store.atomic(lambda conn: self._read(conn, bot, key))
-
                 # The submit marker is already durable.  Move this same executor into
                 # verification before logging a result, so a release/retry/restart can
                 # supersede it without a late login or write.
-                def mark_verifying(conn: sqlite3.Connection) -> Record:
+                def claim_automatic_verification(conn: sqlite3.Connection) -> VerifyInput | None:
                     current = self._read(conn, bot, key)
                     if current.get('runner') != runner or not current['active'] or current['state'] != 'submitting':
                         raise SupersededError('未知结果核验条件已变化')
                     if current['cancel_requested'] or self.closed:
                         current.update(state='paused', verification='skipped')
                         self._save(conn, bot, current)
-                        return current
+                        return None
                     if current.get('verification_attempts', 0) >= MAX_VERIFICATION_ATTEMPTS:
                         raise SupersededError('未知结果核验次数已达上限')
-                    current.update(
-                        state='verifying',
-                        verification='running',
-                        verification_attempts=current.get('verification_attempts', 0) + 1,
-                    )
-                    self._save(conn, bot, current)
-                    return current
+                    return self._mark_verifying(conn, bot, current, runner)
 
-                task = await self.store.atomic(mark_verifying)
+                values = await self.store.atomic(claim_automatic_verification)
                 try:
-                    if task['state'] == 'verifying':
+                    if values is not None:
                         verification_guard = True
-                        intent = self._intent(bot, task)
-                        verified = await self._call_verifier(VerifyInput(intent['login'], intent['area'], intent['new_password']))
+                        verified = await self._call_verifier(values)
                         if verified.verified:
                             result = ChangeResult(Stage.VERIFY, RemoteStatus.VERIFIED_SUCCESS, verified.error_code)
                             failure = ''
@@ -660,9 +691,8 @@ class PasswordTasks:
                     result = ChangeResult(result.stage, RemoteStatus.UNKNOWN, result.error_code)
             except SupersededError:
                 return
-            except (sqlite3.Error, OSError):
-                # If the verification claim cannot be read, keep the original unknown
-                # marker; never convert a storage failure into a new remote attempt.
+            except (TaskError, sqlite3.Error, OSError):
+                # Keep the original unknown result when the local verification claim fails.
                 pass
         if result is not None:
             changes = dict(
@@ -801,13 +831,18 @@ class PasswordTasks:
         """Run one explicit owner-requested verification attempt for an unknown result."""
         if self.closed:
             raise TaskError('改密执行器已停止')
-        if (bot, key) in self.workers or (bot, key) in self.held or (bot, key) in self.flushing:
+        if self._verification_busy(bot, key):
             raise TaskError('任务正在处理中，请稍后再核验')
         task = await self.store.atomic(lambda conn: self._read(conn, bot, key))
-        if task['remote'] != RemoteStatus.UNKNOWN or task['state'] != 'paused' or not task['active']:
+        if self.closed:
+            raise TaskError('改密执行器已停止')
+        if self._verification_busy(bot, key):
+            raise TaskError('任务正在处理中，请稍后再核验')
+        if not self._awaits_verification(task):
             raise TaskError('仅未知结果任务可以核验')
         if task.get('verification_attempts', 0) >= MAX_VERIFICATION_ATTEMPTS:
             raise TaskError('未知结果核验次数已达上限，请在后台人工核对')
+        self._verification_input(bot, task)
         self._start_verification(bot, key)
         return await self.get(bot, key)
 

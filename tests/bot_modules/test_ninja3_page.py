@@ -3,15 +3,24 @@
 import asyncio
 import os
 import shutil
+from functools import partial
 from html.parser import HTMLParser
 from pathlib import Path
 
+import httpx
 import pytest
 from account_host import account_host as account_host  # noqa: F401
+from cryptography.fernet import Fernet
 from test_access_control import access_host as access_host  # noqa: F401
 from test_ninja3 import ninja as ninja  # noqa: F401
+from test_ninja3_emergency import private_messages, wait_emergency
+from test_ninja3_password_tasks import FakeCenter, task_info
+from test_ninja3_password_tasks import changing as changing  # noqa: F401
+from test_ninja3_password_tasks import forbid_game_network as forbid_game_network  # noqa: F401
 from test_owner_menu import menu as menu  # noqa: F401
 from test_owner_menu import press, rotation_accounts
+
+from plugins.ninja3.password_protocol import verify_password
 
 PAGE = Path(__file__).absolute().parents[2] / 'plugins/ninja3/page.html'
 # Named form controls override these HTMLFormElement members ([LegacyOverrideBuiltIns]).
@@ -53,6 +62,127 @@ def chrome():
         pytest.skip('未找到 Chrome／Chromium，浏览器页面回归未运行')
     pytest.importorskip('playwright.async_api', reason='未安装 playwright，浏览器页面回归未运行')
     return path
+
+
+@pytest.mark.parametrize('verified', [True, False], ids=['verified', 'exhausted'])
+async def test_owner_can_verify_from_the_real_emergency_page_after_key_recovery(changing, monkeypatch, verified):
+    executable = chrome()
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+    from playwright.async_api import async_playwright, expect
+
+    from core.base.config import cfg
+    from web import auth
+    from web.api import get_routes
+
+    host = changing
+    host.center.change_result = httpx.ReadTimeout('synthetic-response-detail')
+    original_key = host.key_file.read_bytes()
+    monkeypatch.setenv('NINJA3_INTENT_KEY_FILE', str(host.key_file))
+    change = host.tasks.protocol
+    verification_center = FakeCenter()
+    matching_identity = verification_center.identity
+    verification_center.identity = {}
+    verifier = partial(verify_password, transport=httpx.MockTransport(verification_center.handle))
+
+    async def reload_key(key):
+        host.key_file.write_bytes(key)
+        await host.plugins.reload('ninja3')
+        host.tasks = host.ninja().password_tasks
+        host.tasks.protocol = change
+        host.tasks.verifier = verifier
+
+    host.tasks.verifier = verifier
+    await host.event('忍3紧急模式', user='owner-a', group='group-a')
+    await wait_emergency(host)
+    receipt = (await private_messages(host))[-1]
+    assert (await host.ninja_api('GET', 'emergency', authenticated=False))[0] == 401
+    bots = [{**bot, 'secret': 'fake-web-test-secret'} for bot in cfg.get_bot_configs()]
+    monkeypatch.setattr(cfg, 'get_bot_configs', lambda: bots)
+    app = web.Application()
+    app.add_routes(get_routes())
+    async with TestServer(app, host='127.0.0.1') as server, async_playwright() as playwright:
+        base = str(server.make_url('/'))
+        url = str(server.make_url('/api/web-pages/ninja3'))
+        browser = await playwright.chromium.launch(executable_path=executable, headless=True)
+        try:
+            context = await browser.new_context()
+            page = await context.new_page()
+            assert (await page.goto(url)).status == 401
+            await context.add_cookies([{'name': auth.SESSION_COOKIE, 'value': 'group-test', 'url': base}])
+            assert (await page.goto(url)).status == 200
+            heading = page.get_by_role('heading', name='紧急改密记录')
+            await expect(heading).to_be_visible()
+            assert (await heading.inner_text()) in receipt
+            await page.select_option('#bot', 'bot-a')
+            row = page.locator('#emergency-rows li', has_text='账号A')
+            command = row.locator('code')
+            await expect(command).to_contain_text('忍3核验 ')
+            qq_command = await command.inner_text()
+            assert qq_command.split()[1] not in receipt
+
+            await page.select_option('#bot', 'bot-b')
+            await expect(command).to_have_count(0)
+            await expect(page.locator('#emergency-status')).to_have_text('暂无紧急改密记录')
+            await page.select_option('#bot', 'bot-a')
+            await expect(command).to_have_text(qq_command)
+            task = {'id': qq_command.split()[1]}
+            before = await task_info(host, task)
+            assert before['verification_attempts'] == 1
+            assert len(verification_center.requests) == 3
+            change_requests = len(host.center.requests)
+
+            await reload_key(Fernet.generate_key())
+            await page.get_by_role('button', name='重新加载').click()
+            await expect(row).to_contain_text('待既有密钥恢复后核验')
+            await expect(command).to_have_count(0)
+            await host.event('忍3紧急状态', user='owner-a')
+            receipt = (await private_messages(host))[-1]
+            assert '待密钥恢复 1' in receipt and '恢复同一密钥' in receipt and '当前可核验' not in receipt
+            assert task['id'] not in receipt
+
+            await host.event(qq_command, user='owner-a')
+            await host.finished()
+            hint = '待用密码无法恢复，请恢复同一密钥及读取权限并重载忍3插件，账号保持暂停'
+            assert (await private_messages(host))[-1] == hint
+            status, response = await host.action(task, 'verify')
+            assert status == 422 and response['error'] == hint
+            await host.finished()
+            after = await task_info(host, task)
+            assert after == before
+            assert host.tasks.is_paused('bot-a', host.account['id'])
+            assert len(verification_center.requests) == 3
+            assert len(host.center.requests) == change_requests
+
+            await reload_key(original_key)
+            await page.get_by_role('button', name='重新加载').click()
+            await expect(command).to_have_text(qq_command)
+            if verified:
+                verification_center.identity = matching_identity
+            verification_center.block_path = '/env.js'
+            await host.event(qq_command, user='owner-a')
+            try:
+                await asyncio.wait_for(verification_center.entered.wait(), timeout=5)
+                status, response = await host.action(task, 'verify')
+                assert status == 422 and response['error'] == '任务正在处理中，请稍后再核验'
+            finally:
+                verification_center.release.set()
+            await host.finished()
+            await page.get_by_role('button', name='重新加载').click()
+            await expect(row).to_contain_text('已核验成功' if verified else '核验次数已用完，请人工核对')
+            await expect(command).to_have_count(0)
+            after = await task_info(host, task)
+            assert after['verification_attempts'] == 2
+            assert host.tasks.is_paused('bot-a', host.account['id']) is not verified
+            if not verified:
+                await host.event(qq_command, user='owner-a')
+                assert '核验次数已达上限' in (await private_messages(host))[-1]
+                assert (await task_info(host, task))['verification_attempts'] == 2
+            assert len(verification_center.requests) == 6
+            assert len(host.center.requests) == change_requests
+            assert host.center.changes == 1
+        finally:
+            await browser.close()
 
 
 @pytest.mark.parametrize('first_response', ['lost', 'gateway_error', 'incomplete', 'validation_error'])
