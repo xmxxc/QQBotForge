@@ -81,7 +81,11 @@ class OwnerMenu:
             line = []
             for label, action in row:
                 actions.append(action)
-                line.append({'text': label[:40], 'type': 1, 'data': f'om:{token}:{len(actions)-1}', 'list': [owner]})
+                button = {'text': label[:40], 'type': 1, 'data': f'om:{token}:{len(actions)-1}'}
+                # C2C uses the conversation default. The stored card binds the initiating owner.
+                if channel:
+                    button['list'] = [owner]
+                line.append(button)
             buttons.append(line)
         session = dict(schema=1, bot=bot, owner=owner, channel=channel, group=group,
                        created=now, actions=actions, stamp=stamp)
@@ -214,7 +218,10 @@ class OwnerMenu:
             await self.show(event, group, '继续管理', [[('返回', ('home',) if group else ('groups', 0)), ('打开新菜单', ('open',))]])
 
     async def unavailable(self, event, reason):
-        await self.reply(event, reason, buttons=[[{'text': '打开新菜单', 'type': 1, 'data': 'om:open', 'list': [event.raw_user_id]}]])
+        button = {'text': '打开新菜单', 'type': 1, 'data': 'om:open'}
+        if event.group_id:
+            button['list'] = [event.raw_user_id]
+        await self.reply(event, reason, buttons=[[button]])
 
     async def remember_confirmations(self, event, group, action, before):
         for token in set(self.confirmations.pending) - before:

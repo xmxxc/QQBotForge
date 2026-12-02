@@ -9,6 +9,8 @@ from test_ninja3 import ninja as ninja  # noqa: F401
 from test_ninja3_password_tasks import changing as changing  # noqa: F401
 from test_ninja3_password_tasks import forbid_game_network as forbid_game_network  # noqa: F401
 
+from core.message.keyboard import build_keyboard
+
 ROOT = Path(__file__).absolute().parents[2]
 
 
@@ -27,16 +29,24 @@ def button(h, text):
     return next(b['data'] for row in h.sender.keyboards[-1] for b in row if b['text'] == text)
 
 
+def assert_button_permissions(buttons, expected):
+    rows = build_keyboard(buttons, 'bot-a')['content']['rows']
+    permissions = [button['action']['permission'] for row in rows for button in row['buttons']]
+    assert permissions and all(permission == expected for permission in permissions)
+
+
 @pytest.mark.parametrize('entry', ['主人菜单', '主人命令'])
 async def test_entry_and_actor_channel(menu, entry):
     h = menu
     assert await h.say(entry, user='MEMBERA') == ['仅主人可用']
     assert '群状态' in str(await h.say(entry, user='owner-a'))
+    assert_button_permissions(h.sender.keyboards[-1], {'type': 0, 'specify_user_ids': ['owner-a']})
     data = button(h, '群状态')
     await h.click(data, user='MEMBERA', group='group-a')
     assert h.texts() == ['仅主人可用']
     await h.event(entry, user='owner-a')
     assert '请选择群' in str(h.texts())
+    assert_button_permissions(h.sender.keyboards[-1], {'type': 2})
 
 
 async def press(h, label, *, group='group-a', user='owner-a'):
@@ -130,6 +140,7 @@ async def test_group_lists_private_delivery_and_safe_fallback(menu, monkeypatch,
     if result is not None:
         assert captured and captured[0][0] == 'owner-a'
         assert all(len(row) <= 5 for row in captured[0][2])
+        assert_button_permissions(captured[0][2], {'type': 2})
         if result[0]:
             h.sender.keyboards.append(captured[0][2])
             if any(b['text'] == '下一页' for row in captured[0][2] for b in row):
@@ -150,6 +161,7 @@ async def test_private_business_group_authorization_and_confirmation(menu):
     await press(h, '成员列表', group='')
     await press(h, '拉黑', group='')
     data = button(h, '确认')
+    assert_button_permissions(h.sender.keyboards[-1], {'type': 2})
     assert data.startswith('omc:')
     await h.click(data, user='MEMBERA')
     assert h.texts() == ['仅主人可用']
@@ -159,6 +171,38 @@ async def test_private_business_group_authorization_and_confirmation(menu):
     await h.click(data, user='owner-a')
     assert '拒绝名单' in str(h.texts())
     assert len((await h.access.access_snapshot('bot-a', 'ninja3'))['denies']) == 1
+
+
+async def test_private_pushed_unblock_button_requires_initiating_owner(menu, monkeypatch):
+    from core.base.config import cfg
+
+    h = menu
+    await members(h, 1)
+    await h.access.manage_access('bot-a', 'ninja3', 'deny', function='query', group='group-a', member='member-0')
+    await h.event('主人菜单', user='owner-a')
+    h.texts()
+
+    async def send(address, content, *, buttons, send_check):
+        assert address == 'owner-a' and send_check()
+        h.sender.keyboards.append(buttons)
+        return True, {'id': 'fake-private-card'}, {}
+
+    monkeypatch.setattr(h.sender, 'send_to_user', send)
+    monkeypatch.setitem(cfg.get_bot_config('bot-a'), 'owner_ids', ['owner-a', 'owner-c'])
+    await h.say('主人菜单', user='owner-a')
+    await press(h, '授权')
+    assert '已私聊发送' in str(await press(h, '拉黑列表'))
+    assert_button_permissions(h.sender.keyboards[-1], {'type': 2})
+    unblock = button(h, '解除')
+
+    await h.click(unblock, user='owner-c')
+    assert '不匹配' in str(h.texts())
+    assert_button_permissions(h.sender.keyboards[-1], {'type': 2})
+    assert len((await h.access.access_snapshot('bot-a', 'ninja3'))['denies']) == 1
+
+    await h.click(unblock, user='owner-a')
+    assert '已解除' in str(h.texts())
+    assert not (await h.access.access_snapshot('bot-a', 'ninja3'))['denies']
 
 
 async def test_pagination_state_change_resets_first_page(menu):

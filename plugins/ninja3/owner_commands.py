@@ -74,11 +74,12 @@ class Confirmations:
             'state': state,
             'run': run,
         }
-        # The platform shows the buttons to the owner only; clicks are still rechecked below.
+        # The group allowlist is a UI restriction. Every click is authenticated below.
+        permission = {'list': [event.raw_user_id]} if event.group_id else {}
         buttons = [
             [
-                {'text': '确认', 'type': 1, 'data': f'{self.prefix}:ok:{token}', 'list': [event.raw_user_id]},
-                {'text': '取消', 'type': 1, 'data': f'{self.prefix}:no:{token}', 'list': [event.raw_user_id]},
+                {'text': '确认', 'type': 1, 'data': f'{self.prefix}:ok:{token}', **permission},
+                {'text': '取消', 'type': 1, 'data': f'{self.prefix}:no:{token}', **permission},
             ]
         ]
         markdown = cfg.get_bot_setting(event.appid, 'message.use_markdown', True)
