@@ -73,7 +73,7 @@ def test_new_upstream_commit_opens_cross_fork_pr():
     assert result == {'pr_number': 42, 'upstream_sha': UPSTREAM_SHA, 'base_sha': BASE_SHA, 'conflict': 'false'}
     post = next(body for method, _, body in calls if method == 'POST')
     assert post['head'] == 'ElainaCore:main'
-    assert post['head_repo'] == 'ElainaBot_v2'
+    assert post['head_repo'] == 'ElainaCore/ElainaBot_v2'
     assert post['base'] == 'main'
     assert 'Refs #100' in post['body']
     assert all('/git/refs' not in path for _, path, _ in calls)

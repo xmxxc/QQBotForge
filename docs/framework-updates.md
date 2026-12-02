@@ -62,7 +62,7 @@ Windows 没有等价的继承式文件锁交接；检查、更新到最新、指
 
 ## 上游同步
 
-`sync-upstream.yml` 每周一 05:23 UTC 检查 ElainaCore/ElainaBot_v2 main。先固定上游提交，与本仓库 main 比较。无新提交即结束。优先复用已打开的同步 PR，否则用 `ElainaCore:main` 和 `head_repo=ElainaBot_v2` 提议上游 PR。
+`sync-upstream.yml` 每周一 05:23 UTC 检查 ElainaCore/ElainaBot_v2 main。先固定上游提交，与本仓库 main 比较。无新提交即结束。优先复用已打开的同步 PR，否则用 `ElainaCore:main` 和 `head_repo=ElainaCore/ElainaBot_v2` 提议上游 PR。
 
 遇到 HTTP 422 时，工作流重查是否已有人创建 PR。维护者也可事先准备本仓库的 `sync/upstream-<上游完整 SHA>` 分支，工作流仅在该分支指向相同上游提交时用它提议 PR。失败日志记录 API 操作、状态和允许显示的验证字段。遇到合并冲突，由维护者另建解决冲突的 PR，并验证该候选。所有同步 PR 都由主人审查后决定是否合并。
 

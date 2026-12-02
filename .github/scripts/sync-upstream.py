@@ -126,7 +126,7 @@ def propose(api, run_url):
         return describe_pr(api, pr, REPOSITORY, mirror_ref, base_sha, upstream_sha)
 
     try:
-        pr = create_pr(api, run_url, UPSTREAM_HEAD, 'ElainaBot_v2')
+        pr = create_pr(api, run_url, UPSTREAM_HEAD, UPSTREAM)
     except ApiError as error:
         if error.status != 422:
             raise
