@@ -18,7 +18,7 @@ from test_access_control import access_host as access_host  # noqa: F401
 from test_ninja3 import grant
 from test_ninja3 import ninja as ninja  # noqa: F401
 
-from plugins.ninja3.password_protocol import ErrorCode, VerifyResult, change_password
+from plugins.ninja3.password_protocol import ErrorCode, VerifyResult, change_password, verify_password
 from plugins.ninja3.password_tasks import IntentCipher, PasswordTasks, random_password
 from plugins.ninja3.storage import ExtensionStore
 
@@ -689,6 +689,27 @@ async def test_unknown_result_is_verified_once_with_the_same_new_password(changi
     assert host.center.changes == 1 and not host.tasks.is_paused('bot-a', host.account['id'])
 
 
+async def test_automatic_verification_does_not_charge_when_the_intent_cannot_be_opened(changing):
+    host = changing
+    host.center.block_path = CHANGE
+    host.center.change_result = httpx.ReadTimeout('fake-uncertain')
+    verification_center = FakeCenter()
+    host.tasks.verifier = functools.partial(verify_password, transport=httpx.MockTransport(verification_center.handle))
+
+    task = await host.select()
+    assert (await host.action(task))[0] == 200
+    await asyncio.wait_for(host.center.entered.wait(), timeout=5)
+    host.key_file.write_bytes(Fernet.generate_key())
+    host.tasks.cipher = type(host.tasks.cipher)(str(host.key_file))
+    host.center.release.set()
+    await host.finished()
+
+    result = await task_info(host, task)
+    assert (result['state'], result['remote'], result['verification_attempts']) == ('paused', 'unknown', 0)
+    assert host.tasks.is_paused('bot-a', host.account['id'])
+    assert host.center.changes == 1 and len(verification_center.requests) == 0
+
+
 async def test_failed_unknown_verification_stays_paused_and_explicit_retry_is_bounded(changing):
     host = changing
     results = [VerifyResult(False, ErrorCode.IDENTITY), VerifyResult(False, ErrorCode.TIMEOUT)]
@@ -728,6 +749,7 @@ async def test_restart_normalizes_interrupted_verification_and_owner_retry_stays
         host.tasks._save(conn, 'bot-a', row)
 
     await host.tasks.store.atomic(interrupt)
+    monkeypatch.setenv('NINJA3_INTENT_KEY_FILE', str(host.key_file))
     await host.plugins.reload('ninja3')
     restarted = host.ninja().password_tasks
     host.tasks = restarted
