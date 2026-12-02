@@ -17,13 +17,23 @@
   <label>延时分钟数<input id="rotation-delay" type="number" min="1" max="525600" step="1" required></label>
   <p>每次确认发出密码后重新计时。定时任务遇到这段等待时间，会在到期时合并改密。</p>
   <p id="rotation-pending"></p>
-  <button>保存改密设置</button><button type="button" id="rotation-close">关闭</button>
+  <button id="rotation-save">保存改密设置</button><button type="button" id="rotation-close">关闭</button>
 </form>
 <h2>授权一致性</h2><p>插件开放范围与“授权管理”同时通过才可查询；不一致时保持限制。下面列出被授权管理限制的群或账号，再次保存对应群或账号即可同步。</p><pre id="acl-status"></pre><h3>授权同步记录</h3><pre id="operations"></pre>
 <h2>未授权查询通知</h2><p>同一 Bot、群、成员十分钟内只通知一次；未送达的通知保留在这里，可重试。重试不会授权或发送账密。</p><div id="notices"></div>
 <script>
 const $=id=>document.getElementById(id);
-async function api(method,path,data,bot=$('bot').value){if(!bot)throw Error('请先选择 Bot');let r=await fetch('/api/ext/ninja3/'+path+'?'+new URLSearchParams({bot}),{method,credentials:'same-origin',headers:{'Content-Type':'application/json'},body:data?JSON.stringify(data):undefined});let v=await r.json();if(!r.ok)throw Error(v.error||'操作失败');if(v.names&&bot===$('bot').value)for(const k of ['groups','members'])Object.assign(names[k],v.names[k]);return v.data;}
+async function api(method,path,data,bot=$('bot').value){
+  if(!bot)throw Error('请先选择 Bot');
+  const r=await fetch('/api/ext/ninja3/'+path+'?'+new URLSearchParams({bot}),{method,credentials:'same-origin',headers:{'Content-Type':'application/json'},body:data?JSON.stringify(data):undefined});
+  const v=await r.json();
+  if(!r.ok){
+    const rejected=r.status>=400&&r.status<500&&v?.success===false;
+    throw Object.assign(Error(v?.error||'操作失败'),{rejected});
+  }
+  if(v.names&&bot===$('bot').value)for(const k of ['groups','members'])Object.assign(names[k],v.names[k]);
+  return v.data;
+}
 // Display names only; native IDs stay the identities, shown in the tooltip and the expandable detail for copying.
 let names={groups:{},members:{}};
 const gname=id=>names.groups[id]||id;
@@ -32,38 +42,72 @@ function status(v){$('status').textContent=v;}
 function cell(row,v){let c=document.createElement('td');c.textContent=v;row.append(c);return c;}
 function button(parent,label,fn){let b=document.createElement('button');b.textContent=label;b.onclick=()=>Promise.resolve(fn()).catch(e=>status(e.message));parent.append(b);}
 function reset(){$('account').reset();$('id').value='';}
-let rotationSelection;
+const rotationFields=Object.entries({
+  cron_enabled:['rotation-cron-enabled','checked'],
+  cron:['rotation-cron','value'],
+  timezone:['rotation-timezone','value'],
+  after_query_enabled:['rotation-query-enabled','checked'],
+  delay_minutes:['rotation-delay','value']
+});
+let rotationSelection,rotationSaving=false;
 function resetRotation(){rotationSelection=null;$('rotation-form').hidden=true;}
-function showRotation(data){
-  $('rotation-cron-enabled').checked=data.cron_enabled;
-  $('rotation-cron').value=data.cron;
-  $('rotation-timezone').value=data.timezone;
-  $('rotation-query-enabled').checked=data.after_query_enabled;
-  $('rotation-delay').value=data.delay_minutes;
+function showRotation(selection,data,submitted){
+  selection.settings=data;
+  let edited=false;
+  for(const [key,[id,property]] of rotationFields){
+    const control=$(id);
+    if(submitted&&control[property]!==submitted[key]){
+      edited=true;
+      continue;
+    }
+    control[property]=data[key];
+  }
   $('rotation-pending').textContent=data.pending_at?'密码使用窗口截至 '+new Date(data.pending_at*1000).toLocaleString()+'（本地时间）':'';
   $('rotation-form').hidden=false;
+  return edited;
 }
 async function editRotation(account){
+  if(rotationSaving){status('正在保存改密设置，请稍候');return;}
   const selection={bot:$('bot').value,path:'accounts/'+encodeURIComponent(account.id)+'/rotation'};
   rotationSelection=selection;
   $('rotation-form').hidden=true;
   const data=await api('GET',selection.path,undefined,selection.bot);
   if(rotationSelection!==selection)return;
   $('rotation-title').textContent=account.name+' · 自动改密';
-  showRotation(data);
+  showRotation(selection,data);
 }
 $('rotation-close').onclick=resetRotation;
 $('rotation-form').onsubmit=async event=>{
   event.preventDefault();
   const selection=rotationSelection;
-  if(!selection)return;
-  const data={cron_enabled:$('rotation-cron-enabled').checked,cron:$('rotation-cron').value.trim(),timezone:$('rotation-timezone').value.trim(),after_query_enabled:$('rotation-query-enabled').checked,delay_minutes:$('rotation-delay').valueAsNumber};
+  if(rotationSaving||!selection?.settings)return;
+  const submitted=Object.fromEntries(rotationFields.map(([key,[id,property]])=>[key,$(id)[property]]));
+  const data={...submitted,cron:submitted.cron.trim(),timezone:submitted.timezone.trim(),delay_minutes:$('rotation-delay').valueAsNumber};
+  const changes=Object.fromEntries(Object.entries(data).filter(([key,value])=>value!==selection.settings[key]));
+  if(!Object.keys(changes).length){status('设置没有改动');return;}
+  const save=$('rotation-save');
+  rotationSaving=true;
+  save.disabled=true;
+  save.textContent='保存中…';
   try{
-    const saved=await api('PATCH',selection.path,data,selection.bot);
+    const saved=await api('PATCH',selection.path,changes,selection.bot);
     if(rotationSelection!==selection)return;
-    showRotation(saved);
-    status('自动改密设置已保存');
-  }catch(error){if(rotationSelection===selection)status(error.message);}
+    if(!saved||rotationFields.some(([key])=>!Object.hasOwn(saved,key)))throw Error('未收到完整的改密设置');
+    const edited=showRotation(selection,saved,submitted);
+    status(edited?'本次设置已保存，表单还有未保存的修改':'自动改密设置已保存');
+  }catch(error){
+    if(rotationSelection!==selection)return;
+    if(!error.rejected){
+      // The write may have committed. Treat only the submitted fields as unknown until the next save.
+      for(const key of Object.keys(changes))delete selection.settings[key];
+    }
+    status(error.rejected?error.message:`无法确认是否已保存（${error.message}）。请再次点击保存。`);
+  }
+  finally{
+    rotationSaving=false;
+    save.disabled=false;
+    save.textContent='保存改密设置';
+  }
 };
 let latest=0;
 async function refreshEmergency(bot,current){

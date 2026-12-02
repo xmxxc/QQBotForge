@@ -6,6 +6,7 @@ import os
 import sqlite3
 import threading
 from pathlib import Path
+from uuid import uuid4
 
 CREDENTIALS = ('login', 'password')
 ROTATION_COLLECTION = 'password_rotation'
@@ -93,18 +94,23 @@ class ExtensionStore:
 
         Same rows as ``all`` (no second copy to keep in sync); a missing field reads as None.
         """
+        projection = self._projection(fields)
+        return await self._execute(f'SELECT {projection} FROM extension_records WHERE bot=? AND collection=? ORDER BY rowid', (bot, collection), True)
+
+    @staticmethod
+    def _projection(fields):
         if not fields or not all(isinstance(f, str) and f.isidentifier() for f in fields):
             raise ValueError('投影字段无效')
         columns = ', '.join(f"'{f}', payload -> '$.{f}'" for f in fields)
-        return await self._execute(f'SELECT json_object({columns}) FROM extension_records WHERE bot=? AND collection=? ORDER BY rowid', (bot, collection), True)
+        return f'json_object({columns})'
 
     async def get(self, bot, collection, key):
         rows = await self._execute('SELECT payload FROM extension_records WHERE bot=? AND collection=? AND id=?', (bot, collection, key), True)
         return rows[0] if rows else None
 
-    @staticmethod
-    def _account_row(conn, bot, account):
-        row = conn.execute('SELECT payload FROM extension_records WHERE bot=? AND collection=? AND id=?', (bot, 'accounts', account)).fetchone()
+    def _account_row(self, conn, bot, account, *, fields=None):
+        projection = 'payload' if fields is None else self._projection(fields)
+        row = conn.execute(f'SELECT {projection} FROM extension_records WHERE bot=? AND collection=? AND id=?', (bot, 'accounts', account)).fetchone()
         return str(row[0]) if row else None
 
     async def _rotation_records(self):
@@ -128,17 +134,22 @@ class ExtensionStore:
         if collection == 'accounts':
 
             def save(conn):
-                row = conn.execute('SELECT payload FROM extension_records WHERE bot=? AND collection=? AND id=?', (bot, collection, key)).fetchone()
-                old = json.loads(row[0]) if row else {}
+                row = self._account_row(conn, bot, key)
+                old = json.loads(row) if row else {}
                 if row and base is not None and any(old.get(field) != base.get(field) for field in CREDENTIALS):
                     raise AccountLockedError('账号凭据刚刚变化，请刷新后重试')
                 # Scope/enablement edits stay possible; credentials belong to the open intent.
                 if row and any(old.get(field) != record.get(field) for field in CREDENTIALS):
                     self._guard_account(conn, bot, key)
                     self._clear_rotation_window(conn, bot, key)
+                saved = dict(record)
+                if row and old.get('login') != record.get('login'):
+                    saved['identity_version'] = uuid4().hex
+                elif 'identity_version' in old:
+                    saved['identity_version'] = old['identity_version']
                 conn.execute(
                     'INSERT INTO extension_records VALUES (?,?,?,?) ON CONFLICT(bot,collection,id) DO UPDATE SET payload=excluded.payload',
-                    (bot, collection, key, json.dumps(record, ensure_ascii=False)),
+                    (bot, collection, key, json.dumps(saved, ensure_ascii=False)),
                 )
 
             return await self.atomic(save)

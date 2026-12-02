@@ -7,9 +7,12 @@ from uuid import uuid4
 
 from core.application import get_app
 from core.base.config import cfg
-from core.display import display_group, display_member
+from core.display import display_group, display_member, format_group
 from core.plugin._blacklist import get_blacklist_map
 from modules.group_state.storage import ExtensionStore
+
+ROTATION_LABELS = {'cron_enabled': '定时改密', 'after_query_enabled': '查密后延时改密'}
+ROTATION_TIPS = '请更新 QQ 后重试，或在后台管理'
 
 
 class OwnerMenu:
@@ -72,7 +75,7 @@ class OwnerMenu:
                 and session.get('owner') == event.raw_user_id and session.get('channel') == event.group_id
                 and session.get('schema') == 1)
 
-    async def card(self, bot, owner, channel, group, title, rows, *, stamp=None):
+    async def card(self, bot, owner, channel, group, title, rows, *, stamp=None, tips=None):
         now = self.clock()
         token = uuid4().hex
         actions = []
@@ -82,6 +85,8 @@ class OwnerMenu:
             for label, action in row:
                 actions.append(action)
                 button = {'text': label[:40], 'type': 1, 'data': f'om:{token}:{len(actions)-1}'}
+                if tips:
+                    button['tips'] = tips
                 # C2C uses the conversation default. The stored card binds the initiating owner.
                 if channel:
                     button['list'] = [owner]
@@ -92,8 +97,8 @@ class OwnerMenu:
         await self.store.put(bot, 'cards', token, session)
         return title, buttons, token, session
 
-    async def show(self, event, group, title, rows, *, stamp=None):
-        content, buttons, token, session = await self.card(event.appid, event.raw_user_id, event.group_id, group, title, rows, stamp=stamp)
+    async def show(self, event, group, title, rows, *, stamp=None, tips=None):
+        content, buttons, token, session = await self.card(event.appid, event.raw_user_id, event.group_id, group, title, rows, stamp=stamp, tips=tips)
         result = await self.reply(event, content, buttons=buttons, send_check=lambda: self.valid(event, session))
         if result in {'failed', 'unavailable'}:
             await self.store.delete(event.appid, 'cards', token)
@@ -156,6 +161,9 @@ class OwnerMenu:
 
     async def groups(self, event, snapshot, page):
         groups = snapshot['groups']
+        if not groups and not event.group_id and self.ninja(event.appid):
+            await self.show(event, '', '主人菜单（已知 0 群）', [[('自动改密', ('rotation_accounts', 0))]], tips=ROTATION_TIPS)
+            return
         page = min(max(page, 0), max(0, (len(groups)-1)//4))
         rows = [[(await display_group(event.appid, g['group']), ('home', g['group']))] for g in groups[page*4:page*4+4]]
         nav = []
@@ -203,6 +211,9 @@ class OwnerMenu:
         if group and group not in {g['group'] for g in snapshot['groups']}:
             await self.unavailable(event, '卡片对应的群已不在当前群记录中')
             return
+        if action[0] in {'rotation_account', 'rotation_set'}:
+            await self.rotation_account(event, group, action, session)
+            return
         if action[0] == 'list' and session['stamp'] and tuple(session['stamp'][1:]) != await self.stamp(event.appid, group):
             await self.reply(event, '名单状态已变化，已返回第一页')
             await self.listing(event, group, session['stamp'][0], 0)
@@ -217,8 +228,10 @@ class OwnerMenu:
         if self.active and self.is_owner(event):
             await self.show(event, group, '继续管理', [[('返回', ('home',) if group else ('groups', 0)), ('打开新菜单', ('open',))]])
 
-    async def unavailable(self, event, reason):
+    async def unavailable(self, event, reason, *, tips=None):
         button = {'text': '打开新菜单', 'type': 1, 'data': 'om:open'}
+        if tips:
+            button['tips'] = tips
         if event.group_id:
             button['list'] = [event.raw_user_id]
         await self.reply(event, reason, buttons=[[button]])
@@ -340,7 +353,11 @@ class OwnerMenu:
             if not self.ninja(bot):
                 await self.unavailable(event, '忍3功能未启用')
                 return
-            await self.show(event, group, '忍3管理', [[('账号列表', ('accounts', 0))], [('批量改密', ('select_accounts', 0))], [('批量进度与取消', ('batches', 0))], [('开放本群', ('enable', True)), ('关闭本群', ('enable', False))], back])
+            await self.show(event, group, '忍3管理', [
+                [('账号列表', ('accounts', 0)), ('自动改密', ('rotation_accounts', 0))],
+                [('批量改密', ('select_accounts', 0))], [('批量进度与取消', ('batches', 0))],
+                [('开放本群', ('enable', True)), ('关闭本群', ('enable', False))], back,
+            ], tips=ROTATION_TIPS)
         elif kind == 'enable':
             ninja = self.require_ninja(bot)
             if not action[1]:
@@ -348,7 +365,7 @@ class OwnerMenu:
             else:
                 await ninja.manage_group(bot, 'save', {'group': group, 'enabled': True})
                 await self.reply(event, '已开放本群')
-        elif kind in {'accounts', 'select_accounts', 'batches'}:
+        elif kind in {'accounts', 'select_accounts', 'batches', 'rotation_accounts'}:
             await self.ninja_list(event, group, kind, action[1])
         elif kind == 'select':
             ninja = self.require_ninja(bot)
@@ -595,19 +612,25 @@ class OwnerMenu:
         await self.reply(event, '已私聊发送' if result == 'sent' else f'共 {count} 人；' + ('私聊未确认送达，请私聊打开主人菜单' if result == 'unknown' else '私聊不可用，请私聊打开主人菜单'))
 
     async def ninja_list(self, event, group, kind, page):
-        from core.display import format_group
         ninja, bot = self.require_ninja(event.appid), event.appid
-        items = await (ninja.password_batches.list(bot) if kind == 'batches' else ninja.manage_account(bot, 'list'))
+        if kind == 'rotation_accounts':
+            items = await ninja.store.project(bot, 'accounts', ('id', 'name'))
+        else:
+            items = await (ninja.password_batches.list(bot) if kind == 'batches' else ninja.manage_account(bot, 'list'))
         page = min(max(page, 0), max(0, (len(items)-1)//4))
-        lines = [f'忍3 · {len(items)} 项，第 {page+1} 页']
+        title = '自动改密 · 选账号' if kind == 'rotation_accounts' else '忍3'
+        lines = [f'{title} · {len(items)} 项，第 {page+1} 页']
         rows = []
         if kind == 'select_accounts' and page == 0:
             # Four account rows plus navigation; the all action sits in navigation.
             lines.append('全部将固定当前账号范围，随后按钮确认')
-        for item in items[page*4:page*4+4]:
+        for index, item in enumerate(items[page*4:page*4+4], start=page*4+1):
             if kind == 'batches':
                 lines.append(ninja.batch_summary(item, detailed=not bool(event.group_id)))
                 rows.append([('查看进度', ('batch_get', item['id'])), ('取消未开始项', ('batch_cancel', item['id']))])
+            elif kind == 'rotation_accounts':
+                lines.append(f'{index}. {format_group(item["id"], item["name"])}')
+                rows.append([(f'选择 {index}', ('rotation_account', item['id'], page))])
             else:
                 # Use the management projection, then mask login before displaying it.
                 label = format_group(item['id'], item['name'])
@@ -621,8 +644,47 @@ class OwnerMenu:
             nav.append(('下一页', (kind, page+1)))
         if kind == 'select_accounts':
             nav.append(('全部', ('select', None)))
-        nav.append(('返回', ('ninja',)))
-        await self.show(event, group, '\n'.join(lines), rows+[nav])
+        nav.append(('返回', ('groups', 0) if kind == 'rotation_accounts' and not group else ('ninja',)))
+        await self.show(event, group, '\n'.join(lines), rows+[nav], tips=ROTATION_TIPS if kind == 'rotation_accounts' else None)
+
+    async def rotation_account(self, event, group, action, session):
+        from plugins.ninja3.password_rotation import CronRequiredError
+
+        kind, account, page, *change = action
+        bot = event.appid
+        ninja = self.require_ninja(bot)
+        if kind == 'rotation_set' and len(change) != 3:
+            await self.unavailable(event, '菜单状态已变化，请重新选择账号', tips=ROTATION_TIPS)
+            return
+
+        def allowed():
+            return self.ninja(bot) is ninja and self.valid(event, session)
+
+        notice = ''
+        try:
+            result = await ninja.rotation.switches(bot, account, change if kind == 'rotation_set' else None, allowed=allowed)
+            if kind == 'rotation_set':
+                notice = '设置已保存'
+        except CronRequiredError:
+            notice = '请先到后台填写有效的五段 cron'
+            result = await ninja.rotation.switches(bot, account, allowed=allowed)
+        if result is None or not allowed():
+            await self.unavailable(event, '账号不存在或菜单状态已变化', tips=ROTATION_TIPS)
+            return
+        name, enabled, switches, digest = result
+        lines = [format_group(account, name)]
+        rows = []
+        for field, label in ROTATION_LABELS.items():
+            value = switches[field]
+            lines.append(f'{label}：{"开启" if value else "关闭"}')
+            if enabled:
+                rows.append([(('关闭' if value else '开启') + label, ('rotation_set', account, page, field, not value, digest))])
+        if not enabled:
+            lines.append('账号已停用，请先到后台启用')
+        elif notice:
+            lines.append(notice)
+        rows.append([('返回', ('rotation_accounts', page))])
+        await self.show(event, group, '\n'.join(lines), rows, tips=ROTATION_TIPS)
 
     async def recover(self, event, group, *, confirm):
         from modules.group_state.state import member_departed

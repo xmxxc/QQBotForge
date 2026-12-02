@@ -18,15 +18,24 @@ from .storage import ROTATION_COLLECTION, ExtensionStore
 
 log = get_logger(PLUGIN, '忍者必须死3')
 DEFAULTS = {'cron_enabled': False, 'cron': '', 'timezone': 'Asia/Shanghai', 'after_query_enabled': False, 'delay_minutes': 10}
+SWITCHES = ('cron_enabled', 'after_query_enabled')
 POLL_SECONDS = 5
 DELIVERY_LEASE = 600
 CRON_FIELD = re.compile(r'(?:[0-9*/,-]|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|mon|tue|wed|thu|fri|sat|sun)+', re.I | re.ASCII)
 
 
+class CronRequiredError(TaskError):
+    """The account needs a valid schedule before enabling timed rotation."""
+
+
+def valid_cron(fields):
+    return len(fields) == 5 and all(CRON_FIELD.fullmatch(field) for field in fields) and croniter.is_valid(' '.join(fields))
+
+
 def settings_patch(data):
     if not isinstance(data, dict) or not data or set(data) - DEFAULTS.keys():
         raise TaskError('自动改密设置字段无效')
-    for field in ('cron_enabled', 'after_query_enabled'):
+    for field in SWITCHES:
         if field in data and type(data[field]) is not bool:
             raise TaskError('自动改密开关须为布尔值')
     if 'delay_minutes' in data and (type(data['delay_minutes']) is not int or not 1 <= data['delay_minutes'] <= 525600):
@@ -36,7 +45,7 @@ def settings_patch(data):
         if not isinstance(expression, str) or len(expression) > 256:
             raise TaskError('cron 须为五段时间表达式')
         fields = expression.split()
-        if fields and (len(fields) != 5 or not all(CRON_FIELD.fullmatch(field) for field in fields) or not croniter.is_valid(' '.join(fields))):
+        if fields and not valid_cron(fields):
             raise TaskError('cron 须为有效的五段时间表达式')
         data = {**data, 'cron': ' '.join(fields)}
     if 'timezone' in data:
@@ -77,6 +86,23 @@ class PasswordRotation:
             (bot, ROTATION_COLLECTION, account, json.dumps(state)),
         )
 
+    def _update_settings(self, state, changes):
+        old = state['settings']
+        new = {**old, **changes}
+        if new['cron_enabled'] and (
+            not new['cron'] or (changes.get('cron_enabled') is True and not valid_cron(new['cron'].split()))
+        ):
+            raise CronRequiredError('开启定时改密前请填写五段 cron')
+        if any(new[field] != old[field] for field in ('cron_enabled', 'cron', 'timezone')):
+            state['cron_since'] = self.clock()
+            state.pop('deferred_cron', None)
+        if not new['after_query_enabled']:
+            if state.pop('pending', None) and 'deferred_cron' in state:
+                state['deferred_cron'] = self.clock()
+            for flight in state.get('inflight', {}).values():
+                flight['after_query'] = False
+        state['settings'] = new
+
     async def settings(self, bot, account, changes=None):
         if changes is not None:
             changes = settings_patch(changes)
@@ -88,22 +114,41 @@ class PasswordRotation:
             record = json.loads(row)
             state = self._read(conn, bot, account) or {'settings': dict(DEFAULTS)}
             if changes is not None:
-                old = state['settings']
-                new = {**old, **changes}
-                if new['cron_enabled'] and not new['cron']:
-                    raise TaskError('开启定时改密前请填写五段 cron')
-                if any(new[field] != old[field] for field in ('cron_enabled', 'cron', 'timezone')):
-                    state['cron_since'] = self.clock()
-                    state.pop('deferred_cron', None)
-                if not new['after_query_enabled']:
-                    if state.pop('pending', None) and 'deferred_cron' in state:
-                        state['deferred_cron'] = self.clock()
-                    for flight in state.get('inflight', {}).values():
-                        flight['after_query'] = False
-                state['settings'] = new
+                self._update_settings(state, changes)
                 self._write(conn, bot, account, state)
             pending = self._pending(state, record)
             return {**state['settings'], 'pending_at': pending['at'] if pending else None}
+
+        return await self.store.atomic(read_or_update)
+
+    async def switches(self, bot, account, change=None, *, allowed):
+        """Read display fields and optionally set one switch in the same transaction."""
+        if change is not None:
+            field, enabled, expect_digest = change
+            if field not in SWITCHES:
+                raise TaskError('自动改密开关无效')
+            changes = settings_patch({field: enabled})
+
+        def read_or_update(conn):
+            row = self.store._account_row(conn, bot, account, fields=('name', 'enabled', 'identity_version'))
+            if not row:
+                return None
+            record = json.loads(row)
+            # The original account ID is unique. A login replacement advances its identity version.
+            digest = account_digest(record['identity_version'] or account)
+            if change is not None and digest != expect_digest:
+                return None
+            state = self._read(conn, bot, account) or {'settings': dict(DEFAULTS)}
+            write = change is not None and record['enabled']
+            if write:
+                self._update_settings(state, changes)
+            # Owner configuration is published separately from SQLite. This final check
+            # authorizes the in-flight transaction immediately before its synchronous write.
+            if not allowed():
+                return None
+            if write:
+                self._write(conn, bot, account, state)
+            return record['name'], bool(record['enabled']), {field: state['settings'][field] for field in SWITCHES}, digest
 
         return await self.store.atomic(read_or_update)
 
