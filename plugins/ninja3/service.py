@@ -14,6 +14,7 @@ import json
 import re
 import sqlite3
 import time
+from collections import Counter
 from uuid import uuid4
 
 from aiohttp import web
@@ -24,7 +25,7 @@ from core.display import display_group, display_member, format_member
 from core.plugin._blacklist import get_blacklist_map
 
 from . import owner_commands
-from .emergency import EmergencyError, EmergencyMode
+from .emergency import INTENT_KEY_UNAVAILABLE, EmergencyError, EmergencyMode
 from .password_batches import OUTCOMES, PasswordBatches
 from .password_rotation import DELIVERY_LEASE, PasswordRotation
 from .password_tasks import PasswordTasks, TaskError
@@ -451,12 +452,52 @@ class Ninja3:
         return await self.owner_private(bot, self.batch_summary(batch, detailed=True))
 
     async def emergency_receipt(self, bot, state):
-        counts = {}
-        for item in state.get('accounts', []):
-            outcome = item.get('status', 'pending')
-            counts[outcome] = counts.get(outcome, 0) + 1
-        summary = '，'.join(f'{key} {value}' for key, value in counts.items()) or '无账号'
-        return await self.owner_private(bot, f'忍3紧急模式：{state.get("phase", "未知")}；{summary}。详细记录可在已登录后台查看。')
+        return await self.owner_private(bot, self.emergency_summary(state))
+
+    @staticmethod
+    def emergency_summary(state):
+        labels = {
+            'pending': '等待处理',
+            'running': '处理中',
+            'success': '完成',
+            'not_submitted': '尚未提交',
+            'rejected': '服务端明确拒绝',
+            'unknown': '服务端结果未知',
+            'reported_success': '服务端报告成功，待本地保存',
+            'verified_success': '登录核验成功，待本地保存',
+        }
+        items = state.get('accounts', [])
+        counts = Counter(labels.get(item.get('status'), '未能判定任务状态') for item in items)
+        summary = '，'.join(f'{label} {count}' for label, count in counts.items()) or '无账号'
+        lines = [
+            f'忍3紧急模式：{state["state"]}；阶段：{state["phase"]}；批次记录：{summary}。',
+            '请到已登录后台的“忍者必须死3”页，选择对应 Bot，重新加载后查看“紧急改密记录”。',
+        ]
+        if any(item.get('status') == 'not_submitted' and item.get('reason') == INTENT_KEY_UNAVAILABLE for item in items):
+            lines.append(
+                '因待用密码密钥不可用而尚未提交的账号，请先检查现有密钥文件及读取权限并重载忍3插件，'
+                '如仍需改密，请在主人私聊发送“忍3改密 账号名称”，再按提示发送“忍3确认 任务编号”。'
+            )
+        verification = Counter(item.get('verification_status') for item in items if item.get('status') == 'unknown')
+        if verification['available']:
+            lines.append(f'服务端结果未知的账号中，当前可核验 {verification["available"]}，请在主人私聊发送后台对应行的“忍3核验 任务编号”。')
+        if verification['key_unavailable']:
+            lines.append(
+                f'服务端结果未知的账号中，待密钥恢复 {verification["key_unavailable"]}，请先恢复同一密钥及读取权限并重载忍3插件，'
+                '再在主人私聊发送后台对应行的“忍3核验 任务编号”。'
+            )
+        if any(status not in {'verified', 'verified_pending_save'} for status in verification):
+            lines.append('服务端结果仍未知的账号，在结果明确前暂勿重新改密。')
+        for key, label in (
+            ('in_progress', '核验处理中'),
+            ('verified', '已核验成功'),
+            ('verified_pending_save', '已核验成功，待本地保存'),
+            ('exhausted', '核验次数已用完'),
+            ('unavailable', '当前无法核验'),
+        ):
+            if verification[key]:
+                lines.append(f'{label} {verification[key]}' + ('，请人工核对。' if key == 'exhausted' else '。'))
+        return '\n'.join(lines)
 
     async def owner_private(self, bot, content):
         owner = await self.store.get(bot, 'owners', 'observed_c2c')
@@ -494,7 +535,7 @@ class Ninja3:
                 message = f'紧急模式已开启（{result["generation"]}），成员查询已暂停；全账号改密已开始，结果将在主人私聊或后台查看。'
             elif command == '忍3紧急状态':
                 result = await self.emergency.status(bot)
-                message = f'紧急模式：{result["state"]}；阶段：{result["phase"]}。详细记录可在已登录后台查看。'
+                message = self.emergency_summary(result)
             else:
                 result = await self.emergency.exit(bot)
                 message = '紧急模式已退出；未解决改密账号仍保持暂停，其他账号恢复查询。'
