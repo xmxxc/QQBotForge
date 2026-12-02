@@ -38,13 +38,15 @@ class TestOpenapiAuth:
 class TestOpenapiLogin:
     """OpenAPI 登录流程测试"""
 
-    async def test_start_login_no_bot_api(self, api_client, auth_cookies):
+    async def test_start_login_no_bot_api(self, api_client, auth_cookies, monkeypatch):
+        monkeypatch.setattr(openapi_handler, '_get_bot_api', lambda: None)
         resp = await api_client.post(
             '/api/openapi/start-login',
             json={'user_id': 'test_user'},
             cookies=auth_cookies,
         )
-        assert resp.status in (200, 500)
+        assert resp.status == 200
+        assert await resp.json() == {'success': False, 'message': 'bot_api 模块未加载'}
 
     async def test_check_login_not_started(self, api_client, auth_cookies):
         resp = await api_client.post(
