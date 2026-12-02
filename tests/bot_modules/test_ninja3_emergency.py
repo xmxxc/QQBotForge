@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import re
 import sqlite3
 
 import httpx
@@ -9,7 +10,7 @@ import pytest
 from account_host import account_host as account_host  # noqa: F401
 from test_access_control import access_host as access_host  # noqa: F401
 from test_ninja3 import ninja as ninja  # noqa: F401
-from test_ninja3_password_tasks import CHANGE, LOGIN, OLD
+from test_ninja3_password_tasks import CHANGE, LOGIN, OLD, task_info
 from test_ninja3_password_tasks import changing as changing  # noqa: F401
 
 from plugins.ninja3.password_protocol import ErrorCode, VerifyResult
@@ -99,6 +100,63 @@ async def test_emergency_unknown_result_stays_paused_and_points_to_verification(
     await host.event(f'忍3核验 {task}', user='owner-a')
     await host.finished()
     assert host.center.changes == 1
+
+
+async def test_mixed_emergency_receipt_guides_owner_to_the_right_action_for_each_account(changing):
+    host = changing
+    second = await host.setup(name='合成账号B', login='0' * 11)
+    verified = []
+
+    async def inconclusive(values):
+        verified.append(values.phone)
+        return VerifyResult(False, ErrorCode.IDENTITY)
+
+    host.tasks.verifier = inconclusive
+    host.center.change_result = httpx.ReadTimeout('synthetic-response-detail')
+    attempted = await host.select()
+    assert (await host.action(attempted))[0] == 200
+    await host.finished()
+    assert (await task_info(host, attempted))['remote'] == 'unknown'
+    assert host.center.changes == 1
+    before = len(host.center.requests)
+    saved_key = host.key_file.read_bytes()
+    host.key_file.unlink()
+    host.tasks.cipher = type(host.tasks.cipher)(str(host.key_file))
+
+    await host.event('忍3紧急模式', user='owner-a')
+    await wait_emergency(host)
+    state = (await host.ninja_api('GET', 'emergency'))[1]['data']
+    assert state['phase'] == 'complete'
+    assert {row['account']: row['status'] for row in state['accounts']} == {host.account['id']: 'unknown', second['id']: 'not_submitted'}
+    assert len(host.center.requests) == before
+    receipt = (await private_messages(host))[-1]
+    assert re.search(r'尚未提交的账号[^。]*忍3改密[^。]*忍3确认', receipt)
+    assert re.search(r'服务端结果未知的账号[^。]*忍3核验[^。]*暂勿重新改密', receipt)
+
+    host.key_file.write_bytes(saved_key)
+    host.key_file.chmod(0o600)
+    host.tasks.cipher = type(host.tasks.cipher)(str(host.key_file))
+    await host.event('忍3紧急模式', user='owner-a')
+    await wait_emergency(host)
+    assert (await host.ninja_api('GET', 'emergency'))[1]['data']['generation'] == state['generation']
+    assert len(host.center.requests) == before
+
+    await host.event(f'忍3核验 {attempted["id"]}', user='owner-a')
+    await host.finished()
+    assert verified == [LOGIN, LOGIN] and len(host.center.requests) == before
+    await host.event('忍3改密 合成账号B', user='owner-a')
+    selection = re.search(r'忍3确认 ([0-9a-f]{32})', (await private_messages(host))[-1])
+    assert selection
+    task = await task_info(host, {'id': selection[1]})
+    assert task['account'] == second['id'] and len(host.center.requests) == before
+    host.center.identity = {'phone': '+86 000****0000'}
+    host.center.change_result = httpx.Response(200, json={'code': 100})
+    await host.event(f'忍3确认 {task["id"]}', user='owner-a')
+    await host.finished()
+    assert (await task_info(host, task))['state'] == 'completed' and host.center.changes == 2
+    assert (await host.ninja_api('GET', 'emergency'))[1]['data']['state'] == 'active'
+    assert await host.say('账号列表', user='MEMBERA') == []
+    assert (await task_info(host, attempted))['remote'] == 'unknown'
 
 
 async def test_enter_persists_before_all_account_tasks_and_exit_restores_only_resolved_accounts(changing):

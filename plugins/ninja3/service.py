@@ -471,9 +471,12 @@ class Ninja3:
         summary = '，'.join(f'{label} {count}' for label, count in counts.items()) or '无账号'
         message = f'忍3紧急模式：{state["state"]}；阶段：{state["phase"]}；{summary}。详细记录可在已登录后台查看。'
         if any(item.get('reason') == INTENT_KEY_UNAVAILABLE for item in items):
-            message += '待用密码密钥不可用。请检查现有密钥文件及读取权限，重载忍3插件后，再由主人发起新的改密。'
+            message += (
+                '待用密码密钥不可用。请检查现有密钥文件及读取权限，并重载忍3插件。'
+                '尚未提交的账号请在主人私聊发送“忍3改密 账号名称”，再按提示发送“忍3确认 任务编号”。'
+            )
         if any(item.get('status') == 'unknown' for item in items):
-            message += '请在已登录后台查看任务编号，再用“忍3核验 任务编号”核验，暂勿重新改密。'
+            message += '服务端结果未知的账号请在已登录后台查看任务编号，再用“忍3核验 任务编号”核验，结果明确前暂勿重新改密。'
         return message
 
     async def owner_private(self, bot, content):
