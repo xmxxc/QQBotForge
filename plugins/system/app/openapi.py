@@ -400,7 +400,10 @@ async def switch_appid(event, match):
         return
 
     # 验证应用标识是否属于当前账号
-    res = await api.get_bot_list(uin=ud.get('uin'), quid=ud.get('developerId'), ticket=ud.get('ticket'))
+    uin = ud.get('uin')
+    developer_id = ud.get('developerId')
+    ticket = ud.get('ticket')
+    res = await api.get_bot_list(uin=uin, quid=developer_id, ticket=ticket)
 
     if res.get('code') != 0:
         await _reply_login_required(event, '登录状态失效')
@@ -420,7 +423,8 @@ async def switch_appid(event, match):
         await reply(event, f'<@{event.user_id}>\n提供的AppID无效，请从以下可用AppID中选择：\n\n```python\n{chr(10).join(lines)}\n```\n')
         return
 
-    if _get_ud(event.user_id) is not ud:
+    # Web 登录可原地更新凭证，保存前还需核对查询时使用的值。
+    if _get_ud(event.user_id) is not ud or (ud.get('uin'), ud.get('developerId'), ud.get('ticket')) != (uin, developer_id, ticket):
         await reply(event, f'<@{event.user_id}>\n登录信息已更新，请重新切换 AppID。')
         return
     old_appid = ud.get('appId')
