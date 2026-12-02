@@ -184,6 +184,7 @@ async def test_private_pushed_unblock_button_requires_initiating_owner(menu, mon
 
     async def send(address, content, *, buttons, send_check):
         assert address == 'owner-a' and send_check()
+        assert '已拉黑（本群）' in content and '宽范围' not in content
         h.sender.keyboards.append(buttons)
         return True, {'id': 'fake-private-card'}, {}
 
@@ -193,7 +194,7 @@ async def test_private_pushed_unblock_button_requires_initiating_owner(menu, mon
     await press(h, '授权')
     assert '已私聊发送' in str(await press(h, '拉黑列表'))
     assert_button_permissions(h.sender.keyboards[-1], {'type': 2})
-    unblock = button(h, '解除')
+    unblock = button(h, '1. 解除本群拉黑')
 
     await h.click(unblock, user='owner-c')
     assert '不匹配' in str(h.texts())
@@ -203,6 +204,118 @@ async def test_private_pushed_unblock_button_requires_initiating_owner(menu, mon
     await h.click(unblock, user='owner-a')
     assert '已解除' in str(h.texts())
     assert not (await h.access.access_snapshot('bot-a', 'ninja3'))['denies']
+
+
+@pytest.mark.parametrize('scope', ['global', 'all_functions', 'function_group', 'all_members'])
+async def test_broad_denial_lists_backend_guidance_instead_of_unblock(menu, scope):
+    h = menu
+    await members(h, 1)
+    rule = {'group': 'group-a', 'member': 'member-0'}
+    if scope == 'global':
+        rule['group'] = ''
+    elif scope == 'all_functions':
+        rule['function_scope'] = {'kind': 'all'}
+    elif scope == 'function_group':
+        await h.access.manage_access('bot-a', 'ninja3', 'function_group', function='query', id='shared', functions=['query'])
+        rule['function_scope'] = {'kind': 'group', 'id': 'shared'}
+    else:
+        rule['member'] = ''
+    await h.access.manage_access('bot-a', 'ninja3', 'deny', function='query', **rule)
+    await private_group(h)
+    await press(h, '授权', group='')
+    reply = str(await press(h, '拉黑列表', group=''))
+    assert '已拉黑（宽范围）' in reply
+    assert '后台「授权管理」' in reply
+    assert all('解除' not in b['text'] for row in h.sender.keyboards[-1] for b in row)
+
+
+@pytest.mark.parametrize('rule_group,show_guidance', [('group-a', True), ('', True), ('group-b', False)])
+async def test_empty_denial_list_guides_owner_for_applicable_all_member_rule(menu, rule_group, show_guidance):
+    h = menu
+    await members(h, 0)
+    await h.access.manage_access('bot-a', 'ninja3', 'deny', function='query', group=rule_group)
+    before = await h.access.access_snapshot('bot-a', 'ninja3')
+
+    await private_group(h)
+    await press(h, '授权', group='')
+    reply = await press(h, '拉黑列表', group='')
+    expected = '拉黑列表（0 人，第 1 页）'
+    if show_guidance:
+        expected += '\n宽范围拉黑请在后台「授权管理」处理'
+    assert reply == [expected]
+    assert [[b['text'] for b in row] for row in h.sender.keyboards[-1]] == [['返回']]
+    assert await h.access.access_snapshot('bot-a', 'ninja3') == before
+
+
+async def test_unblock_preserves_broad_denial_and_explains_repeated_click(menu):
+    h = menu
+    await members(h, 2)
+    await h.ninja().declare(h.access, 'bot-b')
+    await h.access.manage_access('bot-a', 'ninja3', 'deny', function='query', group='group-a', member='member-1')
+    await h.access.manage_access('bot-a', 'ninja3', 'deny', function='query', member='member-0')
+    await h.access.manage_access('bot-a', 'ninja3', 'deny', function='query', member='member-1')
+    await h.access.manage_access('bot-a', 'ninja3', 'deny', function='query', group='group-b', member='member-1')
+    await h.access.manage_access('bot-b', 'ninja3', 'deny', function='query', group='group-a', member='member-1')
+    before = await h.access.access_snapshot('bot-a', 'ninja3')
+    other_bot = await h.access.access_snapshot('bot-b', 'ninja3')
+    await private_group(h)
+    await press(h, '授权', group='')
+    reply = str(await press(h, '拉黑列表', group=''))
+    assert '已拉黑（本群与宽范围）' in reply
+    assert '后台「授权管理」' in reply
+    unblock = button(h, '2. 解除本群拉黑')
+    assert all(b['text'] != '1. 解除本群拉黑' for row in h.sender.keyboards[-1] for b in row)
+
+    await h.click(unblock, user='owner-a', group='group-a')
+    assert '不匹配' in str(h.texts())
+    await h.click(unblock, user='owner-b', bot='bot-b')
+    assert '不匹配' in str(h.texts())
+    assert await h.access.access_snapshot('bot-a', 'ninja3') == before
+
+    await h.click(unblock, user='owner-a')
+    reply = str(h.texts())
+    assert '已解除' in reply and '仍受宽范围拉黑限制' in reply and '后台「授权管理」' in reply
+    remaining = await h.access.evaluate('bot-a', 'ninja3', 'query', 'group-a', 'member-1', action='invoke')
+    assert remaining['reason'] == 'denied'
+    assert [deny['group'] for deny in remaining['denies']] == ['']
+    after = await h.access.access_snapshot('bot-a', 'ninja3')
+    assert after['denies'] == [deny for deny in before['denies'] if deny['group'] != 'group-a']
+    assert await h.access.access_snapshot('bot-b', 'ninja3') == other_bot
+
+    assert await h.modules.reload('owner_menu')
+    await h.click(unblock, user='owner-a')
+    reply = str(h.texts())
+    assert '已解除' not in reply and '仍受宽范围拉黑限制' in reply
+    repeated = await h.access.evaluate('bot-a', 'ninja3', 'query', 'group-a', 'member-1', action='invoke')
+    assert (repeated['version'], repeated['denies']) == (remaining['version'], remaining['denies'])
+
+
+@pytest.mark.parametrize('change,message', [
+    ('owner', '仅主人可用'),
+    ('binding', '忍3功能未启用'),
+    ('emergency', '紧急模式已开启'),
+])
+async def test_unblock_rechecks_permissions_when_handling_click(menu, monkeypatch, change, message):
+    from core.base.config import cfg
+
+    h = menu
+    await members(h, 1)
+    await h.access.manage_access('bot-a', 'ninja3', 'deny', function='query', group='group-a', member='member-0')
+    await private_group(h)
+    await press(h, '授权', group='')
+    await press(h, '拉黑列表', group='')
+    unblock = button(h, '1. 解除本群拉黑')
+    before = await h.access.access_snapshot('bot-a', 'ninja3')
+
+    if change == 'owner':
+        monkeypatch.setitem(cfg.get_bot_config('bot-a'), 'owner_ids', [])
+    elif change == 'binding':
+        h.plugins.set_plugin_bots({'ninja3': ['bot-b']})
+    else:
+        monkeypatch.setattr(h.ninja().emergency, 'active', lambda bot: True)
+    await h.click(unblock, user='owner-a')
+    assert message in str(h.texts())
+    assert await h.access.access_snapshot('bot-a', 'ninja3') == before
 
 
 async def test_pagination_state_change_resets_first_page(menu):
