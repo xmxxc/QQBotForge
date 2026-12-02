@@ -482,6 +482,8 @@ class OwnerMenu:
         return page['generation'], page['version'], snapshot.get('generation'), snapshot.get('version')
 
     async def listing(self, event, group, kind, page):
+        from plugins.ninja3.owner_commands import group_query_denial_scopes
+
         bot = event.appid
         acl = self.module('access_control')
         if not acl:
@@ -510,23 +512,33 @@ class OwnerMenu:
         page = min(max(0, page), max(0, (len(ids)-1)//4))
         title = {'members': '成员列表', 'grants': '授权列表', 'denies': '拉黑列表', 'notices': '未授权查询通知'}[kind]
         lines, rows = [f'{title}（{len(ids)} 人，第 {page+1} 页）'], []
+        broad_denials = False
         for i, member in enumerate(ids[page*4:page*4+4], 1):
             decision = await acl.evaluate(bot, 'ninja3', 'query', group, member, action='invoke')
+            name = await display_member(bot, member)
+            if kind == 'denies':
+                local, broad = group_query_denial_scopes(decision.get('denies', []), group, member)
+                broad_denials |= broad
+                scope = '本群与宽范围' if local and broad else ('本群' if local else '宽范围')
+                lines.append(f'{i}. {name} · 已拉黑（{scope}）')
+                if local:
+                    rows.append([(f'{i}. 解除本群拉黑', ('member', '解除拉黑', member))])
+                continue
             denied = bool(decision.get('denies')) or decision['reason'] == 'framework_denied'
             status = '已拉黑' if denied else ('已授权' if decision['allowed'] and decision['reason'] == 'explicit' else '未授权')
             if not decision['allowed'] and decision['reason'] in {'group_facts_recovery_required', 'group_facts_processing', 'membership_unverified'}:
                 status += '（待处理）'
-            lines.append(f'{i}. {await display_member(bot, member)} · {status}')
+            lines.append(f'{i}. {name} · {status}')
             if kind == 'notices':
                 records = [r for r in notices if r['member'] == member]
                 count = sum(r.get('count', 1) for r in records)
                 outcomes = {'sent': '已通知', 'failed': '通知失败', 'unknown': '送达未知', 'unavailable': '无私聊地址', 'not_attempted': '未通知'}
                 delivery = '、'.join(dict.fromkeys(outcomes.get(r.get('notification'), '待处理') for r in records))
                 lines.append(f'查询 {count} 次；{delivery}')
-            operations = [('解除', '解除拉黑')] if kind == 'denies' else ([('撤销', '撤销'), ('拉黑', '拉黑')] if kind == 'grants' else [('授权', '授权'), ('撤销', '撤销'), ('拉黑', '拉黑')])
+            operations = [('撤销', '撤销'), ('拉黑', '拉黑')] if kind == 'grants' else [('授权', '授权'), ('撤销', '撤销'), ('拉黑', '拉黑')]
             rows.append([(label, ('member', op, member)) for label, op in operations])
-        if kind == 'denies':
-            lines.append('全局拒绝需在后台解除；此处解除只影响本群来源')
+        if broad_denials:
+            lines.append('宽范围拉黑请在后台「授权管理」处理')
         nav = []
         if page:
             nav.append(('上一页', ('list', kind, page-1)))
