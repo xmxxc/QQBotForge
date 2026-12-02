@@ -22,7 +22,17 @@
 <h2>未授权查询通知</h2><p>同一 Bot、群、成员十分钟内只通知一次；未送达的通知保留在这里，可重试。重试不会授权或发送账密。</p><div id="notices"></div>
 <script>
 const $=id=>document.getElementById(id);
-async function api(method,path,data,bot=$('bot').value){if(!bot)throw Error('请先选择 Bot');let r=await fetch('/api/ext/ninja3/'+path+'?'+new URLSearchParams({bot}),{method,credentials:'same-origin',headers:{'Content-Type':'application/json'},body:data?JSON.stringify(data):undefined});let v=await r.json();if(!r.ok)throw Error(v.error||'操作失败');if(v.names&&bot===$('bot').value)for(const k of ['groups','members'])Object.assign(names[k],v.names[k]);return v.data;}
+async function api(method,path,data,bot=$('bot').value){
+  if(!bot)throw Error('请先选择 Bot');
+  const r=await fetch('/api/ext/ninja3/'+path+'?'+new URLSearchParams({bot}),{method,credentials:'same-origin',headers:{'Content-Type':'application/json'},body:data?JSON.stringify(data):undefined});
+  const v=await r.json();
+  if(!r.ok){
+    const rejected=r.status>=400&&r.status<500&&v?.success===false;
+    throw Object.assign(Error(v?.error||'操作失败'),{rejected});
+  }
+  if(v.names&&bot===$('bot').value)for(const k of ['groups','members'])Object.assign(names[k],v.names[k]);
+  return v.data;
+}
 // Display names only; native IDs stay the identities, shown in the tooltip and the expandable detail for copying.
 let names={groups:{},members:{}};
 const gname=id=>names.groups[id]||id;
@@ -81,9 +91,17 @@ $('rotation-form').onsubmit=async event=>{
   try{
     const saved=await api('PATCH',selection.path,changes,selection.bot);
     if(rotationSelection!==selection)return;
+    if(!saved||rotationFields.some(([key])=>!Object.hasOwn(saved,key)))throw Error('未收到完整的改密设置');
     const edited=showRotation(selection,saved,submitted);
     status(edited?'本次设置已保存，表单还有未保存的修改':'自动改密设置已保存');
-  }catch(error){if(rotationSelection===selection)status(error.message);}
+  }catch(error){
+    if(rotationSelection!==selection)return;
+    if(!error.rejected){
+      // The write may have committed. Treat only the submitted fields as unknown until the next save.
+      for(const key of Object.keys(changes))delete selection.settings[key];
+    }
+    status(error.rejected?error.message:`无法确认是否已保存（${error.message}）。请再次点击保存。`);
+  }
   finally{
     rotationSaving=false;
     save.disabled=false;

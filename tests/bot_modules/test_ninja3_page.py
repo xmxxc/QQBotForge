@@ -10,6 +10,8 @@ import pytest
 from account_host import account_host as account_host  # noqa: F401
 from test_access_control import access_host as access_host  # noqa: F401
 from test_ninja3 import ninja as ninja  # noqa: F401
+from test_owner_menu import menu as menu  # noqa: F401
+from test_owner_menu import press, rotation_accounts
 
 PAGE = Path(__file__).absolute().parents[2] / 'plugins/ninja3/page.html'
 # Named form controls override these HTMLFormElement members ([LegacyOverrideBuiltIns]).
@@ -51,6 +53,109 @@ def chrome():
         pytest.skip('未找到 Chrome／Chromium，浏览器页面回归未运行')
     pytest.importorskip('playwright.async_api', reason='未安装 playwright，浏览器页面回归未运行')
     return path
+
+
+@pytest.mark.parametrize('first_response', ['lost', 'gateway_error', 'incomplete', 'validation_error'])
+async def test_rotation_save_can_retry_after_a_failed_response(menu, first_response):
+    executable = chrome()
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+    from playwright.async_api import async_playwright
+
+    from web import auth
+    from web.api import handle_ext_route
+
+    host = menu
+    account = await host.setup()
+    path = f'accounts/{account["id"]}/rotation'
+    assert (await host.ninja_api('PATCH', path, {'delay_minutes': 17}))[0] == 200
+    await rotation_accounts(host, group='group-a')
+    await press(host, '选择 1')
+    validation_error = first_response == 'validation_error'
+    handled, release_response = asyncio.Event(), asyncio.Event()
+    patches = []
+
+    async def index(request):
+        return web.Response(text=PAGE.read_text(encoding='utf-8'), content_type='text/html')
+
+    async def extension(request):
+        response = await handle_ext_route(request)
+        if request.method == 'PATCH' and request.path.endswith('/rotation'):
+            patches.append(await request.json())
+            if len(patches) == 1:
+                assert response.status == (422 if validation_error else 200)
+                handled.set()
+                await asyncio.wait_for(release_response.wait(), 10)
+                if first_response == 'gateway_error':
+                    return web.json_response({'success': False, 'error': '网关超时'}, status=504)
+                if first_response == 'incomplete':
+                    return web.json_response({'success': True})
+        return response
+
+    app = web.Application()
+    app.router.add_get('/', index)
+    app.router.add_get('/api/bots', bots_route([{'appid': 'bot-a', 'name': 'Bot A'}]))
+    app.router.add_route('*', '/api/ext/{tail:.*}', extension)
+    async with TestServer(app, host='127.0.0.1') as server, async_playwright() as playwright:
+        base = str(server.make_url('/'))
+        browser = await playwright.chromium.launch(executable_path=executable, headless=True)
+        try:
+            context = await browser.new_context()
+
+            async def network(route):
+                if not route.request.url.startswith(base):
+                    await route.abort()
+                elif first_response == 'lost' and route.request.method == 'PATCH' and not patches:
+                    assert (await route.fetch()).ok
+                    await route.abort('failed')
+                else:
+                    await route.continue_()
+
+            await context.route('**/*', network)
+            await context.add_cookies([{'name': auth.SESSION_COOKIE, 'value': 'group-test', 'url': base}])
+            page = await context.new_page()
+            page.set_default_timeout(5000)
+            await page.goto(base)
+            await page.click('#rows tr:has-text("账号A") button:text-is("自动改密")')
+            await page.wait_for_selector('#rotation-form', state='visible')
+            await page.fill('#rotation-delay', '29')
+            if validation_error:
+                await page.fill('#rotation-timezone', 'Invalid/Timezone')
+            await page.click('#rotation-save')
+            await asyncio.wait_for(handled.wait(), 5)
+            assert (await host.ninja_api('GET', path))[1]['data']['delay_minutes'] == (17 if validation_error else 29)
+            assert await page.is_disabled('#rotation-save')
+            await page.fill('#rotation-delay', '17')
+            if validation_error:
+                await page.fill('#rotation-timezone', 'UTC')
+            assert '设置已保存' in str(await press(host, '开启查密后延时改密'))
+            release_response.set()
+            await page.wait_for_selector('#rotation-save:enabled')
+            assert await page.input_value('#rotation-delay') == '17'
+            messages = {
+                'lost': 'Failed to fetch',
+                'gateway_error': '网关超时',
+                'incomplete': '未收到完整的改密设置',
+                'validation_error': '时区须为有效的 IANA 名称',
+            }
+            assert messages[first_response] in await page.text_content('#status')
+
+            await page.click('#rotation-save')
+            await page.wait_for_selector('#rotation-save:enabled')
+            assert await page.text_content('#status') == '自动改密设置已保存'
+            if validation_error:
+                assert patches == [{'delay_minutes': 29, 'timezone': 'Invalid/Timezone'}, {'timezone': 'UTC'}]
+            else:
+                assert patches == [{'delay_minutes': 29}, {'delay_minutes': 17}]
+            settings = (await host.ninja_api('GET', path))[1]['data']
+            assert settings['delay_minutes'] == 17
+            assert settings['after_query_enabled'] is True
+            assert settings['timezone'] == ('UTC' if validation_error else 'Asia/Shanghai')
+            await page.click('#rotation-save')
+            assert await page.text_content('#status') == '设置没有改动'
+        finally:
+            release_response.set()
+            await browser.close()
 
 
 async def test_account_form_new_edit_delete_and_rejection_in_a_real_browser(ninja):
