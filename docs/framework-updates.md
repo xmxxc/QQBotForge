@@ -62,11 +62,12 @@ Windows 没有等价的继承式文件锁交接；检查、更新到最新、指
 
 ## 上游同步
 
-`sync-upstream.yml` 每周一 05:23 UTC 检查 ElainaCore/ElainaBot_v2 main。仓库与上游属于同一 fork 网络，因此直接用 `ElainaCore:main` 为 head 开 PR 到本仓库 main；已有 PR 则复用，无新提交则退出。不创建或推送同步分支，不合并 PR。
+`sync-upstream.yml` 每周一 05:23 UTC 检查 ElainaCore/ElainaBot_v2 main。先固定上游提交，与本仓库 main 比较。无新提交即结束。优先复用已打开的同步 PR，否则用 `ElainaCore:main` 和 `head_repo=ElainaBot_v2` 提议上游 PR。
 
-仅 proposal/report job 获得 `contents: read` 与 `pull-requests: write`，不执行上游代码；验证 job 只有 `contents: read`，检出 PR 合并提交，核对两个父 SHA，再叠加固定 CI 资产运行 Ruff/Mypy/Pytest。新增 action 引用固定完整 SHA，不使用 PAT、发布密钥或 `secrets: inherit`。仓库需允许 GitHub Actions 创建 PR。
+遇到 HTTP 422 时，工作流重查是否已有人创建 PR。维护者也可事先准备本仓库的 `sync/upstream-<上游完整 SHA>` 分支，工作流仅在该分支指向相同上游提交时用它提议 PR。失败日志记录 API 操作、状态和允许显示的验证字段。遇到合并冲突，由维护者另建解决冲突的 PR，并验证该候选。所有同步 PR 都由主人审查后决定是否合并。
 
-GITHUB_TOKEN 创建的 PR 不触发普通 pull_request workflow，因此上述只读 job 显式跑 CI 并把日志链接和精确 SHA 写回 PR。该 run 绑定定时工作流的 main 版本，不冒充 PR 的必需检查；合并前主人仍需安排并核对必需检查。
+仅 proposal/report job 获得 `contents: read` 与 `pull-requests: write`。验证 job 只有 `contents: read`，检出 PR 合并提交，核对两个父 SHA，再叠加固定 CI 资产运行 Ruff/Mypy/Pytest。仓库需允许 GitHub Actions 创建 PR。每次运行都把只读验证结果和精确 SHA 写回 PR。若普通 PR 检查等待批准，请由主人批准运行并核对必需检查。
+
 
 ## 前端维护
 

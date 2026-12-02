@@ -2,52 +2,160 @@
 
 import json
 import os
+import re
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 REPOSITORY = 'xmxxc/QQBotForge'
+UPSTREAM = 'ElainaCore/ElainaBot_v2'
+BASE = 'main'
+UPSTREAM_HEAD = 'ElainaCore:main'
+PREFIX = f'/repos/{REPOSITORY}'
+PULLS = f'{PREFIX}/pulls'
+VALIDATION_FIELDS = ('base', 'head', 'head_repo', 'title')
+VALIDATION_CODES = ('missing', 'missing_field', 'invalid', 'already_exists', 'unprocessable', 'custom')
+
+
+class ApiError(RuntimeError):
+    def __init__(self, method, path, status=None, errors=()):
+        self.status = status
+        location = f'{method} {path.split("?", 1)[0]}'
+        result = f'HTTP {status}' if status is not None else '连接或响应读取失败'
+        details = f'（{", ".join(errors)}）' if errors else ''
+        super().__init__(f'GitHub API {location} → {result}{details}')
+
+
+def validation_errors(error):
+    try:
+        errors = json.loads(error.read(8193)).get('errors', [])
+    except (AttributeError, OSError, ValueError):
+        return ()
+    if not isinstance(errors, list):
+        return ()
+    return tuple(
+        f'{item["field"]}={item["code"]}'
+        for item in errors[:5]
+        if isinstance(item, dict) and item.get('field') in VALIDATION_FIELDS and item.get('code') in VALIDATION_CODES
+    )
 
 
 def github_api(method, path, body=None):
     request = Request(
         'https://api.github.com' + path,
         data=json.dumps(body).encode() if body is not None else None,
-        headers={'Authorization': 'Bearer ' + os.environ['GH_TOKEN'], 'Accept': 'application/vnd.github+json', 'Content-Type': 'application/json'},
+        headers={'Accept': 'application/vnd.github+json', 'Content-Type': 'application/json'},
         method=method,
     )
-    with urlopen(request, timeout=30) as response:
-        return json.load(response)
+    if path.startswith(PREFIX + '/'):
+        request.add_unredirected_header('Authorization', 'Bearer ' + os.environ['GH_TOKEN'])
+    try:
+        with urlopen(request, timeout=30) as response:
+            return json.load(response)
+    except HTTPError as error:
+        with error:
+            details = validation_errors(error) if error.code == 422 else ()
+        raise ApiError(method, path, error.code, details) from None
+    except (URLError, OSError, ValueError):
+        raise ApiError(method, path) from None
+
+
+def sha(value):
+    if not isinstance(value, str) or not re.fullmatch(r'[0-9a-f]{40}', value):
+        raise RuntimeError('GitHub 未返回有效的 Git 提交 SHA，请重试')
+    return value
+
+
+def find_pr(api, head):
+    query = urlencode({'state': 'open', 'base': BASE, 'head': head})
+    return next(iter(api('GET', f'{PULLS}?{query}')), None)
+
+
+def create_pr(api, run_url, head, head_repo=None):
+    body = {
+        'title': '同步 ElainaCore/ElainaBot_v2 main',
+        'head': head,
+        'base': BASE,
+        'body': '每周上游同步候选，由主人审查并决定是否合并。\n\n'
+        '上游分支：ElainaCore/ElainaBot_v2 main；精确 SHA 由 PR head 与验证 job 记录。\n\n'
+        f'合并树 CI 将在[本次工作流]({run_url})的独立只读 job 运行并回写结果。'
+        '如普通 PR 检查等待运行批准，请由主人批准后核对必需检查。\n\n'
+        'Refs #100\nRefs #59\n\n🤖 Generated with [Codex](https://openai.com/codex/)\n',
+    }
+    if head_repo is not None:
+        body['head_repo'] = head_repo
+    return api('POST', PULLS, body)
+
+
+def describe_pr(api, pr, head_repo, head_ref, base_sha, upstream_sha):
+    number = pr.get('number')
+    if type(number) is not int or number < 1:
+        raise RuntimeError('GitHub 未返回有效的 PR 编号，请重试')
+    pr = api('GET', f'{PULLS}/{number}')
+    for side, repository, ref, commit in (
+        ('base', REPOSITORY, BASE, base_sha),
+        ('head', head_repo, head_ref, upstream_sha),
+    ):
+        endpoint = pr[side]
+        if ((endpoint.get('repo') or {}).get('full_name'), endpoint.get('ref'), endpoint.get('sha')) != (repository, ref, commit):
+            raise RuntimeError(f'PR #{number} 的 {side} 与已验证仓库、分支或提交不一致，请核对现有 PR 后重试')
+    if pr['state'] != 'open':
+        raise RuntimeError(f'PR #{number} 已离开打开状态，请重试')
+    return {
+        'pr_number': number,
+        'upstream_sha': upstream_sha,
+        'base_sha': base_sha,
+        'conflict': 'true' if pr.get('mergeable') is False else 'false',
+    }
 
 
 def propose(api, run_url):
-    prefix = f'/repos/{REPOSITORY}'
-    comparison = api('GET', prefix + '/compare/main...ElainaCore:main?per_page=1')
+    upstream_sha = sha(api('GET', f'/repos/{UPSTREAM}/git/ref/heads/main')['object']['sha'])
+    comparison = api('GET', f'{PREFIX}/compare/{BASE}...ElainaCore:{upstream_sha}?per_page=1')
     if comparison['ahead_by'] == 0:
         return {}
-    existing = api('GET', prefix + '/pulls?state=open&base=main&head=ElainaCore%3Amain')
-    if existing:
-        pr = existing[0]
-    else:
-        pr = api(
-            'POST',
-            prefix + '/pulls',
-            {
-                'title': '同步 ElainaCore/ElainaBot_v2 main',
-                'head': 'ElainaCore:main',
-                'base': 'main',
-                'body': '每周上游同步候选，由主人审查并决定是否合并。\n\n'
-                '上游分支：ElainaCore/ElainaBot_v2 main；精确 SHA 由 PR head 与验证 job 记录。\n\n'
-                f'合并树 CI 将在[本次工作流]({run_url})的独立只读 job 运行并回写结果。'
-                'GITHUB_TOKEN 创建的 PR 不会自动触发普通 pull_request CI；此结果不会冒充必需检查。\n\n'
-                'Refs #100\nRefs #59\n\n🤖 Generated with [Codex](https://openai.com/codex/)\n',
-            },
-        )
-    return {'pr_number': pr['number'], 'upstream_sha': pr['head']['sha'], 'base_sha': pr['base']['sha']}
+    base_sha = sha(comparison['base_commit']['sha'])
+    mirror_ref = f'sync/upstream-{upstream_sha}'
+    mirror_head = f'xmxxc:{mirror_ref}'
+
+    pr = find_pr(api, UPSTREAM_HEAD)
+    if pr is not None:
+        return describe_pr(api, pr, UPSTREAM, BASE, base_sha, upstream_sha)
+    pr = find_pr(api, mirror_head)
+    if pr is not None:
+        return describe_pr(api, pr, REPOSITORY, mirror_ref, base_sha, upstream_sha)
+
+    try:
+        pr = create_pr(api, run_url, UPSTREAM_HEAD, 'ElainaBot_v2')
+    except ApiError as error:
+        if error.status != 422:
+            raise
+        pr = find_pr(api, UPSTREAM_HEAD)
+        if pr is not None:
+            return describe_pr(api, pr, UPSTREAM, BASE, base_sha, upstream_sha)
+        pr = find_pr(api, mirror_head)
+        if pr is not None:
+            return describe_pr(api, pr, REPOSITORY, mirror_ref, base_sha, upstream_sha)
+        try:
+            mirror_sha = api('GET', f'{PREFIX}/git/ref/heads/{mirror_ref}')['object']['sha']
+        except ApiError as mirror_error:
+            if mirror_error.status != 404:
+                raise
+            raise RuntimeError(f'{error}。请维护者准备本仓库分支 {mirror_ref}，将其指向上游提交 {upstream_sha}；如有冲突请另建解决冲突的 PR。') from None
+        if mirror_sha != upstream_sha:
+            raise RuntimeError(f'{error}。本仓库分支 {mirror_ref} 的提交与已验证的上游 SHA 不一致，请核对分支后重试。') from None
+        pr = create_pr(api, run_url, mirror_ref)
+        return describe_pr(api, pr, REPOSITORY, mirror_ref, base_sha, upstream_sha)
+    return describe_pr(api, pr, UPSTREAM, BASE, base_sha, upstream_sha)
 
 
 def main():
     if os.environ['GITHUB_REPOSITORY'] != REPOSITORY:
-        raise RuntimeError('只允许在 xmxxc/QQBotForge 运行上游同步')
-    outputs = propose(github_api, f'https://github.com/{REPOSITORY}/actions/runs/{os.environ["GITHUB_RUN_ID"]}')
+        raise SystemExit('只允许在 xmxxc/QQBotForge 运行上游同步')
+    try:
+        outputs = propose(github_api, f'https://github.com/{REPOSITORY}/actions/runs/{os.environ["GITHUB_RUN_ID"]}')
+    except RuntimeError as error:
+        raise SystemExit(str(error)) from None
     with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
         for name, value in outputs.items():
             output.write(f'{name}={value}\n')
