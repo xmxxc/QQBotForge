@@ -513,6 +513,10 @@ class OwnerMenu:
         title = {'members': '成员列表', 'grants': '授权列表', 'denies': '拉黑列表', 'notices': '未授权查询通知'}[kind]
         lines, rows = [f'{title}（{len(ids)} 人，第 {page+1} 页）'], []
         broad_denials = False
+        if kind == 'denies' and not ids:
+            # An empty member ID matches only all-member rules.
+            decision = await acl.evaluate(bot, 'ninja3', 'query', group, '', action='invoke')
+            broad_denials = bool(decision.get('denies'))
         for i, member in enumerate(ids[page*4:page*4+4], 1):
             decision = await acl.evaluate(bot, 'ninja3', 'query', group, member, action='invoke')
             name = await display_member(bot, member)
