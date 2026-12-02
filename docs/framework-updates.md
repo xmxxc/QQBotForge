@@ -62,9 +62,11 @@ Windows 没有等价的继承式文件锁交接；检查、更新到最新、指
 
 ## 上游同步
 
-`sync-upstream.yml` 每周一 05:23 UTC 检查 ElainaCore/ElainaBot_v2 main。先固定上游提交，与本仓库 main 比较。无新提交即结束。优先复用已打开的同步 PR，否则用 `ElainaCore:main` 和 `head_repo=ElainaCore/ElainaBot_v2` 提议上游 PR。
+`sync-upstream.yml` 每周一 05:23 UTC 检查 ElainaCore/ElainaBot_v2 main。提议脚本从工作流所在的提交检出。脚本先固定上游提交，与本仓库 main 比较。无新提交即结束。有新提交时，依次查找从 `ElainaCore:main` 和从本仓库预备分支发出的打开 PR，核对两端的仓库、分支和提交后复用。
 
-遇到 HTTP 422 时，工作流重查是否已有人创建 PR。维护者也可事先准备本仓库的 `sync/upstream-<上游完整 SHA>` 分支，工作流仅在该分支指向相同上游提交时用它提议 PR。失败日志记录 API 操作、状态和允许显示的验证字段。遇到合并冲突，由维护者另建解决冲突的 PR，并验证该候选。GitHub 仍在计算可合并性时，工作流有限重查。若仍未确定，则回写待计算状态并跳过合并树 CI，维护者可稍后重新运行。所有同步 PR 都由主人审查后决定是否合并。
+需要创建 PR 时，由维护者事先在 `xmxxc/QQBotForge` 准备 `sync/upstream-<上游完整 SHA>` 分支并使其指向该上游提交。工作流读取并核对分支后，用同仓分支创建 PR。若缺少分支，运行日志会给出仓库、所需分支和提交。遇到 HTTP 422 时，工作流重查两条路线，复用符合条件的打开 PR。失败日志记录路线、API 状态、可公开的原因类别和后续动作。
+
+遇到合并冲突，由维护者另建解决冲突的 PR 并验证该候选。GitHub 仍在计算可合并性时，工作流有限重查。若仍未确定，则回写待计算状态并跳过合并树 CI，维护者可稍后重新运行。所有同步 PR 都由主人审查后决定是否合并。
 
 仅 proposal/report job 获得 `contents: read` 与 `pull-requests: write`。验证 job 只有 `contents: read`，检出 PR 合并提交，核对两个父 SHA，再叠加固定 CI 资产运行 Ruff/Mypy/Pytest。仓库需允许 GitHub Actions 创建 PR。每次运行都把只读验证结果和精确 SHA 写回 PR。若普通 PR 检查等待批准，请由主人批准运行并核对必需检查。
 

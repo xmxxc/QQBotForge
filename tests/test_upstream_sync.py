@@ -37,7 +37,7 @@ def pull(repo=UPSTREAM, ref='main', *, conflict=False, head_sha=UPSTREAM_SHA):
     }
 
 
-def fake_api(*, ahead_by=1, cross_pr=None, mirror_pr=None, mirror_sha=None, reject_cross=False, raced_pr=False, raced_mirror=False, conflict=False):
+def fake_api(*, ahead_by=1, cross_pr=None, mirror_pr=False, race=None, conflict=False):
     module = load_script()
     calls = []
 
@@ -48,38 +48,37 @@ def fake_api(*, ahead_by=1, cross_pr=None, mirror_pr=None, mirror_sha=None, reje
         if path == f'{ROOT}/compare/main...ElainaCore:{UPSTREAM_SHA}?per_page=1':
             return {'ahead_by': ahead_by, 'base_commit': {'sha': BASE_SHA}}
         if path == CROSS_QUERY:
-            existing = cross_pr or (raced_pr and any(call[0] == 'POST' for call in calls))
+            existing = cross_pr or (race == 'cross' and any(call[0] == 'POST' for call in calls))
             return [{'number': 42}] if existing else []
         if path == MIRROR_QUERY:
-            existing = mirror_pr or (raced_mirror and any(call[2] and call[2]['head'] == MIRROR for call in calls))
+            existing = mirror_pr or (race == 'mirror' and any(call[0] == 'POST' for call in calls))
             return [{'number': 42}] if existing else []
         if path == f'{ROOT}/git/ref/heads/{MIRROR}':
-            return {'object': {'sha': mirror_sha}}
+            return {'ref': f'refs/heads/{MIRROR}', 'object': {'type': 'commit', 'sha': UPSTREAM_SHA}}
         if method == 'POST' and path == f'{ROOT}/pulls':
-            if reject_cross and body['head'] == 'ElainaCore:main':
-                raise module.ApiError(method, path, 422, ('head=invalid',))
-            if raced_mirror and body['head'] == MIRROR:
+            assert body['head'] == MIRROR
+            if race:
                 raise module.ApiError(method, path, 422, ('head=already_exists',))
             return {'number': 42}
         if path == f'{ROOT}/pulls/42':
-            if mirror_pr or any(call[2] and call[2]['head'] == MIRROR for call in calls):
-                return pull(FORK, MIRROR, conflict=conflict)
-            return cross_pr or pull(conflict=conflict)
+            if cross_pr or race == 'cross':
+                return cross_pr or pull(conflict=conflict)
+            return pull(FORK, MIRROR, conflict=conflict)
         pytest.fail(f'Unexpected request {method} {path}')
 
     return module, api, calls
 
 
-def test_new_upstream_commit_opens_cross_fork_pr():
+def test_new_upstream_commit_opens_pr_from_prepared_branch():
     module, api, calls = fake_api()
     result = module.propose(api, 'https://github.com/xmxxc/QQBotForge/actions/runs/1')
     assert result == {'pr_number': 42, 'upstream_sha': UPSTREAM_SHA, 'base_sha': BASE_SHA, 'mergeability': 'ready'}
     post = next(body for method, _, body in calls if method == 'POST')
-    assert post['head'] == 'ElainaCore:main'
-    assert post['head_repo'] == 'ElainaCore/ElainaBot_v2'
+    assert post['head'] == MIRROR
+    assert 'head_repo' not in post
     assert post['base'] == 'main'
     assert 'Refs #100' in post['body']
-    assert all('/git/refs' not in path for _, path, _ in calls)
+    assert [(method, path) for method, path, _ in calls if method != 'GET'] == [('POST', f'{ROOT}/pulls')]
 
 
 def test_no_new_upstream_commit_does_nothing():
@@ -89,33 +88,57 @@ def test_no_new_upstream_commit_does_nothing():
     assert all('/pulls' not in path for _, path, _ in calls)
 
 
-@pytest.mark.parametrize('existing', ['cross', 'mirror'])
+@pytest.mark.parametrize('existing', ['cross', 'mirror', 'both'])
 def test_existing_pr_is_reused(existing):
-    module, api, calls = fake_api(cross_pr=pull() if existing == 'cross' else None, mirror_pr=existing == 'mirror')
+    module, api, calls = fake_api(
+        cross_pr=pull() if existing in ('cross', 'both') else None,
+        mirror_pr=existing in ('mirror', 'both'),
+    )
     assert module.propose(api, 'run')['pr_number'] == 42
     assert all(method == 'GET' for method, _, _ in calls)
+    assert any(path == MIRROR_QUERY for _, path, _ in calls) == (existing == 'mirror')
 
 
-def test_422_uses_mirror_at_compared_commit():
-    module, api, calls = fake_api(mirror_sha=UPSTREAM_SHA, reject_cross=True)
+def test_prepared_branch_works_when_cross_fork_creation_would_be_forbidden():
+    module, api, calls = fake_api()
+
+    def same_repo_only(method, path, body=None):
+        if method == 'POST' and body['head'] == 'ElainaCore:main':
+            raise module.ApiError(method, path, 403)
+        return api(method, path, body)
+
+    assert module.propose(same_repo_only, 'run')['pr_number'] == 42
+    posts = [body for method, _, body in calls if method == 'POST']
+    assert [body['head'] for body in posts] == [MIRROR]
+    assert 'head_repo' not in posts[0]
+
+
+@pytest.mark.parametrize('race', ['cross', 'mirror'])
+def test_422_reuses_a_concurrently_created_pr(race):
+    module, api, calls = fake_api(race=race)
     assert module.propose(api, 'run')['pr_number'] == 42
-    posts = [body for method, path, body in calls if method == 'POST' and path == f'{ROOT}/pulls']
-    assert [body['head'] for body in posts] == ['ElainaCore:main', MIRROR]
-    assert 'head_repo' not in posts[-1]
-    assert all('/git/refs' not in path for _, path, _ in calls)
+    assert calls.count(('GET', CROSS_QUERY, None)) == 2
+    assert calls.count(('GET', MIRROR_QUERY, None)) == (2 if race == 'mirror' else 1)
+    assert calls[-1] == ('GET', f'{ROOT}/pulls/42', None)
+    assert [body['head'] for method, _, body in calls if method == 'POST'] == [MIRROR]
 
 
-def test_422_reuses_a_pr_created_during_first_post():
-    module, api, calls = fake_api(reject_cross=True, raced_pr=True)
-    assert module.propose(api, 'run')['pr_number'] == 42
-    assert [body['head'] for method, _, body in calls if method == 'POST'] == ['ElainaCore:main']
+@pytest.mark.parametrize('bad_field', ['ref', 'sha'])
+def test_rejects_prepared_branch_at_wrong_ref_or_commit(bad_field):
+    module, api, calls = fake_api()
 
+    def wrong_ref(method, path, body=None):
+        result = api(method, path, body)
+        if path == f'{ROOT}/git/ref/heads/{MIRROR}':
+            if bad_field == 'ref':
+                result['ref'] = 'refs/heads/another-branch'
+            else:
+                result['object']['sha'] = 'f' * 40
+        return result
 
-def test_422_rejects_mirror_at_different_commit():
-    module, api, calls = fake_api(mirror_sha='f' * 40, reject_cross=True)
-    with pytest.raises(RuntimeError, match='HTTP 422.*SHA 不一致'):
-        module.propose(api, 'run')
-    assert [body['head'] for method, _, body in calls if method == 'POST'] == ['ElainaCore:main']
+    with pytest.raises(RuntimeError, match=f'引用或 SHA 不一致.*{FORK}.*{MIRROR}'):
+        module.propose(wrong_ref, 'run')
+    assert all(method == 'GET' for method, _, _ in calls)
 
 
 def test_existing_pr_at_different_commit_requires_reconciliation():
@@ -123,6 +146,20 @@ def test_existing_pr_at_different_commit_requires_reconciliation():
     with pytest.raises(RuntimeError, match='PR #42 的 head'):
         module.propose(api, 'run')
     assert all(method == 'GET' for method, _, _ in calls)
+
+
+def test_created_pr_must_still_match_the_prepared_head():
+    module, api, calls = fake_api()
+
+    def changed_head(method, path, body=None):
+        result = api(method, path, body)
+        if path == f'{ROOT}/pulls/42':
+            result['head']['sha'] = 'f' * 40
+        return result
+
+    with pytest.raises(RuntimeError, match='同仓创建.*后核对 PR 失败.*PR #42 的 head'):
+        module.propose(changed_head, 'run')
+    assert [body['head'] for method, _, body in calls if method == 'POST'] == [MIRROR]
 
 
 def test_conflict_is_reported_with_fixed_base_and_head():
@@ -135,7 +172,7 @@ def test_conflict_is_reported_with_fixed_base_and_head():
     }
 
 
-def test_validation_failure_suggests_a_verified_same_repo_head(monkeypatch, capsys):
+def test_missing_prepared_branch_names_the_required_repo_ref_and_commit(monkeypatch, capsys):
     module = load_script()
     monkeypatch.setenv('GITHUB_REPOSITORY', 'xmxxc/QQBotForge')
     monkeypatch.setenv('GITHUB_RUN_ID', '1')
@@ -144,6 +181,7 @@ def test_validation_failure_suggests_a_verified_same_repo_head(monkeypatch, caps
 
     def urlopen(request, **kwargs):
         calls.append(request.full_url)
+        assert request.get_method() == 'GET'
         if '/ElainaCore/ElainaBot_v2/' in request.full_url:
             assert request.get_header('Authorization') is None
             return io.BytesIO(b'{"object":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}')
@@ -151,22 +189,18 @@ def test_validation_failure_suggests_a_verified_same_repo_head(monkeypatch, caps
             return io.BytesIO(b'{"ahead_by":1,"base_commit":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}')
         if '/git/ref/' in request.full_url:
             raise HTTPError(request.full_url, 404, 'synthetic URL reason', {}, None)
-        if request.get_method() == 'GET':
-            return io.BytesIO(b'[]')
-        body = b'{"message":"synthetic-secret","errors":[{"field":"head","code":"invalid","message":"synthetic-private"}]}'
-        raise HTTPError(request.full_url, 422, 'synthetic URL reason', {}, io.BytesIO(body))
+        return io.BytesIO(b'[]')
 
     monkeypatch.setattr(module, 'urlopen', urlopen)
     with pytest.raises(SystemExit) as error:
         module.main()
 
     message = str(error.value)
-    assert 'HTTP 422' in message and 'POST' in message
-    assert 'head=invalid' in message and 'sync/upstream-' + 'a' * 40 in message
+    assert 'HTTP 404' in message and '同仓预备分支读取失败' in message
+    assert '未找到可复用的打开 PR' in message and 'not-found-or-inaccessible' in message
+    assert f'确认仓库 {FORK} 的分支 {MIRROR} 已指向上游提交 {UPSTREAM_SHA}' in message
     assert 'synthetic-' not in message + capsys.readouterr().out
     assert any('/git/ref/heads/sync/upstream-' in url for url in calls)
-
-
 
 @pytest.mark.parametrize(
     ('responses', 'mergeability', 'reads'),
@@ -211,27 +245,61 @@ def test_mergeability_poll_rejects_changed_head(monkeypatch):
         module.propose(api_with_moving_head, 'run')
 
 
-def test_mirror_422_reuses_concurrently_created_pr():
-    module, api, calls = fake_api(mirror_sha=UPSTREAM_SHA, reject_cross=True, raced_mirror=True)
-    assert module.propose(api, 'run')['pr_number'] == 42
-    assert calls[-2:] == [('GET', MIRROR_QUERY, None), ('GET', f'{ROOT}/pulls/42', None)]
-    assert [body['head'] for method, _, body in calls if method == 'POST'] == ['ElainaCore:main', MIRROR]
-
-
-
-def test_pr_create_403_names_the_required_permission_without_raw_error(monkeypatch):
-    module = load_script()
+@pytest.mark.parametrize(
+    ('status', 'headers', 'details', 'category', 'action'),
+    [
+        (403, {}, b'[]', 'forbidden', 'GitHub Actions 创建 PR'),
+        (403, {'X-RateLimit-Remaining': '0'}, b'[]', 'rate-limited', '等待 GitHub 限流解除'),
+        (429, {'Retry-After': '60'}, b'[]', 'rate-limited', '等待 GitHub 限流解除'),
+        (422, {}, b'[{"field":"head","code":"invalid","message":"synthetic-private"}]', 'validation: head=invalid', '核对 PR 来源分支'),
+        (422, {}, b'[{"resource":"PullRequest","code":"custom","message":"synthetic-private"}]', 'validation: PullRequest=custom', '核对 PR 来源分支'),
+        (422, {}, b'[{"resource":"synthetic-private","field":"synthetic-private","code":"unexpected"}]', 'validation: unknown', '核对 PR 来源分支'),
+    ],
+)
+def test_creation_failure_reports_route_cause_recheck_and_action(monkeypatch, status, headers, details, category, action):
+    module, api, calls = fake_api()
     monkeypatch.setenv('GH_TOKEN', 'synthetic-secret')
 
-    def forbidden(request, **_):
-        body = io.BytesIO(b'{"message":"synthetic-private"}')
-        raise HTTPError(request.full_url, 403, 'synthetic-reason', {}, body)
+    def rejected(request, **_):
+        body = io.BytesIO(b'{"message":"synthetic-private","errors":' + details + b'}')
+        raise HTTPError(request.full_url, status, 'synthetic-reason', headers, body)
 
-    monkeypatch.setattr(module, 'urlopen', forbidden)
-    with pytest.raises(module.ApiError) as caught:
-        module.github_api('POST', f'{ROOT}/pulls', {'head': 'ElainaCore:main', 'base': 'main'})
+    def reject_post(method, path, body=None):
+        if method == 'POST':
+            calls.append((method, path, body))
+            return module.github_api(method, path, body)
+        return api(method, path, body)
+
+    monkeypatch.setattr(module, 'urlopen', rejected)
+    with pytest.raises(RuntimeError) as caught:
+        module.propose(reject_post, 'run')
 
     message = str(caught.value)
-    assert 'HTTP 403' in message
-    assert 'GitHub Actions 创建 PR' in message and 'pull-requests: write' in message
+    assert f'同仓创建（{MIRROR}）失败' in message and f'HTTP {status}（{category}）' in message
+    assert action in message
     assert 'synthetic-' not in message
+    assert [body['head'] for method, _, body in calls if method == 'POST'] == [MIRROR]
+    if status == 422:
+        assert '重查跨仓和同仓均未找到可复用的打开 PR' in message
+        assert calls[-2:] == [('GET', CROSS_QUERY, None), ('GET', MIRROR_QUERY, None)]
+    else:
+        assert '创建后未重查 PR' in message
+        assert calls.count(('GET', CROSS_QUERY, None)) == calls.count(('GET', MIRROR_QUERY, None)) == 1
+
+
+def test_failed_recheck_preserves_both_errors_and_stops():
+    module, api, calls = fake_api()
+
+    def no_access_during_recheck(method, path, body=None):
+        if method == 'POST':
+            calls.append((method, path, body))
+            raise module.ApiError(method, path, 422, ('PullRequest=custom',))
+        if path == CROSS_QUERY and any(method == 'POST' for method, _, _ in calls):
+            calls.append((method, path, body))
+            raise module.ApiError(method, path, 403)
+        return api(method, path, body)
+
+    with pytest.raises(RuntimeError, match='同仓创建.*HTTP 422.*重查失败.*跨仓只读复用.*HTTP 403') as caught:
+        module.propose(no_access_during_recheck, 'run')
+    assert 'state=open' not in str(caught.value)
+    assert [body['head'] for method, _, body in calls if method == 'POST'] == [MIRROR]
