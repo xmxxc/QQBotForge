@@ -8,6 +8,7 @@ import threading
 from pathlib import Path
 
 CREDENTIALS = ('login', 'password')
+ROTATION_COLLECTION = 'password_rotation'
 
 
 class AccountLockedError(RuntimeError):
@@ -101,6 +102,26 @@ class ExtensionStore:
         rows = await self._execute('SELECT payload FROM extension_records WHERE bot=? AND collection=? AND id=?', (bot, collection, key), True)
         return rows[0] if rows else None
 
+    @staticmethod
+    def _account_row(conn, bot, account):
+        row = conn.execute('SELECT payload FROM extension_records WHERE bot=? AND collection=? AND id=?', (bot, 'accounts', account)).fetchone()
+        return str(row[0]) if row else None
+
+    async def _rotation_records(self):
+        return await self._execute(
+            "SELECT json_object('bot',bot,'account',id,'state',json(payload)) FROM extension_records WHERE collection=?",
+            (ROTATION_COLLECTION,),
+            True,
+        )
+
+    @staticmethod
+    def _clear_rotation_window(conn, bot, account):
+        conn.execute(
+            "UPDATE extension_records SET payload=json_remove(payload,'$.pending','$.inflight','$.deferred_cron') "
+            'WHERE bot=? AND collection=? AND id=?',
+            (bot, ROTATION_COLLECTION, account),
+        )
+
     async def put(self, bot, collection, key, record, base=None):
         """base: the account as the caller read it; credentials changed since then (e.g. a
         committed password task) are never overwritten by a stale read-modify-write."""
@@ -114,6 +135,7 @@ class ExtensionStore:
                 # Scope/enablement edits stay possible; credentials belong to the open intent.
                 if row and any(old.get(field) != record.get(field) for field in CREDENTIALS):
                     self._guard_account(conn, bot, key)
+                    self._clear_rotation_window(conn, bot, key)
                 conn.execute(
                     'INSERT INTO extension_records VALUES (?,?,?,?) ON CONFLICT(bot,collection,id) DO UPDATE SET payload=excluded.payload',
                     (bot, collection, key, json.dumps(record, ensure_ascii=False)),
@@ -138,10 +160,23 @@ class ExtensionStore:
 
             def remove(conn):
                 self._guard_account(conn, bot, key)
-                conn.execute('DELETE FROM extension_records WHERE bot=? AND collection=? AND id=?', (bot, collection, key))
+                conn.execute('DELETE FROM extension_records WHERE bot=? AND collection IN (?,?) AND id=?', (bot, collection, ROTATION_COLLECTION, key))
 
             return await self.atomic(remove)
         await self._execute('DELETE FROM extension_records WHERE bot=? AND collection=? AND id=?', (bot, collection, key))
+
+    async def _remove_group(self, bot, group):
+        def remove(conn):
+            records = conn.execute('SELECT id,payload FROM extension_records WHERE bot=? AND collection=?', (bot, 'accounts')).fetchall()
+            for key, payload in records:
+                account = json.loads(payload)
+                if group in account['open_groups']:
+                    account['open_groups'] = [item for item in account['open_groups'] if item != group]
+                    conn.execute('UPDATE extension_records SET payload=? WHERE bot=? AND collection=? AND id=?',
+                                 (json.dumps(account, ensure_ascii=False), bot, 'accounts', key))
+            conn.execute('DELETE FROM extension_records WHERE bot=? AND collection=? AND id=?', (bot, 'groups', group))
+
+        await self.atomic(remove)
 
     def close(self):
         with self._lock:

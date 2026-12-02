@@ -38,6 +38,7 @@ async def load():
         _ctx.log.error(UNAVAILABLE)
         raise
     _instance = candidate
+    candidate.rotation.start()
 
 
 @on_unload
@@ -46,6 +47,7 @@ async def unload():
     unregister_page('ninja3')
     unregister_route('*', PREFIX + '*')
     if _instance is not None:
+        await _instance.rotation.shutdown()
         await _instance.emergency.shutdown()
         await _instance.password_batches.shutdown()
         await _instance.password_tasks.shutdown()

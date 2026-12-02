@@ -26,6 +26,7 @@ from core.plugin._blacklist import get_blacklist_map
 from . import owner_commands
 from .emergency import EmergencyError, EmergencyMode
 from .password_batches import OUTCOMES, PasswordBatches
+from .password_rotation import DELIVERY_LEASE, PasswordRotation
 from .password_tasks import PasswordTasks, TaskError
 from .storage import AccountLockedError, ExtensionStore
 
@@ -139,6 +140,7 @@ class Ninja3:
         self.password_tasks = PasswordTasks(self.store, notify=self.password_receipt, on_change=self._task_changed, clock=clock)
         self.password_batches = PasswordBatches(self.store, self.password_tasks, notify=self.password_batch_receipt, clock=clock)
         self.emergency = EmergencyMode(self.store, self.password_tasks, notify=self.emergency_receipt, clock=clock)
+        self.rotation = PasswordRotation(self.store, self.password_tasks, available=self.rotation_available, clock=lambda: self.clock())
 
     @staticmethod
     def _access_module():
@@ -163,6 +165,7 @@ class Ninja3:
 
     def close(self):
         self.active = False
+        self.rotation.stop.set()
         self.emergency.closed = True
         self.password_tasks.closed = True
         self.password_batches.closed = True
@@ -173,6 +176,10 @@ class Ninja3:
         if module is None or not module.active:
             raise BusinessError('黑白名单授权模块未启用，查询暂停，请联系主人', 503)
         return module
+
+    def rotation_available(self, bot):
+        config = cfg.get_bot_config(bot)
+        return self.active and config and config.get('enabled', True) and self.plugin_available(bot) and self.emergency.current(bot)
 
     # ---------- versions ----------
 
@@ -314,11 +321,11 @@ class Ninja3:
                 raise BusinessError('未知账号操作')
             data = await self.validate_account(bot, dict(data) if isinstance(data, dict) else data, key, create=operation == 'create')
             # New accounts are closed until explicitly enabled and opened in groups.
-            account = old or {'id': uuid4().hex, 'description': '', 'url': '', 'enabled': False, 'open_groups': []}
+            account = old.copy() if old else {'id': uuid4().hex, 'description': '', 'url': '', 'enabled': False, 'open_groups': []}
             was_enabled = old['enabled'] if old else None
             account.update(data)
             with self.writing(bot):
-                await self.store.put(bot, 'accounts', account['id'], account)
+                await self.store.put(bot, 'accounts', account['id'], account, base=old)
             log.info(f'[{bot}] 保存账号 {account["id"]} 启用={account["enabled"]} 开放群={len(account["open_groups"])}')
             # Only creation or an actual enablement change touches authorization; editing
             # other fields never lifts a restriction the owner set in the authorization page.
@@ -336,12 +343,7 @@ class Ninja3:
                 if not await self.store.get(bot, 'groups', key):
                     raise BusinessError('群不存在', 404)
                 with self.writing(bot):
-                    # Drop references first so a re-added group starts closed for every account.
-                    for account in await self.store.all(bot, 'accounts'):
-                        if key in account['open_groups']:
-                            account['open_groups'] = [g for g in account['open_groups'] if g != key]
-                            await self.store.put(bot, 'accounts', account['id'], account)
-                    await self.store.delete(bot, 'groups', key)
+                    await self.store._remove_group(bot, key)
                 log.info(f'[{bot}] 删除群 {key}')
                 return {'group': key, 'acl_sync': await self.sync_group(bot, key)}
             if operation != 'save' or not isinstance(data, dict) or set(data) - GROUP_FIELDS:
@@ -722,12 +724,41 @@ class Ninja3:
             await self.reply(event, '账号查询暂不可用，请联系主人')
             return
         # Final gate: after this plugin's last await and again after Sender's preparation.
-        state = 'sent'
-        for content in contents:
-            state = await self.reply(event, content, msg_type=0, gate=lambda: self.current(event, revision, acl, decisions, menu, account_snapshot=[record]))
+        def gate():
+            return self.current(event, revision, acl, decisions, menu, account_snapshot=[record])
+
+        for content in contents[:-1]:
+            state = await self.reply(event, content, msg_type=0, gate=gate)
             if state != 'sent':
                 break
+        else:
+            state = await self.send_password(event, contents[-1], record, gate)
         log.info(f'[{bot}] 账号{"列表" if name is None and resource is None else "查询"} group={group} member={member} result={state}')
+
+    async def send_password(self, event, password, record, gate):
+        bot, account = event.appid, record['id']
+        try:
+            token = await self.rotation.prepare_delivery(bot, record)
+        except (RuntimeError, sqlite3.Error, OSError) as error:
+            if not self.active:
+                await self.reply(event, CHANGED)
+                return 'stale'
+            log.warning(f'[{bot}] 忍3 无法记录密码发送 account={account} error={type(error).__name__}')
+            await self.reply(event, '账号查询暂不可用，请稍后再试')
+            return 'failed'
+        state = 'unknown'
+        try:
+            async with asyncio.timeout(DELIVERY_LEASE - 30 if token else None):
+                state = await self.reply(event, password, msg_type=0, gate=gate)
+        except TimeoutError:
+            pass
+        finally:
+            if token:
+                try:
+                    await self.rotation.finish_delivery(bot, account, token, sent=state == 'sent')
+                except (RuntimeError, sqlite3.Error, OSError) as error:
+                    log.warning(f'[{bot}] 忍3 查密后计时保存失败 account={account} error={type(error).__name__}')
+        return state
 
     def current(self, event, revision, acl, decisions, menu=None, *, account_snapshot=None, account_ids=()):
         # Unchanged accounts, open groups and module instances, and current decisions
@@ -1190,6 +1221,19 @@ class Ninja3:
                 if request.method == 'POST':
                     return web.json_response({'success': True, 'data': await self.notice_action(bot, await request.json())})
                 raise BusinessError('方法不适用', 405)
+            if len(parts) == 3 and parts[0] == 'accounts' and parts[2] == 'rotation':
+                if request.method == 'GET':
+                    changes = None
+                elif request.method == 'PATCH':
+                    changes = await request.json()
+                    if not isinstance(changes, dict):
+                        raise BusinessError('自动改密设置须为对象')
+                else:
+                    raise BusinessError('方法不适用', 405)
+                result = await self.rotation.settings(bot, parts[1], changes)
+                if result is None:
+                    raise BusinessError('账号不存在', 404)
+                return web.json_response({'success': True, 'data': result})
             if parts[0] in {'accounts', 'groups'} and len(parts) <= 2:
                 key = parts[1] if len(parts) == 2 else ''
                 if parts[0] == 'accounts':

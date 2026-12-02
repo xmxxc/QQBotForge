@@ -7,6 +7,17 @@
 <table><thead><tr><th>群（悬停或展开查看原生 ID）</th><th>备注</th><th>状态</th><th>操作</th></tr></thead><tbody id="groups"></tbody></table>
 <h2>账号</h2><form id="account"><input id="id" type="hidden"><label>名称<input id="name" required></label><label>登录账号<input id="login" autocomplete="off"></label><label>密码（编辑时留空不修改）<input id="password" type="password" autocomplete="new-password"></label><label>说明<input id="description"></label><label>地址<input id="url"></label><label>开放群（群原生 ID，逗号分隔）<input id="open-groups"></label><label><input id="enabled" type="checkbox">启用</label><button>保存账号</button><button type="button" id="account-new">新增</button></form>
 <table><thead><tr><th>名称</th><th>开放群</th><th>状态</th><th>操作</th></tr></thead><tbody id="rows"></tbody></table>
+<form id="rotation-form" hidden>
+  <h3 id="rotation-title"></h3>
+  <label><input id="rotation-cron-enabled" type="checkbox">定时改密</label>
+  <label>五段 cron<input id="rotation-cron" maxlength="256" placeholder="0 4 * * *"></label>
+  <label>账号时区<input id="rotation-timezone" maxlength="128" required placeholder="Asia/Shanghai"></label>
+  <label><input id="rotation-query-enabled" type="checkbox">查密后延时改密</label>
+  <label>延时分钟数<input id="rotation-delay" type="number" min="1" max="525600" step="1" required></label>
+  <p>每次确认发出密码后重新计时。定时任务遇到这段等待时间，会在到期时合并改密。</p>
+  <p id="rotation-pending"></p>
+  <button>保存改密设置</button><button type="button" id="rotation-close">关闭</button>
+</form>
 <h2>授权一致性</h2><p>插件开放范围与“授权管理”同时通过才可查询；不一致时保持限制。下面列出被授权管理限制的群或账号，再次保存对应群或账号即可同步。</p><pre id="acl-status"></pre><h3>授权同步记录</h3><pre id="operations"></pre>
 <h2>未授权查询通知</h2><p>同一 Bot、群、成员十分钟内只通知一次；未送达的通知保留在这里，可重试。重试不会授权或发送账密。</p><div id="notices"></div>
 <script>
@@ -20,14 +31,47 @@ function status(v){$('status').textContent=v;}
 function cell(row,v){let c=document.createElement('td');c.textContent=v;row.append(c);return c;}
 function button(parent,label,fn){let b=document.createElement('button');b.textContent=label;b.onclick=()=>Promise.resolve(fn()).catch(e=>status(e.message));parent.append(b);}
 function reset(){$('account').reset();$('id').value='';}
+let rotationSelection;
+function resetRotation(){rotationSelection=null;$('rotation-form').hidden=true;}
+function showRotation(data){
+  $('rotation-cron-enabled').checked=data.cron_enabled;
+  $('rotation-cron').value=data.cron;
+  $('rotation-timezone').value=data.timezone;
+  $('rotation-query-enabled').checked=data.after_query_enabled;
+  $('rotation-delay').value=data.delay_minutes;
+  $('rotation-pending').textContent=data.pending_at?'密码使用窗口截至 '+new Date(data.pending_at*1000).toLocaleString()+'（本地时间）':'';
+  $('rotation-form').hidden=false;
+}
+async function editRotation(account){
+  const selection={bot:$('bot').value,path:'accounts/'+encodeURIComponent(account.id)+'/rotation'};
+  rotationSelection=selection;
+  $('rotation-form').hidden=true;
+  const data=await api('GET',selection.path,undefined,selection.bot);
+  if(rotationSelection!==selection)return;
+  $('rotation-title').textContent=account.name+' · 自动改密';
+  showRotation(data);
+}
+$('rotation-close').onclick=resetRotation;
+$('rotation-form').onsubmit=async event=>{
+  event.preventDefault();
+  const selection=rotationSelection;
+  if(!selection)return;
+  const data={cron_enabled:$('rotation-cron-enabled').checked,cron:$('rotation-cron').value.trim(),timezone:$('rotation-timezone').value.trim(),after_query_enabled:$('rotation-query-enabled').checked,delay_minutes:$('rotation-delay').valueAsNumber};
+  try{
+    const saved=await api('PATCH',selection.path,data,selection.bot);
+    if(rotationSelection!==selection)return;
+    showRotation(saved);
+    status('自动改密设置已保存');
+  }catch(error){if(rotationSelection===selection)status(error.message);}
+};
 let latest=0;
 async function refresh(){const request=++latest,bot=$('bot').value,current=()=>request===latest&&bot===$('bot').value;try{let groups=await api('GET','groups',undefined,bot),accounts=await api('GET','accounts',undefined,bot),notices=await api('GET','notices',undefined,bot),report=await api('GET','status',undefined,bot),operations=await api('GET','operations',undefined,bot);if(!current())return;$('groups').replaceChildren();for(const g of groups){let row=document.createElement('tr');cell(row,'').append(named('groups',g.group));cell(row,g.name);cell(row,(g.enabled?'开放':'未开放')+(g.auto_grant?(g.enabled?'，入群自动授权':'，入群自动授权（群未开放，不生效）'):''));let actions=cell(row,'');button(actions,g.enabled?'关闭':'开放',async()=>{await api('POST','groups',{group:g.group,enabled:!g.enabled});await refresh();});button(actions,g.auto_grant?'关闭自动授权':'开启自动授权',async()=>{await api('POST','groups',{group:g.group,auto_grant:!g.auto_grant});await refresh();});button(actions,'删除',async()=>{if(confirm('删除此群并从所有账号中移除？')){await api('DELETE','groups/'+encodeURIComponent(g.group));await refresh();}});$('groups').append(row);}
-$('rows').replaceChildren();for(const a of accounts){let row=document.createElement('tr');cell(row,a.name);let open=cell(row,'');a.open_groups.forEach((g,i)=>open.append(...(i?['、']:[]),named('groups',g)));cell(row,a.enabled?'启用':'停用');let actions=cell(row,'');button(actions,'编辑',()=>{for(const k of ['id','name','login','description','url'])$(k).value=a[k];$('password').value='';$('open-groups').value=a.open_groups.join(',');$('enabled').checked=a.enabled;});button(actions,'删除',async()=>{if(confirm('删除此账号？')){await api('DELETE','accounts/'+a.id);reset();await refresh();}});$('rows').append(row);}
+$('rows').replaceChildren();for(const a of accounts){let row=document.createElement('tr');cell(row,a.name);let open=cell(row,'');a.open_groups.forEach((g,i)=>open.append(...(i?['、']:[]),named('groups',g)));cell(row,a.enabled?'启用':'停用');let actions=cell(row,'');button(actions,'编辑',()=>{for(const k of ['id','name','login','description','url'])$(k).value=a[k];$('password').value='';$('open-groups').value=a.open_groups.join(',');$('enabled').checked=a.enabled;});button(actions,'自动改密',()=>editRotation(a));button(actions,'删除',async()=>{if(confirm('删除此账号？')){await api('DELETE','accounts/'+a.id);reset();resetRotation();await refresh();}});$('rows').append(row);}
 $('notices').replaceChildren();for(const n of notices){let p=document.createElement('p');p.append(named('groups',n.group),' | ',named('members',n.member),' | '+[n.action==='list'?'账号列表':'账号查询','次数 '+n.count,'通知 '+n.notification].join(' | '));if(n.notification!=='sent')button(p,'重试通知',async()=>{await api('POST','notices',{operation:'retry',id:n.id});await refresh();});$('notices').append(p);}
 $('acl-status').textContent=report.acl!=='available'?'授权模块不可用：'+report.acl:report.restricted_by_acl.length?'与授权管理不一致：'+report.restricted_by_acl.map(s=>{const m=s.match(/^(.*?)(（入群自动授权不一致）)?$/);return names.groups[m[1]]?gname(m[1])+(m[2]||''):s;}).join('、'):'一致';$('operations').textContent=operations.map(o=>[new Date(o.created_at*1000).toLocaleString(),o.group?'群 '+gname(o.group):'账号 '+o.account,o.status,o.policy_after?'群范围 '+(o.policy_before||[]).map(gname).join(',')+' → '+o.policy_after.map(gname).join(',')+('auto_grant_after' in o?' | 入群自动授权 '+o.auto_grant_before+' → '+o.auto_grant_after:''):'资源启用 '+o.resource_before+' → '+o.resource_after].join(' | ')).join('\n');
 status('已加载 '+groups.length+' 个群、'+accounts.length+' 个账号');}catch(e){if(current())status(e.message);}}
 $('refresh').onclick=refresh;
-function clear(){++latest;names={groups:{},members:{}};reset();$('group-form').reset();for(const k of ['groups','rows','notices'])$(k).replaceChildren();$('acl-status').textContent=$('operations').textContent='';}
+function clear(){++latest;names={groups:{},members:{}};reset();resetRotation();$('group-form').reset();for(const k of ['groups','rows','notices'])$(k).replaceChildren();$('acl-status').textContent=$('operations').textContent='';}
 $('bot').onchange=()=>{clear();if($('bot').value)refresh();else status('请先选择 Bot');};
 fetch('/api/bots',{credentials:'same-origin'}).then(r=>{if(!r.ok)throw Error();return r.json();}).then(data=>{const rows=data.data?.bots||data.bots||[];if(rows.length!==1)$('bot').append(new Option(rows.length?'请选择 Bot':'未配置 Bot',''));for(const row of rows)$('bot').append(new Option((row.name||row.appid)+' ('+row.appid+')',row.appid));if(rows.length===1)refresh();else status(rows.length?'请先选择 Bot':'请先配置 Bot');}).catch(()=>status('无法读取 Bot 列表，请检查登录状态'));$('account-new').onclick=reset;
 $('group-form').onsubmit=async e=>{e.preventDefault();try{let r=await api('POST','groups',{group:$('group').value.trim(),name:$('group-name').value,enabled:$('group-enabled').checked,auto_grant:$('group-auto').checked});$('group-form').reset();await refresh();status('群已保存；授权同步：'+r.acl_sync.status);}catch(e){status(e.message);}};
