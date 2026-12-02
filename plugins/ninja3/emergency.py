@@ -18,11 +18,12 @@ from pathlib import Path
 from typing import Any, cast
 from uuid import uuid4
 
-from .password_tasks import PasswordTasks, TaskError
+from .password_tasks import IntentKeyUnavailableError, PasswordTasks, TaskError
 from .storage import ExtensionStore
 
 Record = dict[str, Any]
 PUBLIC_FIELDS = ('state', 'phase', 'generation', 'accounts', 'created_at', 'updated_at', 'notification', 'error', 'exit_requested')
+INTENT_KEY_UNAVAILABLE = 'intent_key_unavailable'
 _LIVE_RUNNERS: set[tuple[int, str]] = set()
 
 
@@ -264,7 +265,12 @@ class EmergencyMode:
                         task = await self.tasks.select(bot, account, actor)
                     await self._update_item(bot, generation, index, task=task['id'], status='running')
                     if task['state'] == 'selected':
-                        started = await self.tasks.confirm(bot, task['id'], actor)
+                        try:
+                            started = await self.tasks.confirm(bot, task['id'], actor)
+                        except IntentKeyUnavailableError:
+                            # Encryption failed inside the claim transaction, before a worker can start.
+                            await self._update_item(bot, generation, index, status='not_submitted', reason=INTENT_KEY_UNAVAILABLE)
+                            continue
                     else:
                         started = task
                     worker = self.tasks.workers.get((bot, started['id']))

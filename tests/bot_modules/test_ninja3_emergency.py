@@ -4,12 +4,15 @@ import asyncio
 import os
 import sqlite3
 
+import httpx
 import pytest
 from account_host import account_host as account_host  # noqa: F401
 from test_access_control import access_host as access_host  # noqa: F401
 from test_ninja3 import ninja as ninja  # noqa: F401
-from test_ninja3_password_tasks import CHANGE
+from test_ninja3_password_tasks import CHANGE, LOGIN, OLD
 from test_ninja3_password_tasks import changing as changing  # noqa: F401
+
+from plugins.ninja3.password_protocol import ErrorCode, VerifyResult
 
 
 async def wait_emergency(host):
@@ -23,6 +26,79 @@ async def wait_emergency(host):
 
 async def private_messages(host):
     return [message[2] for message in host.sender.messages if message[1] == 'owner-a']
+
+
+@pytest.mark.parametrize('key_unreadable', [False, True])
+async def test_emergency_key_failure_is_not_submitted_and_reported_privately(changing, monkeypatch, key_unreadable):
+    host = changing
+    login = 'synthetic-nonphone-login'
+    password = 'synthetic-account-password'
+    second = await host.setup(name='合成账号B', login=login, password=password)
+    key_file = str(host.key_file)
+    key_value = host.key_file.read_text()
+    os_detail = 'synthetic-private-os-detail'
+    if key_unreadable:
+        real_open = os.open
+
+        def deny_key(path, *args, **kwargs):
+            if path == key_file:
+                raise PermissionError(f'{os_detail} {path} {key_value} {login}')
+            return real_open(path, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, 'open', deny_key)
+            host.tasks.cipher = type(host.tasks.cipher)(key_file)
+    else:
+        host.key_file.unlink()
+        host.tasks.cipher = type(host.tasks.cipher)(key_file)
+
+    await host.event('忍3紧急模式', user='owner-a')
+    await wait_emergency(host)
+    assert not host.center.requests
+    assert await host.say('账号列表', user='MEMBERA') == []
+    state = (await host.ninja_api('GET', 'emergency'))[1]['data']
+    assert (state['state'], state['phase']) == ('active', 'complete')
+    assert [(row['status'], row['reason']) for row in state['accounts']] == [('not_submitted', 'intent_key_unavailable')] * 2
+    for row in state['accounts']:
+        child = (await host.ninja_api('GET', f'password-tasks/{row["task"]}'))[1]['data']
+        assert (child['state'], child['remote']) == ('selected', 'not_submitted')
+    receipt = (await private_messages(host))[-1]
+    assert '尚未提交 2' in receipt and '密钥不可用' in receipt and '重载忍3插件' in receipt
+    for private in (key_file, key_value, os_detail, LOGIN, OLD, login, password, host.account['id'], second['id'], '账号A', '合成账号B'):
+        assert private not in receipt
+
+    await host.plugins.reload('ninja3')
+    await host.event('忍3紧急状态', user='owner-a')
+    assert '尚未提交 2' in (await private_messages(host))[-1]
+    assert await host.say('账号列表', user='MEMBERA') == []
+    await host.event('忍3退出紧急模式', user='owner-a')
+    assert len(await host.say('账号 账号A', user='MEMBERA')) == 3
+    assert not host.center.requests
+
+
+async def test_emergency_unknown_result_stays_paused_and_points_to_verification(changing):
+    host = changing
+    host.center.change_result = httpx.ReadTimeout('synthetic-response-detail')
+
+    async def inconclusive(_values):
+        return VerifyResult(False, ErrorCode.IDENTITY)
+
+    host.tasks.verifier = inconclusive
+    await host.event('忍3紧急模式', user='owner-a')
+    await wait_emergency(host)
+    assert host.center.changes == 1
+    receipt = (await private_messages(host))[-1]
+    assert '服务端结果未知 1' in receipt and '忍3核验' in receipt
+    assert '尚未提交' not in receipt and 'synthetic-response-detail' not in receipt
+    state = (await host.ninja_api('GET', 'emergency'))[1]['data']
+    task = state['accounts'][0]['task']
+    assert state['accounts'][0]['status'] == 'unknown'
+    await host.event('忍3退出紧急模式', user='owner-a')
+    assert (await host.ninja_api('GET', 'emergency'))[1]['data']['state'] == 'exited'
+    assert await host.say('账号列表', user='MEMBERA') == ['本群暂无开放账号']
+    await host.event(f'忍3核验 {task}', user='owner-a')
+    await host.finished()
+    assert host.center.changes == 1
 
 
 async def test_enter_persists_before_all_account_tasks_and_exit_restores_only_resolved_accounts(changing):

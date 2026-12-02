@@ -50,6 +50,10 @@ class TaskError(ValueError):
     """Only fixed, safe messages cross the application boundary."""
 
 
+class IntentKeyUnavailableError(TaskError):
+    """The local encryption key was unavailable before the task could start."""
+
+
 class SupersededError(TaskError):
     """This executor no longer owns the intent: released, cancelled, retried or completed."""
 
@@ -95,7 +99,7 @@ class IntentCipher:
 
     def seal(self, value: Record) -> str:
         if self._fernet is None:
-            raise TaskError('待用密码密钥不可用，改密未开始')
+            raise IntentKeyUnavailableError('待用密码密钥不可用，改密未开始')
         return self._fernet.encrypt(json.dumps(value, ensure_ascii=False).encode()).decode()
 
     def open(self, value: str) -> Record:
