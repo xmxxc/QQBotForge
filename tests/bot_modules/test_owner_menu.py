@@ -1,4 +1,6 @@
 """Owner menu through real Event parsing, module hooks and temporary stores."""
+import asyncio
+import re
 import shutil
 from pathlib import Path
 
@@ -58,6 +60,144 @@ async def private_group(h):
     await h.event('主人菜单', user='owner-a')
     h.texts()
     await press(h, '未知群（…up-a）', group='')
+
+
+async def rotation_accounts(h, *, group):
+    await h.say('主人菜单', user='owner-a', group=group or 'group-a')
+    if not group:
+        await private_group(h)
+    await press(h, '忍3', group=group)
+    return await press(h, '自动改密', group=group)
+
+
+@pytest.mark.parametrize('group', ['', 'group-a'])
+async def test_account_rotation_switches_and_qq_button_format(menu, group):
+    h = menu
+    account = await h.setup(login='fake-rotation-login', password='fake-rotation-password')
+    second = await h.setup(name='账号B')
+    await h.setup(bot='bot-b', group='group-b', name='另一个 Bot 的账号')
+    path = f'accounts/{account["id"]}/rotation'
+    assert (await h.ninja_api('GET', path))[1]['data']['cron_enabled'] is False
+
+    messages = await rotation_accounts(h, group=group)
+    assert '另一个 Bot 的账号' not in str(messages)
+    assert '账号A' in str(messages) and '账号B' in str(messages)
+    messages += await press(h, '选择 1', group=group)
+    assert '定时改密：关闭' in str(messages) and '查密后延时改密：关闭' in str(messages)
+    buttons = h.sender.keyboards[-1]
+    assert_button_permissions(buttons, {'type': 0, 'specify_user_ids': ['owner-a']} if group else {'type': 2})
+    wire = build_keyboard(buttons, 'bot-a')['content']['rows']
+    for row in wire:
+        for entry in row['buttons']:
+            assert entry['action']['type'] == 1
+            assert re.fullmatch(r'om:[0-9a-f]{32}:[0-9]{1,2}', entry['action']['data'])
+
+    messages += await press(h, '开启定时改密', group=group)
+    assert '先到后台填写有效的五段 cron' in str(messages)
+    assert (await h.ninja_api('GET', path))[1]['data']['cron_enabled'] is False
+    assert (await h.ninja_api('PATCH', path, {'cron': '0 4 * * *', 'timezone': 'UTC', 'delay_minutes': 37}))[0] == 200
+    messages += await press(h, '开启定时改密', group=group)
+    messages += await press(h, '开启查密后延时改密', group=group)
+    messages += await press(h, '关闭定时改密', group=group)
+    assert (await h.ninja_api('GET', path))[1]['data'] == {
+        'cron_enabled': False, 'cron': '0 4 * * *', 'timezone': 'UTC',
+        'after_query_enabled': True, 'delay_minutes': 37, 'pending_at': None,
+    }
+    messages += await press(h, '关闭查密后延时改密', group=group)
+    assert (await h.ninja_api('GET', path))[1]['data']['after_query_enabled'] is False
+    other = (await h.ninja_api('GET', f'accounts/{second["id"]}/rotation'))[1]['data']
+    assert not other['cron_enabled'] and not other['after_query_enabled']
+    for value in ('fake-rotation-login', 'fake-rotation-password', account['id'], '0 4 * * *'):
+        assert value not in str((messages, h.sender.keyboards))
+
+
+async def test_account_rotation_switch_merges_with_concurrent_web_patch(menu):
+    h = menu
+    account = await h.setup()
+    path = f'accounts/{account["id"]}/rotation'
+    await h.ninja_api('PATCH', path, {'cron': '0 4 * * *'})
+    await rotation_accounts(h, group='')
+    await press(h, '选择 1', group='')
+    turn_on = button(h, '开启定时改密')
+
+    updated, _ = await asyncio.gather(
+        h.ninja_api('PATCH', path, {'cron': '30 6 * * *', 'timezone': 'Asia/Tokyo', 'delay_minutes': 31, 'after_query_enabled': True}),
+        h.click(turn_on, user='owner-a'),
+    )
+    assert updated[0] == 200
+    assert (await h.ninja_api('GET', path))[1]['data'] == {
+        'cron_enabled': True, 'cron': '30 6 * * *', 'timezone': 'Asia/Tokyo',
+        'after_query_enabled': True, 'delay_minutes': 31, 'pending_at': None,
+    }
+    await h.click(turn_on, user='owner-a')
+    assert (await h.ninja_api('GET', path))[1]['data']['cron_enabled'] is True
+
+
+@pytest.mark.parametrize('change', ['other_owner', 'removed_owner', 'other_bot', 'other_group', 'other_scene', 'disabled', 'deleted'])
+async def test_account_rotation_rejects_wrong_callback_or_changed_account(menu, monkeypatch, change):
+    from core.base.config import cfg
+
+    h = menu
+    account = await h.setup()
+    account_path = f'accounts/{account["id"]}'
+    await rotation_accounts(h, group='group-a')
+    await press(h, '选择 1')
+    turn_on = button(h, '开启查密后延时改密')
+
+    user, group, bot = 'owner-a', 'group-a', 'bot-a'
+    if change == 'other_owner':
+        user = 'second-owner'
+        monkeypatch.setitem(cfg.get_bot_config(bot), 'owner_ids', ['owner-a', user])
+    elif change == 'removed_owner':
+        monkeypatch.setitem(cfg.get_bot_config(bot), 'owner_ids', [])
+    elif change == 'other_bot':
+        user, bot = 'owner-b', 'bot-b'
+    elif change in {'other_group', 'other_scene'}:
+        group = 'group-b' if change == 'other_group' else ''
+    elif change == 'disabled':
+        assert (await h.ninja_api('PATCH', account_path, {'enabled': False}))[0] == 200
+    else:
+        assert (await h.ninja_api('DELETE', account_path))[0] == 200
+
+    await h.click(turn_on, user=user, group=group, bot=bot)
+    response = str(h.texts())
+    assert any(reason in response for reason in ('仅主人可用', '不匹配', '账号已停用', '账号不存在'))
+    assert '设置已保存' not in response
+    status, state = await h.ninja_api('GET', account_path + '/rotation')
+    if change == 'deleted':
+        assert status == 404
+    else:
+        assert status == 200 and not state['data']['after_query_enabled']
+
+
+async def test_account_rotation_checks_owner_again_at_write_boundary(menu, monkeypatch):
+    from core.base.config import cfg
+
+    h = menu
+    account = await h.setup()
+    await rotation_accounts(h, group='')
+    await press(h, '选择 1', group='')
+    turn_on = button(h, '开启查密后延时改密')
+    store = h.ninja().store
+    original = store.atomic
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def hold_transaction(action):
+        entered.set()
+        await release.wait()
+        return await original(action)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, 'atomic', hold_transaction)
+        click = asyncio.create_task(h.click(turn_on, user='owner-a'))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            patch.setitem(cfg.get_bot_config('bot-a'), 'owner_ids', [])
+        finally:
+            release.set()
+            await click
+    assert '菜单状态已变化' in str(h.texts())
+    assert not (await h.ninja_api('GET', f'accounts/{account["id"]}/rotation'))[1]['data']['after_query_enabled']
 
 
 async def members(h, count):

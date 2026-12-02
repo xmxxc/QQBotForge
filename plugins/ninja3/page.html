@@ -33,7 +33,8 @@ function button(parent,label,fn){let b=document.createElement('button');b.textCo
 function reset(){$('account').reset();$('id').value='';}
 let rotationSelection;
 function resetRotation(){rotationSelection=null;$('rotation-form').hidden=true;}
-function showRotation(data){
+function showRotation(selection,data){
+  selection.settings=data;
   $('rotation-cron-enabled').checked=data.cron_enabled;
   $('rotation-cron').value=data.cron;
   $('rotation-timezone').value=data.timezone;
@@ -49,18 +50,20 @@ async function editRotation(account){
   const data=await api('GET',selection.path,undefined,selection.bot);
   if(rotationSelection!==selection)return;
   $('rotation-title').textContent=account.name+' · 自动改密';
-  showRotation(data);
+  showRotation(selection,data);
 }
 $('rotation-close').onclick=resetRotation;
 $('rotation-form').onsubmit=async event=>{
   event.preventDefault();
   const selection=rotationSelection;
-  if(!selection)return;
+  if(!selection?.settings)return;
   const data={cron_enabled:$('rotation-cron-enabled').checked,cron:$('rotation-cron').value.trim(),timezone:$('rotation-timezone').value.trim(),after_query_enabled:$('rotation-query-enabled').checked,delay_minutes:$('rotation-delay').valueAsNumber};
+  const changes=Object.fromEntries(Object.entries(data).filter(([key,value])=>value!==selection.settings[key]));
+  if(!Object.keys(changes).length){status('设置没有改动');return;}
   try{
-    const saved=await api('PATCH',selection.path,data,selection.bot);
+    const saved=await api('PATCH',selection.path,changes,selection.bot);
     if(rotationSelection!==selection)return;
-    showRotation(saved);
+    showRotation(selection,saved);
     status('自动改密设置已保存');
   }catch(error){if(rotationSelection===selection)status(error.message);}
 };

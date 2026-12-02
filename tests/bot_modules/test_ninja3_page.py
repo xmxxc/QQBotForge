@@ -150,6 +150,16 @@ async def test_account_form_new_edit_delete_and_rejection_in_a_real_browser(ninj
                 'cron_enabled': True, 'cron': '0 4 * * *', 'timezone': 'Asia/Shanghai',
                 'after_query_enabled': True, 'delay_minutes': 17, 'pending_at': None,
             }
+            # A switch changed elsewhere while the form was open survives editing only the delay.
+            rotation_path = f'accounts/{a["id"]}/rotation'
+            assert (await host.ninja_api('PATCH', rotation_path, {'after_query_enabled': False}))[0] == 200
+            await page.fill('#rotation-delay', '29')
+            async with page.expect_response(lambda response: '/rotation' in response.url and response.request.method == 'PATCH') as submitted:
+                await page.click('#rotation-form button:not([type])')
+            saved_rotation = await submitted.value
+            assert saved_rotation.ok and saved_rotation.request.post_data_json == {'delay_minutes': 29}
+            assert (await saved_rotation.json())['data']['after_query_enabled'] is False
+            await page.wait_for_function("() => !document.getElementById('rotation-query-enabled').checked")
             await page.click('#rows tr:has-text("账号B") button:text-is("自动改密")')
             await page.wait_for_selector('#rotation-title:has-text("账号B")', state='visible')
             assert not await page.is_checked('#rotation-cron-enabled') and not await page.is_checked('#rotation-query-enabled')
