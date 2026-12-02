@@ -64,7 +64,9 @@ Windows 没有等价的继承式文件锁交接；检查、更新到最新、指
 
 `sync-upstream.yml` 每周一 05:23 UTC 检查 ElainaCore/ElainaBot_v2 main。提议脚本从工作流所在的提交检出。脚本先固定上游提交，与本仓库 main 比较。无新提交即结束。有新提交时，依次查找从 `ElainaCore:main` 和从本仓库预备分支发出的打开 PR，核对两端的仓库、分支和提交后复用。
 
-需要创建 PR 时，由维护者事先在 `xmxxc/QQBotForge` 准备 `sync/upstream-<上游完整 SHA>` 分支并使其指向该上游提交。工作流读取并核对分支后，用同仓分支创建 PR。若缺少分支，运行日志会给出仓库、所需分支和提交。遇到 HTTP 422 时，工作流重查两条路线，复用符合条件的打开 PR。失败日志记录路线、API 状态、可公开的原因类别和后续动作。
+需要创建 PR 时，由维护者事先在 `xmxxc/QQBotForge` 准备 `sync/upstream-<上游完整 SHA>` 分支并使其指向该上游提交。工作流核对分支后，在发送同仓创建请求前紧接着重查两条路线，优先复用符合条件的打开 PR。若缺少分支，运行日志会给出仓库、所需分支和提交。遇到 HTTP 422 时，工作流重查两条路线，复用符合条件的打开 PR。失败日志记录路线、API 状态、可公开的原因类别和后续动作。[#197](https://github.com/xmxxc/QQBotForge/issues/197) 的历史 HTTP 422 发生在创建 PR 时，具体原因仍待证实。
+
+GitHub 的 PR 列表查询和创建是独立请求，API 未提供按两端提交 SHA 跨来源分支执行「查无即建」的原子操作。工作流并发组只覆盖同组运行，外部参与者仍可在两个请求之间用不同来源分支创建 PR。成功创建并核对同仓 PR 后，工作流只读检查一次跨仓候选。若当次读到两个来源均有相同 base 和 head SHA 的打开 PR，日志记录两个 PR 链接、来源和目标分支以及精确 SHA，由维护者协调取舍。当次查询只能观察已经可见的候选。 [GitHub PR API](https://docs.github.com/en/rest/pulls/pulls#list-pull-requests) · [工作流并发组](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency)
 
 遇到合并冲突，由维护者另建解决冲突的 PR 并验证该候选。GitHub 仍在计算可合并性时，工作流有限重查。若仍未确定，则回写待计算状态并跳过合并树 CI，维护者可稍后重新运行。所有同步 PR 都由主人审查后决定是否合并。
 

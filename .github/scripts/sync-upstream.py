@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import sys
 from time import sleep
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
@@ -94,7 +95,10 @@ def sha(value):
 
 def find_pr(api, head):
     query = urlencode({'state': 'open', 'base': BASE, 'head': head})
-    return next(iter(api('GET', f'{PULLS}?{query}')), None)
+    prs = api('GET', f'{PULLS}?{query}')
+    if not isinstance(prs, list) or (prs and not isinstance(prs[0], dict)):
+        raise RuntimeError('GitHub 未返回有效的打开 PR 列表，请重试')
+    return prs[0] if prs else None
 
 
 def create_pr(api, run_url, head):
@@ -125,24 +129,32 @@ def reuse_pr(api, mirror_ref, base_sha, upstream_sha):
     return None
 
 
-def describe_pr(api, pr, head_repo, head_ref, base_sha, upstream_sha):
-    number = pr.get('number')
+def read_pr(api, number, head_repo, head_ref, base_sha, upstream_sha):
     if type(number) is not int or number < 1:
         raise RuntimeError('GitHub 未返回有效的 PR 编号，请重试')
+    pr = api('GET', f'{PULLS}/{number}')
+    if not isinstance(pr, dict):
+        raise RuntimeError(f'GitHub 未返回 PR #{number} 的有效详情，请重试')
+    for side, repository, ref, commit in (
+        ('base', REPOSITORY, BASE, base_sha),
+        ('head', head_repo, head_ref, upstream_sha),
+    ):
+        endpoint = pr.get(side)
+        repo = endpoint.get('repo') if isinstance(endpoint, dict) else None
+        if not isinstance(repo, dict) or (repo.get('full_name'), endpoint.get('ref'), endpoint.get('sha')) != (repository, ref, commit):
+            raise RuntimeError(f'PR #{number} 的 {side} 与已验证仓库、分支或提交不一致，请核对现有 PR 后重试')
+    if pr.get('state') != 'open':
+        raise RuntimeError(f'PR #{number} 已离开打开状态，请重试')
+    return pr
+
+
+def describe_pr(api, pr, head_repo, head_ref, base_sha, upstream_sha):
+    number = pr.get('number')
     mergeability = 'pending'
     for attempt in range(MERGEABILITY_READS):
         if attempt:
             sleep(2)
-        pr = api('GET', f'{PULLS}/{number}')
-        for side, repository, ref, commit in (
-            ('base', REPOSITORY, BASE, base_sha),
-            ('head', head_repo, head_ref, upstream_sha),
-        ):
-            endpoint = pr[side]
-            if ((endpoint.get('repo') or {}).get('full_name'), endpoint.get('ref'), endpoint.get('sha')) != (repository, ref, commit):
-                raise RuntimeError(f'PR #{number} 的 {side} 与已验证仓库、分支或提交不一致，请核对现有 PR 后重试')
-        if pr['state'] != 'open':
-            raise RuntimeError(f'PR #{number} 已离开打开状态，请重试')
+        pr = read_pr(api, number, head_repo, head_ref, base_sha, upstream_sha)
         mergeable = pr.get('mergeable')
         if isinstance(mergeable, bool):
             mergeability = 'ready' if mergeable else 'conflict'
@@ -153,6 +165,25 @@ def describe_pr(api, pr, head_repo, head_ref, base_sha, upstream_sha):
         'base_sha': base_sha,
         'mergeability': mergeability,
     }
+
+
+def report_concurrent_pr(api, created_number, mirror_ref, base_sha, upstream_sha):
+    pr_url = f'https://github.com/{REPOSITORY}/pull/'
+    try:
+        cross_pr = find_pr(api, UPSTREAM_HEAD)
+        if cross_pr is None:
+            return
+        cross_number = cross_pr.get('number')
+        read_pr(api, cross_number, UPSTREAM, BASE, base_sha, upstream_sha)
+    except RuntimeError as error:
+        print(f'{pr_url}{created_number} 创建后并存核对未完成。{error}。请维护者核对两条来源分支的打开 PR。', file=sys.stderr)
+        return
+    print(
+        f'发现并存的打开 PR。{pr_url}{created_number}（{REPOSITORY}:{mirror_ref}）和 '
+        f'{pr_url}{cross_number}（{UPSTREAM}:{BASE}）均以 {REPOSITORY}:{BASE} 为目标，'
+        f'base {base_sha}，head {upstream_sha}。请维护者协调保留哪张 PR，并处理另一张。',
+        file=sys.stderr,
+    )
 
 
 def propose(api, run_url):
@@ -180,6 +211,9 @@ def propose(api, run_url):
     ):
         raise RuntimeError(f'同仓预备分支的引用或 SHA 不一致。{prepare_hint}')
 
+    existing = reuse_pr(api, mirror_ref, base_sha, upstream_sha)
+    if existing is not None:
+        return existing
     try:
         pr = create_pr(api, run_url, mirror_ref)
     except ApiError as error:
@@ -193,9 +227,11 @@ def propose(api, run_url):
             raise RuntimeError(f'同仓创建（{mirror_ref}）失败。{error}。重查跨仓和同仓均未找到可复用的打开 PR') from None
         return existing
     try:
-        return describe_pr(api, pr, REPOSITORY, mirror_ref, base_sha, upstream_sha)
+        created = describe_pr(api, pr, REPOSITORY, mirror_ref, base_sha, upstream_sha)
     except RuntimeError as error:
         raise RuntimeError(f'同仓创建（{mirror_ref}）后核对 PR 失败。{error}') from None
+    report_concurrent_pr(api, created['pr_number'], mirror_ref, base_sha, upstream_sha)
+    return created
 
 
 def main():

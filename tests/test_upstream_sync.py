@@ -113,12 +113,72 @@ def test_prepared_branch_works_when_cross_fork_creation_would_be_forbidden():
     assert 'head_repo' not in posts[0]
 
 
+@pytest.mark.parametrize('route', ['cross', 'mirror'])
+def test_reuses_pr_opened_while_reading_prepared_branch(route):
+    module, api, calls = fake_api()
+    opened = False
+    query = CROSS_QUERY if route == 'cross' else MIRROR_QUERY
+    candidate = pull() if route == 'cross' else pull(FORK, MIRROR)
+
+    def external_proposal(method, path, body=None):
+        nonlocal opened
+        if (method, path) == ('GET', query) and opened:
+            return [{'number': 43}]
+        if (method, path) == ('GET', f'{ROOT}/pulls/43'):
+            return {**candidate, 'number': 43}
+        if path == f'{ROOT}/git/ref/heads/{MIRROR}':
+            opened = True
+        return api(method, path, body)
+
+    assert module.propose(external_proposal, 'run')['pr_number'] == 43
+    assert all(method == 'GET' for method, _, _ in calls)
+
+
+@pytest.mark.parametrize('case', ['matching', 'moved', 'malformed'])
+def test_successful_create_checks_for_a_concurrent_cross_repo_pr(capsys, case):
+    module, api, calls = fake_api()
+    opened = False
+
+    def external_proposal(method, path, body=None):
+        nonlocal opened
+        if method == 'POST':
+            # Another actor opens a different head after both preflight lists. Both creates succeed.
+            opened = True
+        if (method, path) == ('GET', CROSS_QUERY) and opened:
+            if case == 'malformed':
+                return ['synthetic-private']
+            return [{'number': 43}]
+        if (method, path) == ('GET', f'{ROOT}/pulls/43'):
+            head_sha = 'f' * 40 if case == 'moved' else UPSTREAM_SHA
+            return {**pull(head_sha=head_sha), 'number': 43, 'html_url': 'https://example.invalid/synthetic-private'}
+        return api(method, path, body)
+
+    result = module.propose(external_proposal, 'run')
+    assert result == {'pr_number': 42, 'upstream_sha': UPSTREAM_SHA, 'base_sha': BASE_SHA, 'mergeability': 'ready'}
+    assert [(method, path) for method, path, _ in calls if method != 'GET'] == [('POST', f'{ROOT}/pulls')]
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert 'synthetic-private' not in captured.err
+    if case == 'matching':
+        assert '发现并存' in captured.err
+        assert f'https://github.com/{FORK}/pull/42（{FORK}:{MIRROR}）' in captured.err
+        assert f'https://github.com/{FORK}/pull/43（{UPSTREAM}:main）' in captured.err
+        assert f'{FORK}:main' in captured.err
+        assert f'base {BASE_SHA}' in captured.err and f'head {UPSTREAM_SHA}' in captured.err
+        assert '请维护者协调' in captured.err
+    else:
+        assert '并存核对未完成' in captured.err
+        assert '发现并存' not in captured.err
+
+
 @pytest.mark.parametrize('race', ['cross', 'mirror'])
 def test_422_reuses_a_concurrently_created_pr(race):
     module, api, calls = fake_api(race=race)
     assert module.propose(api, 'run')['pr_number'] == 42
-    assert calls.count(('GET', CROSS_QUERY, None)) == 2
-    assert calls.count(('GET', MIRROR_QUERY, None)) == (2 if race == 'mirror' else 1)
+    post_index = next(index for index, (method, _, _) in enumerate(calls) if method == 'POST')
+    queries = [('GET', CROSS_QUERY, None), ('GET', MIRROR_QUERY, None)]
+    assert calls[post_index - 2 : post_index] == queries
+    assert calls[post_index + 1 : -1] == (queries if race == 'mirror' else queries[:1])
     assert calls[-1] == ('GET', f'{ROOT}/pulls/42', None)
     assert [body['head'] for method, _, body in calls if method == 'POST'] == [MIRROR]
 
@@ -284,7 +344,7 @@ def test_creation_failure_reports_route_cause_recheck_and_action(monkeypatch, st
         assert calls[-2:] == [('GET', CROSS_QUERY, None), ('GET', MIRROR_QUERY, None)]
     else:
         assert '创建后未重查 PR' in message
-        assert calls.count(('GET', CROSS_QUERY, None)) == calls.count(('GET', MIRROR_QUERY, None)) == 1
+        assert calls[-1][:2] == ('POST', f'{ROOT}/pulls')
 
 
 def test_failed_recheck_preserves_both_errors_and_stops():
