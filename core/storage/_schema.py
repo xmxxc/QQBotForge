@@ -265,6 +265,24 @@ def _table_exists(conn, name):
     ).fetchone() is not None
 
 
+def _ensure_group_profiles(conn):
+    # 旧版本重建 groups_users 时不影响扩展表；旧版本的显式退群删除也清理扩展数据。
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS group_profiles (
+            group_id TEXT PRIMARY KEY,
+            group_finger_memo TEXT NOT NULL DEFAULT '',
+            group_class_text TEXT NOT NULL DEFAULT '',
+            group_tags TEXT NOT NULL DEFAULT '[]'
+        )"""
+    )
+    conn.execute(
+        """CREATE TRIGGER IF NOT EXISTS delete_group_profile AFTER DELETE ON groups_users
+        BEGIN
+            DELETE FROM group_profiles WHERE group_id=OLD.group_id;
+        END"""
+    )
+
+
 def _rebuild_groups_users(conn):
     """将旧群数据表合并到 groups_users，并调整为指定列顺序。
 
@@ -517,6 +535,7 @@ def migrate_data_db(conn, *, thorough_verify=False):
     try:
         conn.execute('BEGIN IMMEDIATE')
         _rebuild_groups_users(conn)
+        _ensure_group_profiles(conn)
         conn.execute(_FULL_ACCESS_INDEX)
         conn.execute(f'PRAGMA user_version = {_DATA_SCHEMA_USER_VERSION}')
         conn.commit()
@@ -541,6 +560,7 @@ def _migrate_data_tables(conn):
                 and not _table_exists(conn, 'group_bot_admin')
                 and not _table_exists(conn, 'full_access_groups')
             ):
+                _ensure_group_profiles(conn)
                 conn.execute(_FULL_ACCESS_INDEX)
                 conn.commit()
                 return
