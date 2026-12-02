@@ -1,20 +1,24 @@
 """忍者必须死3 owner page: real DOM behaviour against the real plugin routes (fake data only)."""
 
+import asyncio
 import os
 import shutil
+from functools import partial
 from html.parser import HTMLParser
 from pathlib import Path
 
 import httpx
 import pytest
 from account_host import account_host as account_host  # noqa: F401
+from cryptography.fernet import Fernet
 from test_access_control import access_host as access_host  # noqa: F401
 from test_ninja3 import ninja as ninja  # noqa: F401
 from test_ninja3_emergency import private_messages, wait_emergency
+from test_ninja3_password_tasks import FakeCenter, task_info
 from test_ninja3_password_tasks import changing as changing  # noqa: F401
 from test_ninja3_password_tasks import forbid_game_network as forbid_game_network  # noqa: F401
 
-from plugins.ninja3.password_protocol import ErrorCode, VerifyResult
+from plugins.ninja3.password_protocol import verify_password
 
 PAGE = Path(__file__).absolute().parents[2] / 'plugins/ninja3/page.html'
 # Named form controls override these HTMLFormElement members ([LegacyOverrideBuiltIns]).
@@ -58,7 +62,8 @@ def chrome():
     return path
 
 
-async def test_owner_finds_a_current_verification_command_on_the_real_emergency_page(changing, monkeypatch):
+@pytest.mark.parametrize('verified', [True, False], ids=['verified', 'exhausted'])
+async def test_owner_can_verify_from_the_real_emergency_page_after_key_recovery(changing, monkeypatch, verified):
     executable = chrome()
     from aiohttp import web
     from aiohttp.test_utils import TestServer
@@ -70,14 +75,22 @@ async def test_owner_finds_a_current_verification_command_on_the_real_emergency_
 
     host = changing
     host.center.change_result = httpx.ReadTimeout('synthetic-response-detail')
+    original_key = host.key_file.read_bytes()
+    monkeypatch.setenv('NINJA3_INTENT_KEY_FILE', str(host.key_file))
+    change = host.tasks.protocol
+    verification_center = FakeCenter()
+    matching_identity = verification_center.identity
+    verification_center.identity = {}
+    verifier = partial(verify_password, transport=httpx.MockTransport(verification_center.handle))
 
-    async def inconclusive(_values):
-        return VerifyResult(False, ErrorCode.IDENTITY)
+    async def reload_key(key):
+        host.key_file.write_bytes(key)
+        await host.plugins.reload('ninja3')
+        host.tasks = host.ninja().password_tasks
+        host.tasks.protocol = change
+        host.tasks.verifier = verifier
 
-    async def verified(_values):
-        return VerifyResult(True, ErrorCode.NONE)
-
-    host.tasks.verifier = inconclusive
+    host.tasks.verifier = verifier
     await host.event('忍3紧急模式', user='owner-a', group='group-a')
     await wait_emergency(host)
     receipt = (await private_messages(host))[-1]
@@ -111,12 +124,60 @@ async def test_owner_finds_a_current_verification_command_on_the_real_emergency_
             await expect(page.locator('#emergency-status')).to_have_text('暂无紧急改密记录')
             await page.select_option('#bot', 'bot-a')
             await expect(command).to_have_text(qq_command)
-            host.tasks.verifier = verified
+            task = {'id': qq_command.split()[1]}
+            before = await task_info(host, task)
+            assert before['verification_attempts'] == 1
+            assert len(verification_center.requests) == 3
+            change_requests = len(host.center.requests)
+
+            await reload_key(Fernet.generate_key())
+            await page.get_by_role('button', name='重新加载').click()
+            await expect(row).to_contain_text('待既有密钥恢复后核验')
+            await expect(command).to_have_count(0)
+            await host.event('忍3紧急状态', user='owner-a')
+            receipt = (await private_messages(host))[-1]
+            assert '待密钥恢复 1' in receipt and '恢复同一密钥' in receipt and '当前可核验' not in receipt
+            assert task['id'] not in receipt
+
             await host.event(qq_command, user='owner-a')
             await host.finished()
+            hint = '待用密码无法恢复，请恢复同一密钥及读取权限并重载忍3插件，账号保持暂停'
+            assert (await private_messages(host))[-1] == hint
+            status, response = await host.action(task, 'verify')
+            assert status == 422 and response['error'] == hint
+            await host.finished()
+            after = await task_info(host, task)
+            assert after == before
+            assert host.tasks.is_paused('bot-a', host.account['id'])
+            assert len(verification_center.requests) == 3
+            assert len(host.center.requests) == change_requests
+
+            await reload_key(original_key)
             await page.get_by_role('button', name='重新加载').click()
-            await expect(row).to_contain_text('已核验成功')
+            await expect(command).to_have_text(qq_command)
+            if verified:
+                verification_center.identity = matching_identity
+            verification_center.block_path = '/env.js'
+            await host.event(qq_command, user='owner-a')
+            try:
+                await asyncio.wait_for(verification_center.entered.wait(), timeout=5)
+                status, response = await host.action(task, 'verify')
+                assert status == 422 and response['error'] == '任务正在处理中，请稍后再核验'
+            finally:
+                verification_center.release.set()
+            await host.finished()
+            await page.get_by_role('button', name='重新加载').click()
+            await expect(row).to_contain_text('已核验成功' if verified else '核验次数已用完，请人工核对')
             await expect(command).to_have_count(0)
+            after = await task_info(host, task)
+            assert after['verification_attempts'] == 2
+            assert host.tasks.is_paused('bot-a', host.account['id']) is not verified
+            if not verified:
+                await host.event(qq_command, user='owner-a')
+                assert '核验次数已达上限' in (await private_messages(host))[-1]
+                assert (await task_info(host, task))['verification_attempts'] == 2
+            assert len(verification_center.requests) == 6
+            assert len(host.center.requests) == change_requests
             assert host.center.changes == 1
         finally:
             await browser.close()
