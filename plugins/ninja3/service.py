@@ -273,7 +273,7 @@ class Ninja3:
 
     @staticmethod
     def public(account):
-        return {k: v for k, v in account.items() if k != 'password'}
+        return {k: v for k, v in account.items() if k not in {'password', 'identity_version'}}
 
     async def validate_account(self, bot, data, key='', *, create=False):
         if not isinstance(data, dict) or set(data) - ACCOUNT_FIELDS:

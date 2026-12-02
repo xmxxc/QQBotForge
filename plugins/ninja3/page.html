@@ -16,7 +16,7 @@
   <label>延时分钟数<input id="rotation-delay" type="number" min="1" max="525600" step="1" required></label>
   <p>每次确认发出密码后重新计时。定时任务遇到这段等待时间，会在到期时合并改密。</p>
   <p id="rotation-pending"></p>
-  <button>保存改密设置</button><button type="button" id="rotation-close">关闭</button>
+  <button id="rotation-save">保存改密设置</button><button type="button" id="rotation-close">关闭</button>
 </form>
 <h2>授权一致性</h2><p>插件开放范围与“授权管理”同时通过才可查询；不一致时保持限制。下面列出被授权管理限制的群或账号，再次保存对应群或账号即可同步。</p><pre id="acl-status"></pre><h3>授权同步记录</h3><pre id="operations"></pre>
 <h2>未授权查询通知</h2><p>同一 Bot、群、成员十分钟内只通知一次；未送达的通知保留在这里，可重试。重试不会授权或发送账密。</p><div id="notices"></div>
@@ -31,19 +31,32 @@ function status(v){$('status').textContent=v;}
 function cell(row,v){let c=document.createElement('td');c.textContent=v;row.append(c);return c;}
 function button(parent,label,fn){let b=document.createElement('button');b.textContent=label;b.onclick=()=>Promise.resolve(fn()).catch(e=>status(e.message));parent.append(b);}
 function reset(){$('account').reset();$('id').value='';}
-let rotationSelection;
+const rotationFields=Object.entries({
+  cron_enabled:['rotation-cron-enabled','checked'],
+  cron:['rotation-cron','value'],
+  timezone:['rotation-timezone','value'],
+  after_query_enabled:['rotation-query-enabled','checked'],
+  delay_minutes:['rotation-delay','value']
+});
+let rotationSelection,rotationSaving=false;
 function resetRotation(){rotationSelection=null;$('rotation-form').hidden=true;}
-function showRotation(selection,data){
+function showRotation(selection,data,submitted){
   selection.settings=data;
-  $('rotation-cron-enabled').checked=data.cron_enabled;
-  $('rotation-cron').value=data.cron;
-  $('rotation-timezone').value=data.timezone;
-  $('rotation-query-enabled').checked=data.after_query_enabled;
-  $('rotation-delay').value=data.delay_minutes;
+  let edited=false;
+  for(const [key,[id,property]] of rotationFields){
+    const control=$(id);
+    if(submitted&&control[property]!==submitted[key]){
+      edited=true;
+      continue;
+    }
+    control[property]=data[key];
+  }
   $('rotation-pending').textContent=data.pending_at?'密码使用窗口截至 '+new Date(data.pending_at*1000).toLocaleString()+'（本地时间）':'';
   $('rotation-form').hidden=false;
+  return edited;
 }
 async function editRotation(account){
+  if(rotationSaving){status('正在保存改密设置，请稍候');return;}
   const selection={bot:$('bot').value,path:'accounts/'+encodeURIComponent(account.id)+'/rotation'};
   rotationSelection=selection;
   $('rotation-form').hidden=true;
@@ -56,16 +69,26 @@ $('rotation-close').onclick=resetRotation;
 $('rotation-form').onsubmit=async event=>{
   event.preventDefault();
   const selection=rotationSelection;
-  if(!selection?.settings)return;
-  const data={cron_enabled:$('rotation-cron-enabled').checked,cron:$('rotation-cron').value.trim(),timezone:$('rotation-timezone').value.trim(),after_query_enabled:$('rotation-query-enabled').checked,delay_minutes:$('rotation-delay').valueAsNumber};
+  if(rotationSaving||!selection?.settings)return;
+  const submitted=Object.fromEntries(rotationFields.map(([key,[id,property]])=>[key,$(id)[property]]));
+  const data={...submitted,cron:submitted.cron.trim(),timezone:submitted.timezone.trim(),delay_minutes:$('rotation-delay').valueAsNumber};
   const changes=Object.fromEntries(Object.entries(data).filter(([key,value])=>value!==selection.settings[key]));
   if(!Object.keys(changes).length){status('设置没有改动');return;}
+  const save=$('rotation-save');
+  rotationSaving=true;
+  save.disabled=true;
+  save.textContent='保存中…';
   try{
     const saved=await api('PATCH',selection.path,changes,selection.bot);
     if(rotationSelection!==selection)return;
-    showRotation(selection,saved);
-    status('自动改密设置已保存');
+    const edited=showRotation(selection,saved,submitted);
+    status(edited?'本次设置已保存，表单还有未保存的修改':'自动改密设置已保存');
   }catch(error){if(rotationSelection===selection)status(error.message);}
+  finally{
+    rotationSaving=false;
+    save.disabled=false;
+    save.textContent='保存改密设置';
+  }
 };
 let latest=0;
 async function refresh(){const request=++latest,bot=$('bot').value,current=()=>request===latest&&bot===$('bot').value;try{let groups=await api('GET','groups',undefined,bot),accounts=await api('GET','accounts',undefined,bot),notices=await api('GET','notices',undefined,bot),report=await api('GET','status',undefined,bot),operations=await api('GET','operations',undefined,bot);if(!current())return;$('groups').replaceChildren();for(const g of groups){let row=document.createElement('tr');cell(row,'').append(named('groups',g.group));cell(row,g.name);cell(row,(g.enabled?'开放':'未开放')+(g.auto_grant?(g.enabled?'，入群自动授权':'，入群自动授权（群未开放，不生效）'):''));let actions=cell(row,'');button(actions,g.enabled?'关闭':'开放',async()=>{await api('POST','groups',{group:g.group,enabled:!g.enabled});await refresh();});button(actions,g.auto_grant?'关闭自动授权':'开启自动授权',async()=>{await api('POST','groups',{group:g.group,auto_grant:!g.auto_grant});await refresh();});button(actions,'删除',async()=>{if(confirm('删除此群并从所有账号中移除？')){await api('DELETE','groups/'+encodeURIComponent(g.group));await refresh();}});$('groups').append(row);}

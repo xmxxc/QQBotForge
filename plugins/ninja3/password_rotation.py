@@ -86,7 +86,7 @@ class PasswordRotation:
             (bot, ROTATION_COLLECTION, account, json.dumps(state)),
         )
 
-    def _update_settings(self, conn, bot, account, state, changes):
+    def _update_settings(self, state, changes):
         old = state['settings']
         new = {**old, **changes}
         if new['cron_enabled'] and (
@@ -102,7 +102,6 @@ class PasswordRotation:
             for flight in state.get('inflight', {}).values():
                 flight['after_query'] = False
         state['settings'] = new
-        self._write(conn, bot, account, state)
 
     async def settings(self, bot, account, changes=None):
         if changes is not None:
@@ -115,7 +114,8 @@ class PasswordRotation:
             record = json.loads(row)
             state = self._read(conn, bot, account) or {'settings': dict(DEFAULTS)}
             if changes is not None:
-                self._update_settings(conn, bot, account, state, changes)
+                self._update_settings(state, changes)
+                self._write(conn, bot, account, state)
             pending = self._pending(state, record)
             return {**state['settings'], 'pending_at': pending['at'] if pending else None}
 
@@ -124,25 +124,31 @@ class PasswordRotation:
     async def switches(self, bot, account, change=None, *, allowed):
         """Read display fields and optionally set one switch in the same transaction."""
         if change is not None:
-            field, enabled = change
+            field, enabled, expect_digest = change
             if field not in SWITCHES:
                 raise TaskError('自动改密开关无效')
             changes = settings_patch({field: enabled})
 
         def read_or_update(conn):
-            if not allowed():
-                return None
-            row = conn.execute(
-                "SELECT payload ->> '$.name', payload ->> '$.enabled' FROM extension_records WHERE bot=? AND collection='accounts' AND id=?",
-                (bot, account),
-            ).fetchone()
+            row = self.store._account_row(conn, bot, account, fields=('name', 'enabled', 'identity_version'))
             if not row:
                 return None
-            name, enabled = row
+            record = json.loads(row)
+            # The original account ID is unique. A login replacement advances its identity version.
+            digest = account_digest(record['identity_version'] or account)
+            if change is not None and digest != expect_digest:
+                return None
             state = self._read(conn, bot, account) or {'settings': dict(DEFAULTS)}
-            if change is not None and enabled:
-                self._update_settings(conn, bot, account, state, changes)
-            return name, bool(enabled), {field: state['settings'][field] for field in SWITCHES}
+            write = change is not None and record['enabled']
+            if write:
+                self._update_settings(state, changes)
+            # Owner configuration is published separately from SQLite. This final check
+            # authorizes the in-flight transaction immediately before its synchronous write.
+            if not allowed():
+                return None
+            if write:
+                self._write(conn, bot, account, state)
+            return record['name'], bool(record['enabled']), {field: state['settings'][field] for field in SWITCHES}, digest
 
         return await self.store.atomic(read_or_update)
 

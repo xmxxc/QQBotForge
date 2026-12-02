@@ -1,5 +1,6 @@
 """忍者必须死3 owner page: real DOM behaviour against the real plugin routes (fake data only)."""
 
+import asyncio
 import os
 import shutil
 from html.parser import HTMLParser
@@ -68,9 +69,22 @@ async def test_account_form_new_edit_delete_and_rejection_in_a_real_browser(ninj
     async def index(request):
         return web.Response(text=PAGE.read_text(encoding='utf-8'), content_type='text/html')
 
+    first_saved, release_response = asyncio.Event(), asyncio.Event()
+    delays = []
+
+    async def extension(request):
+        response = await handle_ext_route(request)
+        if request.method == 'PATCH' and request.path.endswith('/rotation'):
+            delay = (await request.json()).get('delay_minutes')
+            delays.append(delay)
+            if delay == 29:
+                first_saved.set()
+                await asyncio.wait_for(release_response.wait(), 10)
+        return response
+
     app.router.add_get('/', index)
     app.router.add_get('/api/bots', bots_route([{'appid': 'bot-a', 'name': 'Bot A'}]))
-    app.router.add_route('*', '/api/ext/{tail:.*}', handle_ext_route)
+    app.router.add_route('*', '/api/ext/{tail:.*}', extension)
     server = TestServer(app, host='127.0.0.1')
     await server.start_server()
     base = str(server.make_url('/'))
@@ -154,12 +168,31 @@ async def test_account_form_new_edit_delete_and_rejection_in_a_real_browser(ninj
             rotation_path = f'accounts/{a["id"]}/rotation'
             assert (await host.ninja_api('PATCH', rotation_path, {'after_query_enabled': False}))[0] == 200
             await page.fill('#rotation-delay', '29')
+            save_rotation = page.locator('#rotation-form button:not([type])')
             async with page.expect_response(lambda response: '/rotation' in response.url and response.request.method == 'PATCH') as submitted:
-                await page.click('#rotation-form button:not([type])')
+                await save_rotation.click()
+                try:
+                    await asyncio.wait_for(first_saved.wait(), 5)
+                    assert (await host.ninja_api('GET', rotation_path))[1]['data']['delay_minutes'] == 29
+                    assert await save_rotation.is_disabled()
+                    assert await save_rotation.text_content() == '保存中…'
+                    await page.fill('#rotation-delay', '17')
+                    await page.locator('#rotation-form').evaluate('form => form.requestSubmit()')
+                finally:
+                    release_response.set()
             saved_rotation = await submitted.value
             assert saved_rotation.ok and saved_rotation.request.post_data_json == {'delay_minutes': 29}
             assert (await saved_rotation.json())['data']['after_query_enabled'] is False
             await page.wait_for_function("() => !document.getElementById('rotation-query-enabled').checked")
+            assert await page.input_value('#rotation-delay') == '17'
+            assert await page.text_content('#status') == '本次设置已保存，表单还有未保存的修改'
+            assert delays == [17, 29]
+            async with page.expect_response(lambda response: '/rotation' in response.url and response.request.method == 'PATCH') as submitted:
+                await save_rotation.click()
+            restored = await submitted.value
+            assert restored.ok and restored.request.post_data_json == {'delay_minutes': 17}
+            await page.wait_for_function("() => document.getElementById('status').textContent === '自动改密设置已保存'")
+            assert (await host.ninja_api('GET', rotation_path))[1]['data']['delay_minutes'] == 17
             await page.click('#rows tr:has-text("账号B") button:text-is("自动改密")')
             await page.wait_for_selector('#rotation-title:has-text("账号B")', state='visible')
             assert not await page.is_checked('#rotation-cron-enabled') and not await page.is_checked('#rotation-query-enabled')
