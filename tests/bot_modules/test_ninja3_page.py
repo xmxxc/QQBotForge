@@ -5,10 +5,16 @@ import shutil
 from html.parser import HTMLParser
 from pathlib import Path
 
+import httpx
 import pytest
 from account_host import account_host as account_host  # noqa: F401
 from test_access_control import access_host as access_host  # noqa: F401
 from test_ninja3 import ninja as ninja  # noqa: F401
+from test_ninja3_emergency import private_messages, wait_emergency
+from test_ninja3_password_tasks import changing as changing  # noqa: F401
+from test_ninja3_password_tasks import forbid_game_network as forbid_game_network  # noqa: F401
+
+from plugins.ninja3.password_protocol import ErrorCode, VerifyResult
 
 PAGE = Path(__file__).absolute().parents[2] / 'plugins/ninja3/page.html'
 # Named form controls override these HTMLFormElement members ([LegacyOverrideBuiltIns]).
@@ -50,6 +56,70 @@ def chrome():
         pytest.skip('未找到 Chrome／Chromium，浏览器页面回归未运行')
     pytest.importorskip('playwright.async_api', reason='未安装 playwright，浏览器页面回归未运行')
     return path
+
+
+async def test_owner_finds_a_current_verification_command_on_the_real_emergency_page(changing, monkeypatch):
+    executable = chrome()
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+    from playwright.async_api import async_playwright, expect
+
+    from core.base.config import cfg
+    from web import auth
+    from web.api import get_routes
+
+    host = changing
+    host.center.change_result = httpx.ReadTimeout('synthetic-response-detail')
+
+    async def inconclusive(_values):
+        return VerifyResult(False, ErrorCode.IDENTITY)
+
+    async def verified(_values):
+        return VerifyResult(True, ErrorCode.NONE)
+
+    host.tasks.verifier = inconclusive
+    await host.event('忍3紧急模式', user='owner-a', group='group-a')
+    await wait_emergency(host)
+    receipt = (await private_messages(host))[-1]
+    assert (await host.ninja_api('GET', 'emergency', authenticated=False))[0] == 401
+    bots = [{**bot, 'secret': 'fake-web-test-secret'} for bot in cfg.get_bot_configs()]
+    monkeypatch.setattr(cfg, 'get_bot_configs', lambda: bots)
+    app = web.Application()
+    app.add_routes(get_routes())
+    async with TestServer(app, host='127.0.0.1') as server, async_playwright() as playwright:
+        base = str(server.make_url('/'))
+        url = str(server.make_url('/api/web-pages/ninja3'))
+        browser = await playwright.chromium.launch(executable_path=executable, headless=True)
+        try:
+            context = await browser.new_context()
+            page = await context.new_page()
+            assert (await page.goto(url)).status == 401
+            await context.add_cookies([{'name': auth.SESSION_COOKIE, 'value': 'group-test', 'url': base}])
+            assert (await page.goto(url)).status == 200
+            heading = page.get_by_role('heading', name='紧急改密记录')
+            await expect(heading).to_be_visible()
+            assert (await heading.inner_text()) in receipt
+            await page.select_option('#bot', 'bot-a')
+            row = page.locator('#emergency-rows li', has_text='账号A')
+            command = row.locator('code')
+            await expect(command).to_contain_text('忍3核验 ')
+            qq_command = await command.inner_text()
+            assert qq_command.split()[1] not in receipt
+
+            await page.select_option('#bot', 'bot-b')
+            await expect(command).to_have_count(0)
+            await expect(page.locator('#emergency-status')).to_have_text('暂无紧急改密记录')
+            await page.select_option('#bot', 'bot-a')
+            await expect(command).to_have_text(qq_command)
+            host.tasks.verifier = verified
+            await host.event(qq_command, user='owner-a')
+            await host.finished()
+            await page.get_by_role('button', name='重新加载').click()
+            await expect(row).to_contain_text('已核验成功')
+            await expect(command).to_have_count(0)
+            assert host.center.changes == 1
+        finally:
+            await browser.close()
 
 
 async def test_account_form_new_edit_delete_and_rejection_in_a_real_browser(ninja):

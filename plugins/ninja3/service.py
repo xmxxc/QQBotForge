@@ -469,15 +469,35 @@ class Ninja3:
         items = state.get('accounts', [])
         counts = Counter(labels.get(item.get('status'), '未能判定任务状态') for item in items)
         summary = '，'.join(f'{label} {count}' for label, count in counts.items()) or '无账号'
-        message = f'忍3紧急模式：{state["state"]}；阶段：{state["phase"]}；{summary}。详细记录可在已登录后台查看。'
-        if any(item.get('reason') == INTENT_KEY_UNAVAILABLE for item in items):
-            message += (
-                '待用密码密钥不可用。请检查现有密钥文件及读取权限，并重载忍3插件。'
-                '尚未提交的账号请在主人私聊发送“忍3改密 账号名称”，再按提示发送“忍3确认 任务编号”。'
+        lines = [
+            f'忍3紧急模式：{state["state"]}；阶段：{state["phase"]}；批次记录：{summary}。',
+            '请到已登录后台的“忍者必须死3”页，选择对应 Bot，重新加载后查看“紧急改密记录”。',
+        ]
+        if any(item.get('status') == 'not_submitted' and item.get('reason') == INTENT_KEY_UNAVAILABLE for item in items):
+            lines.append(
+                '因待用密码密钥不可用而尚未提交的账号，请先检查现有密钥文件及读取权限并重载忍3插件，'
+                '如仍需改密，请在主人私聊发送“忍3改密 账号名称”，再按提示发送“忍3确认 任务编号”。'
             )
-        if any(item.get('status') == 'unknown' for item in items):
-            message += '服务端结果未知的账号请在已登录后台查看任务编号，再用“忍3核验 任务编号”核验，结果明确前暂勿重新改密。'
-        return message
+        verification = Counter(item.get('verification_status') for item in items if item.get('status') == 'unknown')
+        if verification['available']:
+            lines.append(f'服务端结果未知的账号中，当前可核验 {verification["available"]}，请在主人私聊发送后台对应行的“忍3核验 任务编号”。')
+        if verification['key_unavailable']:
+            lines.append(
+                f'服务端结果未知的账号中，待密钥恢复 {verification["key_unavailable"]}，请先恢复同一密钥及读取权限并重载忍3插件，'
+                '再在主人私聊发送后台对应行的“忍3核验 任务编号”。'
+            )
+        if any(status not in {'verified', 'verified_pending_save'} for status in verification):
+            lines.append('服务端结果仍未知的账号，在结果明确前暂勿重新改密。')
+        for key, label in (
+            ('in_progress', '核验处理中'),
+            ('verified', '已核验成功'),
+            ('verified_pending_save', '已核验成功，待本地保存'),
+            ('exhausted', '核验次数已用完'),
+            ('unavailable', '当前无法核验'),
+        ):
+            if verification[key]:
+                lines.append(f'{label} {verification[key]}' + ('，请人工核对。' if key == 'exhausted' else '。'))
+        return '\n'.join(lines)
 
     async def owner_private(self, bot, content):
         owner = await self.store.get(bot, 'owners', 'observed_c2c')
