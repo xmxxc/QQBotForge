@@ -37,7 +37,7 @@ def pull(repo=UPSTREAM, ref='main', *, conflict=False, head_sha=UPSTREAM_SHA):
     }
 
 
-def fake_api(*, ahead_by=1, cross_pr=None, mirror_pr=None, mirror_sha=None, reject_cross=False, raced_pr=False, conflict=False):
+def fake_api(*, ahead_by=1, cross_pr=None, mirror_pr=None, mirror_sha=None, reject_cross=False, raced_pr=False, raced_mirror=False, conflict=False):
     module = load_script()
     calls = []
 
@@ -51,12 +51,15 @@ def fake_api(*, ahead_by=1, cross_pr=None, mirror_pr=None, mirror_sha=None, reje
             existing = cross_pr or (raced_pr and any(call[0] == 'POST' for call in calls))
             return [{'number': 42}] if existing else []
         if path == MIRROR_QUERY:
-            return [{'number': 42}] if mirror_pr else []
+            existing = mirror_pr or (raced_mirror and any(call[2] and call[2]['head'] == MIRROR for call in calls))
+            return [{'number': 42}] if existing else []
         if path == f'{ROOT}/git/ref/heads/{MIRROR}':
             return {'object': {'sha': mirror_sha}}
         if method == 'POST' and path == f'{ROOT}/pulls':
             if reject_cross and body['head'] == 'ElainaCore:main':
                 raise module.ApiError(method, path, 422, ('head=invalid',))
+            if raced_mirror and body['head'] == MIRROR:
+                raise module.ApiError(method, path, 422, ('head=already_exists',))
             return {'number': 42}
         if path == f'{ROOT}/pulls/42':
             if mirror_pr or any(call[2] and call[2]['head'] == MIRROR for call in calls):
@@ -70,7 +73,7 @@ def fake_api(*, ahead_by=1, cross_pr=None, mirror_pr=None, mirror_sha=None, reje
 def test_new_upstream_commit_opens_cross_fork_pr():
     module, api, calls = fake_api()
     result = module.propose(api, 'https://github.com/xmxxc/QQBotForge/actions/runs/1')
-    assert result == {'pr_number': 42, 'upstream_sha': UPSTREAM_SHA, 'base_sha': BASE_SHA, 'conflict': 'false'}
+    assert result == {'pr_number': 42, 'upstream_sha': UPSTREAM_SHA, 'base_sha': BASE_SHA, 'mergeability': 'ready'}
     post = next(body for method, _, body in calls if method == 'POST')
     assert post['head'] == 'ElainaCore:main'
     assert post['head_repo'] == 'ElainaCore/ElainaBot_v2'
@@ -128,7 +131,7 @@ def test_conflict_is_reported_with_fixed_base_and_head():
         'pr_number': 42,
         'upstream_sha': UPSTREAM_SHA,
         'base_sha': BASE_SHA,
-        'conflict': 'true',
+        'mergeability': 'conflict',
     }
 
 
@@ -162,3 +165,73 @@ def test_validation_failure_suggests_a_verified_same_repo_head(monkeypatch, caps
     assert 'head=invalid' in message and 'sync/upstream-' + 'a' * 40 in message
     assert 'synthetic-' not in message + capsys.readouterr().out
     assert any('/git/ref/heads/sync/upstream-' in url for url in calls)
+
+
+
+@pytest.mark.parametrize(
+    ('responses', 'mergeability', 'reads'),
+    [
+        ([None, False], 'conflict', 2),
+        ([None, True], 'ready', 2),
+        ([None, None, None], 'pending', 3),
+    ],
+)
+def test_waits_for_mergeability_with_a_bounded_read_budget(monkeypatch, responses, mergeability, reads):
+    module, api, calls = fake_api()
+    delays = []
+    monkeypatch.setattr(module, 'sleep', delays.append, raising=False)
+    mergeable = iter(responses)
+
+    def api_with_pending(method, path, body=None):
+        result = api(method, path, body)
+        if (method, path) == ('GET', f'{ROOT}/pulls/42'):
+            result['mergeable'] = next(mergeable)
+        return result
+
+    output = module.propose(api_with_pending, 'run')
+    assert output['mergeability'] == mergeability
+    assert calls.count(('GET', f'{ROOT}/pulls/42', None)) == reads
+    assert len(delays) == reads - 1
+
+
+def test_mergeability_poll_rejects_changed_head(monkeypatch):
+    module, api, calls = fake_api()
+    monkeypatch.setattr(module, 'sleep', lambda _: None, raising=False)
+
+    def api_with_moving_head(method, path, body=None):
+        result = api(method, path, body)
+        if (method, path) == ('GET', f'{ROOT}/pulls/42'):
+            if calls.count(('GET', f'{ROOT}/pulls/42', None)) == 1:
+                result['mergeable'] = None
+            else:
+                result['head']['sha'] = 'f' * 40
+        return result
+
+    with pytest.raises(RuntimeError, match='PR #42 的 head'):
+        module.propose(api_with_moving_head, 'run')
+
+
+def test_mirror_422_reuses_concurrently_created_pr():
+    module, api, calls = fake_api(mirror_sha=UPSTREAM_SHA, reject_cross=True, raced_mirror=True)
+    assert module.propose(api, 'run')['pr_number'] == 42
+    assert calls[-2:] == [('GET', MIRROR_QUERY, None), ('GET', f'{ROOT}/pulls/42', None)]
+    assert [body['head'] for method, _, body in calls if method == 'POST'] == ['ElainaCore:main', MIRROR]
+
+
+
+def test_pr_create_403_names_the_required_permission_without_raw_error(monkeypatch):
+    module = load_script()
+    monkeypatch.setenv('GH_TOKEN', 'synthetic-secret')
+
+    def forbidden(request, **_):
+        body = io.BytesIO(b'{"message":"synthetic-private"}')
+        raise HTTPError(request.full_url, 403, 'synthetic-reason', {}, body)
+
+    monkeypatch.setattr(module, 'urlopen', forbidden)
+    with pytest.raises(module.ApiError) as caught:
+        module.github_api('POST', f'{ROOT}/pulls', {'head': 'ElainaCore:main', 'base': 'main'})
+
+    message = str(caught.value)
+    assert 'HTTP 403' in message
+    assert 'GitHub Actions 创建 PR' in message and 'pull-requests: write' in message
+    assert 'synthetic-' not in message

@@ -3,6 +3,7 @@
 import json
 import os
 import re
+from time import sleep
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -13,6 +14,7 @@ BASE = 'main'
 UPSTREAM_HEAD = 'ElainaCore:main'
 PREFIX = f'/repos/{REPOSITORY}'
 PULLS = f'{PREFIX}/pulls'
+MERGEABILITY_READS = 3
 VALIDATION_FIELDS = ('base', 'head', 'head_repo', 'title')
 VALIDATION_CODES = ('missing', 'missing_field', 'invalid', 'already_exists', 'unprocessable', 'custom')
 
@@ -23,7 +25,10 @@ class ApiError(RuntimeError):
         location = f'{method} {path.split("?", 1)[0]}'
         result = f'HTTP {status}' if status is not None else '连接或响应读取失败'
         details = f'（{", ".join(errors)}）' if errors else ''
-        super().__init__(f'GitHub API {location} → {result}{details}')
+        hint = ''
+        if status == 403 and method == 'POST' and path == PULLS:
+            hint = '。请检查仓库是否允许 GitHub Actions 创建 PR，以及提议 job 是否具有 pull-requests: write'
+        super().__init__(f'GitHub API {location} → {result}{details}{hint}')
 
 
 def validation_errors(error):
@@ -91,21 +96,29 @@ def describe_pr(api, pr, head_repo, head_ref, base_sha, upstream_sha):
     number = pr.get('number')
     if type(number) is not int or number < 1:
         raise RuntimeError('GitHub 未返回有效的 PR 编号，请重试')
-    pr = api('GET', f'{PULLS}/{number}')
-    for side, repository, ref, commit in (
-        ('base', REPOSITORY, BASE, base_sha),
-        ('head', head_repo, head_ref, upstream_sha),
-    ):
-        endpoint = pr[side]
-        if ((endpoint.get('repo') or {}).get('full_name'), endpoint.get('ref'), endpoint.get('sha')) != (repository, ref, commit):
-            raise RuntimeError(f'PR #{number} 的 {side} 与已验证仓库、分支或提交不一致，请核对现有 PR 后重试')
-    if pr['state'] != 'open':
-        raise RuntimeError(f'PR #{number} 已离开打开状态，请重试')
+    mergeability = 'pending'
+    for attempt in range(MERGEABILITY_READS):
+        if attempt:
+            sleep(2)
+        pr = api('GET', f'{PULLS}/{number}')
+        for side, repository, ref, commit in (
+            ('base', REPOSITORY, BASE, base_sha),
+            ('head', head_repo, head_ref, upstream_sha),
+        ):
+            endpoint = pr[side]
+            if ((endpoint.get('repo') or {}).get('full_name'), endpoint.get('ref'), endpoint.get('sha')) != (repository, ref, commit):
+                raise RuntimeError(f'PR #{number} 的 {side} 与已验证仓库、分支或提交不一致，请核对现有 PR 后重试')
+        if pr['state'] != 'open':
+            raise RuntimeError(f'PR #{number} 已离开打开状态，请重试')
+        mergeable = pr.get('mergeable')
+        if isinstance(mergeable, bool):
+            mergeability = 'ready' if mergeable else 'conflict'
+            break
     return {
         'pr_number': number,
         'upstream_sha': upstream_sha,
         'base_sha': base_sha,
-        'conflict': 'true' if pr.get('mergeable') is False else 'false',
+        'mergeability': mergeability,
     }
 
 
@@ -144,7 +157,14 @@ def propose(api, run_url):
             raise RuntimeError(f'{error}。请维护者准备本仓库分支 {mirror_ref}，将其指向上游提交 {upstream_sha}；如有冲突请另建解决冲突的 PR。') from None
         if mirror_sha != upstream_sha:
             raise RuntimeError(f'{error}。本仓库分支 {mirror_ref} 的提交与已验证的上游 SHA 不一致，请核对分支后重试。') from None
-        pr = create_pr(api, run_url, mirror_ref)
+        try:
+            pr = create_pr(api, run_url, mirror_ref)
+        except ApiError as create_error:
+            if create_error.status != 422:
+                raise
+            pr = find_pr(api, mirror_head)
+            if pr is None:
+                raise
         return describe_pr(api, pr, REPOSITORY, mirror_ref, base_sha, upstream_sha)
     return describe_pr(api, pr, UPSTREAM, BASE, base_sha, upstream_sha)
 
