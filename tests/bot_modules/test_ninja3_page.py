@@ -135,6 +135,25 @@ async def test_account_form_new_edit_delete_and_rejection_in_a_real_browser(ninj
             assert (saved['账号A']['id'], saved['账号A']['login']) == (a['id'], 'fake-login-a')
             stored = await host.ninja().store.get('bot-a', 'accounts', a['id'])
             assert stored['password'] == 'fake-pass-a'
+            await page.click('#rows tr:has-text("账号A") button:text-is("自动改密")')
+            await page.wait_for_selector('#rotation-form', state='visible')
+            assert not await page.is_checked('#rotation-cron-enabled') and not await page.is_checked('#rotation-query-enabled')
+            await page.check('#rotation-cron-enabled')
+            await page.fill('#rotation-cron', '0 4 * * *')
+            await page.fill('#rotation-timezone', 'Asia/Shanghai')
+            await page.check('#rotation-query-enabled')
+            await page.fill('#rotation-delay', '17')
+            await page.click('#rotation-form button:not([type])')
+            await page.wait_for_function("() => document.getElementById('status').textContent === '自动改密设置已保存'")
+            status, response = await host.ninja_api('GET', f'accounts/{a["id"]}/rotation')
+            assert status == 200 and response['data'] == {
+                'cron_enabled': True, 'cron': '0 4 * * *', 'timezone': 'Asia/Shanghai',
+                'after_query_enabled': True, 'delay_minutes': 17, 'pending_at': None,
+            }
+            await page.click('#rows tr:has-text("账号B") button:text-is("自动改密")')
+            await page.wait_for_selector('#rotation-title:has-text("账号B")', state='visible')
+            assert not await page.is_checked('#rotation-cron-enabled') and not await page.is_checked('#rotation-query-enabled')
+            await page.click('#rotation-close')
             # 3. Editing changes only that record; the next 新增 leaves no old ID behind.
             await page.click('#rows tr:has-text("账号B") button:text("编辑")')
             await page.fill('#login', 'fake-login-b2')

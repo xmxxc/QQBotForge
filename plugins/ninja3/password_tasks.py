@@ -160,7 +160,10 @@ class PasswordTasks:
 
     @staticmethod
     def public(task: Record) -> Record:
-        return {key: task.get(key, 'not_attempted' if key == 'verification' else 0 if key == 'verification_attempts' else '') for key in PUBLIC_FIELDS}
+        result = {key: task.get(key, 'not_attempted' if key == 'verification' else 0 if key == 'verification_attempts' else '') for key in PUBLIC_FIELDS}
+        if 'trigger' in task:
+            result['trigger'] = task['trigger']
+        return result
 
     @staticmethod
     def _read(conn: sqlite3.Connection, bot: str, key: str) -> Record:
@@ -214,11 +217,6 @@ class PasswordTasks:
         uri = Path(self.store.path).resolve().as_uri() + '?mode=ro'
         return sqlite3.connect(uri, uri=True, timeout=0)
 
-    @staticmethod
-    def _account_row(conn: sqlite3.Connection, bot: str, account: str) -> str | None:
-        row = conn.execute('SELECT payload FROM extension_records WHERE bot=? AND collection=? AND id=?', (bot, 'accounts', account)).fetchone()
-        return str(row[0]) if row else None
-
     def paused_accounts(self, bot: str) -> set[str] | None:
         """Synchronous final-send gate. None means unreadable: fail closed.
 
@@ -262,7 +260,7 @@ class PasswordTasks:
                 for account in accounts:
                     if account['id'] in paused:
                         return False
-                    row = self._account_row(conn, bot, account['id'])
+                    row = self.store._account_row(conn, bot, account['id'])
                     if not row or json.loads(row) != account:
                         return False
                 return True
@@ -289,7 +287,7 @@ class PasswordTasks:
             raise TaskError('请明确选择一个账号')
 
         def select(conn: sqlite3.Connection) -> Record:
-            account_row = self._account_row(conn, bot, account)
+            account_row = self.store._account_row(conn, bot, account)
             if not account_row:
                 raise TaskError('账号不存在')
             digest = account_digest(account_row)
@@ -305,26 +303,43 @@ class PasswordTasks:
             ).fetchone()
             if row:
                 return self.public(json.loads(row[0]))
-            task = dict(
-                id=uuid4().hex,
-                account=account,
-                actor=actor,
-                account_digest=digest,
-                active=False,
-                state='selected',
-                remote=RemoteStatus.NOT_SUBMITTED,
-                local='not_committed',
-                error='',
-                notification='not_attempted',
-                verification='not_attempted',
-                verification_attempts=0,
-                created_at=self.clock(),
-                cancel_requested=False,
-            )
+            task = self._selection(account, actor, digest)
             self._save(conn, bot, task)
             return self.public(task)
 
         return dict(await self.store.atomic(select))
+
+    def _selection(self, account: str, actor: str, digest: str) -> Record:
+        return dict(
+            id=uuid4().hex,
+            account=account,
+            actor=actor,
+            account_digest=digest,
+            active=False,
+            state='selected',
+            remote=RemoteStatus.NOT_SUBMITTED,
+            local='not_committed',
+            error='',
+            notification='not_attempted',
+            verification='not_attempted',
+            verification_attempts=0,
+            created_at=self.clock(),
+            cancel_requested=False,
+        )
+
+    def _prepare(self, bot: str, task: Record, account: Record, new_password: str | None = None) -> None:
+        if new_password is not None and new_password == account['password']:
+            raise SamePasswordError('指定密码与该账号旧密码相同')
+        intent = dict(
+            bot=bot,
+            id=task['id'],
+            account=task['account'],
+            login=account['login'],
+            area='86',
+            old_password=account['password'],
+            new_password=random_password(account['password']) if new_password is None else new_password,
+        )
+        task.update(active=True, state='prepared', intent=self.cipher.seal(intent))
 
     async def confirm(
         self,
@@ -355,26 +370,14 @@ class PasswordTasks:
             row = conn.execute('SELECT payload FROM ninja3_password_tasks WHERE bot=? AND account=? AND active=1', (bot, task['account'])).fetchone()
             if row:
                 return json.loads(row[0]), False
-            account_row = self._account_row(conn, bot, task['account'])
+            account_row = self.store._account_row(conn, bot, task['account'])
             if not account_row:
                 raise TaskError('账号不存在')
             digest = account_digest(account_row)
             if digest != task['account_digest'] or (expect_digest is not None and digest != expect_digest):
                 raise AccountChangedError('账号在选择后变化，请重新选择并确认')
-            account = json.loads(account_row)
-            if new_password is not None and new_password == account['password']:
-                raise SamePasswordError('指定密码与该账号旧密码相同')
-            intent = dict(
-                bot=bot,
-                id=key,
-                account=task['account'],
-                login=account['login'],
-                area='86',
-                old_password=account['password'],
-                new_password=random_password(account['password']) if new_password is None else new_password,
-            )
             # Atomic claim + encrypted intent + durable pause. No network before commit.
-            task.update(active=True, state='prepared', intent=self.cipher.seal(intent))
+            self._prepare(bot, task, json.loads(account_row), new_password)
             self._save(conn, bot, task)
             return task, True
 
@@ -383,6 +386,29 @@ class PasswordTasks:
         if claimed:
             self._start(bot, task['id'])
         return self.public(task)
+
+    async def start_automatic(
+        self, bot: str, account: str, consume_due: Callable[[sqlite3.Connection, Record], str | None]
+    ) -> None:
+        """Consume a due trigger and claim its password task in the same transaction."""
+
+        def claim(conn: sqlite3.Connection) -> str | None:
+            row = self.store._account_row(conn, bot, account)
+            if self.closed or not row:
+                return None
+            record = json.loads(row)
+            if not (trigger := consume_due(conn, record)):
+                return None
+            if conn.execute('SELECT 1 FROM ninja3_password_tasks WHERE bot=? AND account=? AND active=1', (bot, account)).fetchone():
+                return None
+            task = self._selection(account, 'backend', account_digest(row))
+            self._prepare(bot, task, record)
+            task['trigger'] = trigger
+            self._save(conn, bot, task)
+            return task['id']
+
+        if key := await self.store.atomic(claim):
+            self._start(bot, key)
 
     def _start(self, bot: str, key: str) -> None:
         """Schedule a worker; it must still win the durable prepared→preparing claim."""
@@ -732,7 +758,7 @@ class PasswordTasks:
             if task['remote'] not in {RemoteStatus.REPORTED_SUCCESS, RemoteStatus.VERIFIED_SUCCESS} or task['local'] == 'committed' or not task['active']:
                 return
             intent = self._intent(bot, task)
-            row = self._account_row(conn, bot, task['account'])
+            row = self.store._account_row(conn, bot, task['account'])
             if not row:
                 raise TaskError('账号记录缺失，等待本地恢复')
             account = json.loads(row)
@@ -740,6 +766,7 @@ class PasswordTasks:
                 raise TaskError('账号凭据变化，等待本地恢复')
             # Keep enablement/scope and future emergency/pause flags untouched.
             account['password'] = intent['new_password']
+            self.store._clear_rotation_window(conn, bot, task['account'])
             conn.execute(
                 'UPDATE extension_records SET payload=? WHERE bot=? AND collection=? AND id=?',
                 (json.dumps(account, ensure_ascii=False), bot, 'accounts', task['account']),
