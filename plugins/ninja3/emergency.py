@@ -199,7 +199,11 @@ class EmergencyMode:
             existing = self._read(conn, bot)
             self._check_transition(existing, expected, allowed)
             if existing and existing.get('state') in {'active', 'starting'}:
-                return existing
+                if existing.get('phase') != 'interrupted':
+                    return existing, False
+                existing.update(phase='starting', updated_at=self.clock(), runner=self.runner_id, runner_pid=os.getpid())
+                self._save(conn, bot, existing)
+                return existing, True
             rows = conn.execute(
                 "SELECT id, json_extract(payload,'$.name') FROM extension_records WHERE bot=? AND collection='accounts' ORDER BY rowid",
                 (bot,),
@@ -215,15 +219,17 @@ class EmergencyMode:
                 'notification': 'not_attempted',
                 'error': '',
                 'exit_requested': False,
-                'runner': None,
-                'runner_pid': None,
+                'runner': self.runner_id,
+                'runner_pid': os.getpid(),
             }
             self._save(conn, bot, state)
-            return state
+            return state, True
 
         async with self._lock(bot):
+            # Another connection can initialize as soon as the reservation commits.
+            _LIVE_RUNNERS.add((os.getpid(), self.runner_id))
             try:
-                state = await self.store.atomic(enter)
+                state, start = await self.store.atomic(enter)
             except EmergencyError:
                 raise
             except (sqlite3.Error, OSError, RuntimeError, ValueError) as error:
@@ -233,7 +239,8 @@ class EmergencyMode:
                 raise EmergencyError('紧急模式未能保存，成员查询已暂停，请稍后重试') from error
             self._fail_closed.discard(bot)
             self._active_cache[bot] = True
-            self._start(bot)
+            if start:
+                self._start(bot)
             return self.public(state)
 
     async def _update(self, bot: str, generation: str, **changes: Any) -> Record:
@@ -373,17 +380,13 @@ class EmergencyMode:
     @staticmethod
     def _has_running_tasks_in_conn(conn: sqlite3.Connection, bot: str, state: Record) -> bool:
         for item in state.get('accounts', []):
-            if item.get('status') != 'running':
-                continue
             key = item.get('task')
             if not key:
-                return True
+                continue
             row = conn.execute('SELECT payload FROM ninja3_password_tasks WHERE bot=? AND id=?', (bot, key)).fetchone()
             if not row:
                 return True
             task = json.loads(row[0])
-            if task.get('state') == 'selected':
-                return True
             if task.get('active') and task.get('state') in {'prepared', 'preparing', 'submitting', 'verifying'}:
                 return True
         return False
