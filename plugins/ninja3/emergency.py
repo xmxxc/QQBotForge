@@ -246,23 +246,32 @@ class EmergencyMode:
             self._save(conn, bot, state)
             return state, True
 
-        async with self._lock(bot):
-            # Another connection can initialize as soon as the reservation commits.
-            _LIVE_RUNNERS.add((os.getpid(), self.runner_id))
-            try:
-                state, start = await self.store.atomic(enter)
-            except EmergencyError:
-                raise
-            except (sqlite3.Error, OSError, RuntimeError, ValueError) as error:
-                # A failed entry write leaves member queries denied until a later
-                # successful explicit retry proves the state is readable again.
-                self._fail_closed.add(bot)
-                raise EmergencyError('紧急模式未能保存，成员查询已暂停，请稍后重试') from error
-            self._fail_closed.discard(bot)
-            self._active_cache[bot] = True
-            if start:
-                self._start(bot)
-            return self.public(state)
+        async def reserve_and_start() -> Record:
+            async with self._lock(bot):
+                # Another connection can initialize as soon as the reservation commits.
+                _LIVE_RUNNERS.add((os.getpid(), self.runner_id))
+                try:
+                    state, start = await self.store.atomic(enter)
+                except EmergencyError:
+                    raise
+                except (sqlite3.Error, OSError, RuntimeError, ValueError) as error:
+                    # Uncertain entry writes keep member queries paused until an explicit retry.
+                    self._fail_closed.add(bot)
+                    raise EmergencyError('紧急模式未能保存，成员查询已暂停，请稍后重试') from error
+                self._fail_closed.discard(bot)
+                self._active_cache[bot] = True
+                if start:
+                    self._start(bot)
+                return self.public(state)
+
+        # SQLite may commit even after the requesting chat or HTTP handler is cancelled.
+        handoff = asyncio.create_task(reserve_and_start())
+        try:
+            return await asyncio.shield(handoff)
+        except asyncio.CancelledError:
+            with contextlib.suppress(EmergencyError):
+                await asyncio.shield(handoff)
+            raise
 
     async def _update(self, bot: str, generation: str, **changes: Any) -> Record:
         def update(conn: sqlite3.Connection) -> Record:
@@ -439,7 +448,7 @@ class EmergencyMode:
         if not task:
             return {**item, 'verification_status': 'unavailable'} if item.get('status') == 'unknown' else item
         if task['state'] == 'selected':
-            return {**item, 'current_status': 'not_submitted'}
+            return {**item, 'current_status': 'not_submitted'} if item.get('status') == 'running' else item
         if task['remote'] in {'unknown', 'verified_success'}:
             return {
                 **item,

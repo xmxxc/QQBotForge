@@ -397,6 +397,31 @@ async def test_exit_reports_accounts_that_never_started(changing, monkeypatch):
     assert not host.center.requests
 
 
+async def test_cancelled_entry_request_hands_off_the_saved_emergency(changing, monkeypatch):
+    host = changing
+    emergency = host.ninja().emergency
+    committed, release = asyncio.Event(), asyncio.Event()
+    atomic = emergency.store.atomic
+
+    async def pause_after_commit(action):
+        result = await atomic(action)
+        if not committed.is_set():
+            committed.set()
+            await release.wait()
+        return result
+
+    monkeypatch.setattr(emergency.store, 'atomic', pause_after_commit)
+    entry = asyncio.create_task(emergency.enter('bot-a'))
+    await asyncio.wait_for(committed.wait(), 5)
+    entry.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await entry
+    await wait_emergency(host)
+    result = await emergency.status('bot-a')
+    assert result['phase'] == 'complete' and host.center.changes == 1
+
+
 @pytest.mark.parametrize('after_restart', ['resume_pending', 'resume_selected', 'exit_selected'])
 async def test_restart_clears_dead_runner_and_handles_handoff(changing, monkeypatch, after_restart):
     host = changing

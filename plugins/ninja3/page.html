@@ -453,7 +453,7 @@ function showEmergency(bot,record,tasks){
   const current=new Map(tasks.map(task=>[task.id,task]));
   record.accounts.forEach((item,index)=>{
     const task=current.get(item.task);
-    const [taskLabel,taskHint,command]=task?taskDescription(task):[];
+    const [taskLabel,taskHint,command]=task&&task.state!=='selected'?taskDescription(task):[];
     const itemStatus=item.current_status||item.status;
     const verification=task?.local==='committed'&&item.verification_status!=='verified'?undefined:item.verification_status;
     let [label,hint]=verificationDescriptions[verification]||(
