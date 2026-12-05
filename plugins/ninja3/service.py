@@ -542,7 +542,7 @@ class Ninja3:
             return await self.owner_private(event.appid, content)
         return await self.reply(event, content)
 
-    async def emergency_command(self, event, command=None, *, expected=None, allowed=None):
+    async def emergency_command(self, event, command=None, *, expected=None, expected_accounts=None, allowed=None):
         """Enter, inspect, or leave persistent emergency mode.
 
         Group invocations deliberately have no public acknowledgement.  A
@@ -556,7 +556,7 @@ class Ninja3:
         command = command or (event.content or '').strip().split(maxsplit=1)[0]
         try:
             if command == '忍3紧急模式':
-                await self.emergency.enter(bot, expected=expected, allowed=allowed)
+                await self.emergency.enter(bot, expected=expected, expected_accounts=expected_accounts, allowed=allowed)
                 message = '紧急模式已开启，成员查询已暂停。请到后台「忍者必须死3」查看结果。'
             elif command == '忍3紧急状态':
                 result = await self.emergency.status(bot)
@@ -983,10 +983,7 @@ class Ninja3:
                 return self.menu_current(event, menu) and self.is_owner(event) and self.scope_current(event, revision, acl, snapshot)
 
             if action['manage'] == '紧急模式':
-                if not gate():
-                    await self.reply(event, CHANGED)
-                    return
-                await self.emergency_command(event, '忍3紧急模式')
+                await self.reply(event, '请在主人私聊打开「主人菜单 → 忍3 → 紧急换密码」确认。', gate=gate)
             else:
                 await self.reply(event, action['manage'] + '尚未交付，当前不可用', gate=gate)
         else:

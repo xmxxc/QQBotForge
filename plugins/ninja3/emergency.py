@@ -194,26 +194,47 @@ class EmergencyMode:
         if expected is not None and self.transition_state(self.public(state)) != expected:
             raise EmergencyError('紧急模式已变化，请重新打开主人菜单')
 
-    async def enter(self, bot: str, *, expected=None, allowed=None) -> Record:
+    @staticmethod
+    def _account_rows(conn, bot):
+        return conn.execute(
+            "SELECT id, json_extract(payload,'$.name'), json_extract(payload,'$.identity_version') "
+            "FROM extension_records WHERE bot=? AND collection='accounts' ORDER BY rowid",
+            (bot,),
+        ).fetchall()
+
+    @staticmethod
+    def _entry_accounts(rows, existing):
+        if existing and existing.get('state') in {'active', 'starting'}:
+            pending = {item['account'] for item in existing['accounts'] if item['status'] in {'pending', 'running'}}
+            rows = [row for row in rows if row[0] in pending]
+        return frozenset((account, identity_version) for account, _, identity_version in rows)
+
+    async def review_entry(self, bot):
+        def snapshot(conn):
+            existing = self._read(conn, bot)
+            return self.transition_state(self.public(existing)), self._entry_accounts(self._account_rows(conn, bot), existing)
+
+        return await self.store.atomic(snapshot)
+
+    async def enter(self, bot: str, *, expected=None, expected_accounts=None, allowed=None) -> Record:
         def enter(conn):
             existing = self._read(conn, bot)
             self._check_transition(existing, expected, allowed)
+            rows = self._account_rows(conn, bot)
+            if expected_accounts is not None and self._entry_accounts(rows, existing) != expected_accounts:
+                raise EmergencyError('要换密码的账号已变化，请重新打开主人菜单确认')
             if existing and existing.get('state') in {'active', 'starting'}:
                 if existing.get('phase') != 'interrupted':
                     return existing, False
                 existing.update(phase='starting', updated_at=self.clock(), runner=self.runner_id, runner_pid=os.getpid())
                 self._save(conn, bot, existing)
                 return existing, True
-            rows = conn.execute(
-                "SELECT id, json_extract(payload,'$.name') FROM extension_records WHERE bot=? AND collection='accounts' ORDER BY rowid",
-                (bot,),
-            )
             now = self.clock()
             state = {
                 'state': 'active',
                 'phase': 'starting',
                 'generation': uuid4().hex,
-                'accounts': [{'account': account, 'name': name or '', 'status': 'pending', 'task': None} for account, name in rows],
+                'accounts': [{'account': account, 'name': name or '', 'status': 'pending', 'task': None} for account, name, _ in rows],
                 'created_at': now,
                 'updated_at': now,
                 'notification': 'not_attempted',

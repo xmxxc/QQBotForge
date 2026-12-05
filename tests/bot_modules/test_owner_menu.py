@@ -906,6 +906,40 @@ async def test_unsubmitted_password_selection_is_visible_in_private_results(menu
     assert not h.center.requests
 
 
+@pytest.mark.parametrize('change', ['add', 'delete', 'rebind', 'before_write'])
+async def test_emergency_menu_requires_new_confirmation_when_accounts_change(menu, changing, monkeypatch, change):
+    from test_ninja3_emergency import wait_emergency
+
+    h = menu
+    await h.event('主人菜单', user='owner-a')
+    await press(h, '忍3', group='')
+    await press(h, '紧急换密码', group='')
+    token = button(h, '确认')
+
+    path = f'accounts/{h.account["id"]}'
+    if change == 'add':
+        await h.setup(name='新账号', login='fake-added-login')
+    elif change == 'delete':
+        assert (await h.ninja_api('DELETE', path))[0] == 200
+    elif change == 'rebind':
+        assert (await h.ninja_api('PATCH', path, {'login': 'fake-rebound-login'}))[0] == 200
+    else:
+        emergency = h.ninja().emergency
+        enter = emergency.enter
+
+        async def enter_after_account_added(bot, **kwargs):
+            await h.setup(name='刚加的账号', login='fake-concurrent-login')
+            return await enter(bot, **kwargs)
+
+        monkeypatch.setattr(emergency, 'enter', enter_after_account_added)
+
+    await h.click(token, user='owner-a')
+    await wait_emergency(h)
+    assert '已变化' in str(h.texts())
+    assert (await h.ninja_api('GET', 'emergency'))[1]['data']['state'] == 'inactive'
+    assert not h.center.requests
+
+
 @pytest.mark.parametrize('replaced_emergency', [False, True])
 async def test_emergency_results_and_confirmed_exit_stay_in_owner_private_chat(menu, changing, monkeypatch, replaced_emergency):
     from test_ninja3_emergency import wait_emergency

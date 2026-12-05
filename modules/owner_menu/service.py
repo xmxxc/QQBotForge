@@ -494,27 +494,30 @@ class OwnerMenu:
         async def state():
             if self.ninja(bot) is not ninja:
                 raise TargetStateChangedError
+            if not exiting:
+                return await ninja.emergency.review_entry(bot)
             record = await ninja.emergency.status(bot)
-            return ninja.emergency.transition_state(record)
+            return ninja.emergency.transition_state(record), None
 
         initial = await state()
-        _, mode, phase = initial
+        (_, mode, phase), accounts = initial
         active = mode in {'active', 'starting'}
         if (exiting and not active) or (not exiting and active and phase != 'interrupted'):
             await self.password_results(event, group)
             return
-        prompt = '将为当前机器人的所有忍3账号换密码，并暂停成员查询。'
         if exiting:
             prompt = '确认退出紧急模式？未解决改密的账号仍暂停，其他账号可恢复查询。'
         elif phase == 'interrupted':
-            prompt = '将继续为当前机器人还没处理的忍3账号换密码，成员查询仍暂停。'
+            prompt = f'将继续为当前机器人还没处理的忍3账号换密码（{len(accounts)} 个），成员查询仍暂停。'
+        else:
+            prompt = f'将为当前机器人的所有忍3账号换密码（{len(accounts)} 个），并暂停成员查询。'
         if not exiting and not ninja.password_change_ready(bot):
             prompt += '\n改密暂不可用。开启后仍会暂停成员查询。'
 
         async def run(click, offered):
             command = '忍3退出紧急模式' if exiting else '忍3紧急模式'
             await ninja.emergency_command(
-                click, command, expected=offered,
+                click, command, expected=offered[0], expected_accounts=offered[1],
                 allowed=lambda: self.active and self.is_owner(click) and self.ninja(bot) is ninja,
             )
 
