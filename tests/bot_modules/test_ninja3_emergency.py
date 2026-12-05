@@ -422,6 +422,100 @@ async def test_cancelled_entry_request_hands_off_the_saved_emergency(changing, m
     assert result['phase'] == 'complete' and host.center.changes == 1
 
 
+async def test_emergency_never_submits_for_an_account_rebound_after_entry(changing):
+    host = changing
+    second = await host.setup(name='合成账号B', login='15500000000')
+    emergency = host.ninja().emergency
+    host.center.block_path = CHANGE
+    await emergency.enter('bot-a')
+    try:
+        await asyncio.wait_for(host.center.entered.wait(), 5)
+        assert (await host.ninja_api('PATCH', f'accounts/{second["id"]}', {'login': LOGIN}))[0] == 200
+    finally:
+        host.center.release.set()
+    await wait_emergency(host)
+    result = (await host.ninja_api('GET', 'emergency'))[1]['data']
+    item = next(item for item in result['accounts'] if item['account'] == second['id'])
+    assert item['status'] == 'not_submitted' and item['reason'] == 'account_changed'
+    assert 'identity_version' not in item
+    assert not host.tasks.is_paused('bot-a', second['id'])
+    assert host.center.changes == 1
+    assert '账号已变化' in (await private_messages(host))[-1]
+
+
+async def test_emergency_distinguishes_a_held_success_from_live_verification(changing, monkeypatch):
+    host = changing
+    persist = host.tasks._persist_outcome
+    blocked = True
+
+    async def fail_result_write(bot, key, runner, changes, **kwargs):
+        if blocked and changes.get('remote') == 'reported_success':
+            raise sqlite3.OperationalError('synthetic result write failure')
+        await persist(bot, key, runner, changes, **kwargs)
+
+    monkeypatch.setattr(host.tasks, '_persist_outcome', fail_result_write)
+    await host.ninja_api('POST', 'emergency', {})
+    await wait_emergency(host)
+    result = (await host.ninja_api('GET', 'emergency'))[1]['data']
+    item = result['accounts'][0]
+    assert item['pending_save'] and item.get('verification_status') != 'in_progress'
+    await host.event('忍3紧急状态', user='owner-a')
+    receipt = (await private_messages(host))[-1]
+    assert '需要确认（待保存）' in receipt and '正在核验' not in receipt
+    blocked = False
+    assert (await host.action({'id': item['task']}, 'recover'))[0] == 200
+    await host.event('忍3紧急状态', user='owner-a')
+    assert '已改好 1' in (await private_messages(host))[-1]
+    assert host.center.changes == 1
+
+
+@pytest.mark.parametrize('after_commit', [False, True], ids=['queued', 'reserved'])
+async def test_shutdown_does_not_leave_an_emergency_runner_reserved(changing, monkeypatch, after_commit):
+    from plugins.ninja3.storage import ExtensionStore
+
+    host = changing
+    emergency = host.ninja().emergency
+    if after_commit:
+        committed, release = asyncio.Event(), asyncio.Event()
+        atomic = emergency.store.atomic
+
+        async def pause_after_commit(action):
+            result = await atomic(action)
+            if not committed.is_set():
+                committed.set()
+                await release.wait()
+            return result
+
+        monkeypatch.setattr(emergency.store, 'atomic', pause_after_commit)
+        entry = asyncio.create_task(emergency.enter('bot-a'))
+        await asyncio.wait_for(committed.wait(), 5)
+        shutdown = asyncio.create_task(emergency.shutdown())
+        await asyncio.sleep(0)
+        release.set()
+    else:
+        async with emergency._lock('bot-a'):
+            entry = asyncio.create_task(emergency.enter('bot-a'))
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            shutdown = asyncio.create_task(emergency.shutdown())
+            await asyncio.sleep(0)
+
+    await asyncio.wait_for(asyncio.gather(entry, shutdown, return_exceptions=True), 5)
+    peer_store = ExtensionStore(host.tasks.store.path)
+    peer = type(emergency)(peer_store, host.tasks, notify=emergency.notify)
+    try:
+        await peer.initialize()
+        result = await peer.status('bot-a')
+        assert result['phase'] == ('interrupted' if after_commit else 'idle')
+        assert peer.current('bot-a') is not after_commit
+        await peer.exit('bot-a')
+        assert peer.current('bot-a')
+        assert not host.center.requests
+    finally:
+        await peer.shutdown()
+        peer_store.close()
+
+
 @pytest.mark.parametrize('after_restart', ['resume_pending', 'resume_selected', 'exit_selected'])
 async def test_restart_clears_dead_runner_and_handles_handoff(changing, monkeypatch, after_restart):
     host = changing
@@ -440,6 +534,7 @@ async def test_restart_clears_dead_runner_and_handles_handoff(changing, monkeypa
         current['runner'] = 'dead-runner'
         current['runner_pid'] = os.getpid()
         current['phase'] = 'running'
+        current['accounts'][0].pop('identity_version', None)
         current['accounts'][0].update(status='running', task=task['id'] if task else None)
         emergency._save(conn, 'bot-a', current)
 

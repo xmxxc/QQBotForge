@@ -456,23 +456,29 @@ function showEmergency(bot,record,tasks){
     const [taskLabel,taskHint,command]=task&&task.state!=='selected'?taskDescription(task):[];
     const itemStatus=item.current_status||item.status;
     const verification=task?.local==='committed'&&item.verification_status!=='verified'?undefined:item.verification_status;
+    const pendingSave=task?.local!=='committed'&&(item.pending_save||task?.error==='result_not_persisted');
     let [label,hint]=verificationDescriptions[verification]||(
       taskLabel?[taskLabel,taskHint]:emergencyDescriptions[itemStatus]||['需要确认','请重新加载查看结果。']
     );
-    if(itemStatus==='not_submitted'&&item.reason==='intent_key_unavailable')hint='当时改密不可用。恢复改密设置后，可单独为这个账号换密码。';
+    if(pendingSave){label='需要确认';hint='改密结果需要补存。请展开详情。';}
+    else if(itemStatus==='not_submitted'&&item.reason==='intent_key_unavailable')hint='当时改密不可用。恢复改密设置后，可单独为这个账号换密码。';
+    else if(itemStatus==='not_submitted'&&item.reason==='account_changed')hint='账号已变化。要换密码，请重新选择并确认。';
     else if(itemStatus==='pending'&&['interrupted','exited'].includes(record.phase)){
       label='没有改';
       hint='该账号还没开始。';
     }
     if(index<2)preview.append(resultRow(item.name,label,hint));
     const row=resultRow(item.name,label,hint);
-    if(verification==='available')addCommand(row,'忍3核验',item.task);
-    if(verification==='key_unavailable'){
+    if(!pendingSave&&verification==='available')addCommand(row,'忍3核验',item.task);
+    if(!pendingSave&&verification==='key_unavailable'){
       row.append(' 请在后台恢复原来使用的同一密钥和读取权限，再重载忍3插件。');
     }
-    if(command==='忍3恢复'||verification==='verified_pending_save')addCommand(row,'忍3恢复',item.task);
+    if(pendingSave||command==='忍3恢复'||verification==='verified_pending_save'||(itemStatus==='reported_success'&&task?.local!=='committed')){
+      addCommand(row,'忍3恢复',item.task);
+    }
     if(task)addRetry(row,bot,task);
     if(command==='忍3放弃')addCommand(row,command,item.task);
+    if(item.task)addCommand(row,'忍3任务',item.task);
     rows.append(row);
   });
   if(!record.accounts.length)$('emergency-status').append(' 当时没有账号。');

@@ -118,7 +118,7 @@ async def test_owner_can_verify_from_the_real_emergency_page_after_key_recovery(
             await expect(page.locator('#emergency-details')).to_be_visible()
             await page.locator('#emergency-details > summary').click()
             row = page.locator('#emergency-rows li', has_text='账号A')
-            command = row.locator('code')
+            command = row.locator('code', has_text='忍3核验')
             await expect(command).to_contain_text('忍3核验 ')
             qq_command = await command.inner_text()
             assert qq_command.split()[1] not in receipt
@@ -717,6 +717,7 @@ async def test_single_password_change_from_the_page(changing, monkeypatch, case)
                 await expect(results.get_by_text('已改好', exact=True)).to_be_visible()
             assert host.center.changes == (2 if case in {'retry', 'emergency_retry'} else 1)
             if case == 'emergency_retry':
+                await expect(detail.locator('code', has_text='忍3任务')).to_be_visible()
                 await host.event('忍3紧急状态', user='owner-a')
                 assert '已改好 1' in (await private_messages(host))[-1]
                 return

@@ -466,6 +466,8 @@ class Ninja3:
     def emergency_item_label(item, phase):
         status = item.get('current_status', item.get('status'))
         verification = item.get('verification_status')
+        if item.get('pending_save'):
+            return '需要确认（待保存）'
         if verification == 'verified':
             return '已改好（已核验）'
         if verification == 'key_unavailable':
@@ -478,6 +480,8 @@ class Ninja3:
             return '需要确认（已核验，待保存）'
         if status == 'pending' and phase in {'interrupted', 'exited'}:
             return '没有改（还没开始）'
+        if status == 'not_submitted' and item.get('reason') == 'account_changed':
+            return '没有改（账号已变化，请重新选择并确认）'
         labels = {
             'pending': '等待处理',
             'running': '正在改',
@@ -504,6 +508,8 @@ class Ninja3:
             lines.append(
                 '有账号因改密暂不可用而尚未提交。请先按后台帮助恢复改密，再单独为该账号换密码。'
             )
+        if any(item.get('pending_save') for item in items):
+            lines.append('请在后台对应账号的「查看详情」获取恢复命令。')
         verification = Counter(item['verification_status'] for item in items if 'verification_status' in item)
         if verification['available']:
             lines.append(f'服务端结果未知的账号中，当前可核验 {verification["available"]}，请在后台对应账号的「查看详情」获取核验命令。')

@@ -278,7 +278,7 @@ class PasswordTasks:
     def _view(self, bot: str, task: Record) -> Record:
         view = self.public(task)
         key = (bot, task['id'])
-        if key in self.held:
+        if task['local'] != 'committed' and (key in self.held or key in self.flushing):
             view['error'] = 'result_not_persisted'
         elif task['state'] == 'paused' and task['active'] and task['remote'] in UNCHANGED_REMOTE:
             actor = task['actor']
@@ -309,9 +309,9 @@ class PasswordTasks:
         """Current owner guidance for a linked task with an unknown or verified result."""
         if task['remote'] == RemoteStatus.VERIFIED_SUCCESS:
             return 'verified' if task['local'] == 'committed' else 'verified_pending_save'
-        if task['state'] == 'verifying' or self._verification_busy(bot, task['id']):
+        if task['state'] == 'verifying':
             return 'in_progress'
-        if self.closed or not self._awaits_verification(task):
+        if self.closed or self._verification_busy(bot, task['id']) or not self._awaits_verification(task):
             return 'unavailable'
         if task.get('verification_attempts', 0) >= MAX_VERIFICATION_ATTEMPTS:
             return 'exhausted'
