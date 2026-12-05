@@ -555,7 +555,8 @@ class Ninja3:
                 message = '紧急模式已开启，成员查询已暂停。请到后台「忍者必须死3」查看结果。'
             elif command == '忍3紧急状态':
                 result = await self.emergency.status(bot)
-                message = self.emergency_summary(result)
+                status = {'active': '已开启', 'starting': '已开启', 'exited': '已退出'}.get(result['state'], '未开启')
+                message = f'紧急模式：{status}。\n{self.emergency_summary(result)}'
             else:
                 await self.emergency.exit(bot, expected=expected, allowed=allowed)
                 message = '紧急模式已退出；未解决改密账号仍保持暂停，其他账号恢复查询。'
