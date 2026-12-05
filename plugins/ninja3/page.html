@@ -463,6 +463,7 @@ function showEmergency(bot,record,tasks){
     if(pendingSave){label='需要确认';hint='改密结果需要补存。请展开详情。';}
     else if(itemStatus==='not_submitted'&&item.reason==='intent_key_unavailable')hint='当时改密不可用。恢复改密设置后，可单独为这个账号换密码。';
     else if(itemStatus==='not_submitted'&&item.reason==='account_changed')hint='账号已变化。要换密码，请重新选择并确认。';
+    else if(itemStatus==='not_submitted'&&item.reason==='account_removed')hint='该账号已移除，这次没有提交。';
     else if(itemStatus==='pending'&&['interrupted','exited'].includes(record.phase)){
       label='没有改';
       hint='该账号还没开始。';

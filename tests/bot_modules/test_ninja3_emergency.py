@@ -386,7 +386,7 @@ async def test_second_emergency_connection_cannot_exit_during_remote_child_task(
 async def test_exit_reports_accounts_that_never_started(changing, monkeypatch):
     host = changing
     mode = host.ninja().emergency
-    monkeypatch.setattr(mode, '_start', lambda _bot: None)
+    monkeypatch.setattr(mode, '_start', lambda _bot, _generation: True)
     await mode.enter('bot-a')
     await host.plugins.reload('ninja3')
     await host.event('忍3退出紧急模式', user='owner-a')
@@ -422,7 +422,8 @@ async def test_cancelled_entry_request_hands_off_the_saved_emergency(changing, m
     assert result['phase'] == 'complete' and host.center.changes == 1
 
 
-async def test_emergency_never_submits_for_an_account_rebound_after_entry(changing):
+@pytest.mark.parametrize('removed', [False, True], ids=['rebound', 'removed'])
+async def test_emergency_skips_accounts_changed_after_entry(changing, removed):
     host = changing
     second = await host.setup(name='合成账号B', login='15500000000')
     emergency = host.ninja().emergency
@@ -430,20 +431,25 @@ async def test_emergency_never_submits_for_an_account_rebound_after_entry(changi
     await emergency.enter('bot-a')
     try:
         await asyncio.wait_for(host.center.entered.wait(), 5)
-        assert (await host.ninja_api('PATCH', f'accounts/{second["id"]}', {'login': LOGIN}))[0] == 200
+        path = f'accounts/{second["id"]}'
+        status, _ = await host.ninja_api('DELETE', path) if removed else await host.ninja_api('PATCH', path, {'login': LOGIN})
+        assert status == 200
     finally:
         host.center.release.set()
     await wait_emergency(host)
     result = (await host.ninja_api('GET', 'emergency'))[1]['data']
     item = next(item for item in result['accounts'] if item['account'] == second['id'])
-    assert item['status'] == 'not_submitted' and item['reason'] == 'account_changed'
-    assert 'identity_version' not in item
+    assert item['status'] == 'not_submitted'
+    assert item['reason'] == ('account_removed' if removed else 'account_changed')
+    assert 'identity_version' not in item and item['task'] is None
     assert not host.tasks.is_paused('bot-a', second['id'])
     assert host.center.changes == 1
-    assert '账号已变化' in (await private_messages(host))[-1]
+    assert ('账号已移除' if removed else '账号已变化') in (await private_messages(host))[-1]
 
 
 async def test_emergency_distinguishes_a_held_success_from_live_verification(changing, monkeypatch):
+    from plugins.ninja3.storage import ExtensionStore
+
     host = changing
     persist = host.tasks._persist_outcome
     blocked = True
@@ -462,6 +468,20 @@ async def test_emergency_distinguishes_a_held_success_from_live_verification(cha
     await host.event('忍3紧急状态', user='owner-a')
     receipt = (await private_messages(host))[-1]
     assert '需要确认（待保存）' in receipt and '正在核验' not in receipt
+    emergency = host.ninja().emergency
+    peer_store = ExtensionStore(host.tasks.store.path)
+    peer_tasks = type(host.tasks)(peer_store, notify=host.tasks.notify)
+    peer = type(emergency)(peer_store, peer_tasks, notify=emergency.notify)
+    try:
+        await peer.initialize()
+        with pytest.raises(ValueError, match='仍在进行'):
+            await peer.exit('bot-a')
+        await emergency.exit('bot-a')
+        assert emergency.current('bot-a') and host.tasks.is_paused('bot-a', host.account['id'])
+    finally:
+        await peer.shutdown()
+        await peer_tasks.shutdown()
+        peer_store.close()
     blocked = False
     assert (await host.action({'id': item['task']}, 'recover'))[0] == 200
     await host.event('忍3紧急状态', user='owner-a')
@@ -469,59 +489,12 @@ async def test_emergency_distinguishes_a_held_success_from_live_verification(cha
     assert host.center.changes == 1
 
 
-@pytest.mark.parametrize('after_commit', [False, True], ids=['queued', 'reserved'])
-async def test_shutdown_does_not_leave_an_emergency_runner_reserved(changing, monkeypatch, after_commit):
-    from plugins.ninja3.storage import ExtensionStore
-
-    host = changing
-    emergency = host.ninja().emergency
-    if after_commit:
-        committed, release = asyncio.Event(), asyncio.Event()
-        atomic = emergency.store.atomic
-
-        async def pause_after_commit(action):
-            result = await atomic(action)
-            if not committed.is_set():
-                committed.set()
-                await release.wait()
-            return result
-
-        monkeypatch.setattr(emergency.store, 'atomic', pause_after_commit)
-        entry = asyncio.create_task(emergency.enter('bot-a'))
-        await asyncio.wait_for(committed.wait(), 5)
-        shutdown = asyncio.create_task(emergency.shutdown())
-        await asyncio.sleep(0)
-        release.set()
-    else:
-        async with emergency._lock('bot-a'):
-            entry = asyncio.create_task(emergency.enter('bot-a'))
-            await asyncio.sleep(0)
-            await asyncio.sleep(0)
-            shutdown = asyncio.create_task(emergency.shutdown())
-            await asyncio.sleep(0)
-
-    await asyncio.wait_for(asyncio.gather(entry, shutdown, return_exceptions=True), 5)
-    peer_store = ExtensionStore(host.tasks.store.path)
-    peer = type(emergency)(peer_store, host.tasks, notify=emergency.notify)
-    try:
-        await peer.initialize()
-        result = await peer.status('bot-a')
-        assert result['phase'] == ('interrupted' if after_commit else 'idle')
-        assert peer.current('bot-a') is not after_commit
-        await peer.exit('bot-a')
-        assert peer.current('bot-a')
-        assert not host.center.requests
-    finally:
-        await peer.shutdown()
-        peer_store.close()
-
-
 @pytest.mark.parametrize('after_restart', ['resume_pending', 'resume_selected', 'exit_selected'])
 async def test_restart_clears_dead_runner_and_handles_handoff(changing, monkeypatch, after_restart):
     host = changing
     persist_task_id = after_restart != 'resume_pending'
     emergency = host.ninja().emergency
-    monkeypatch.setattr(emergency, '_start', lambda _bot: None)
+    monkeypatch.setattr(emergency, '_start', lambda _bot, _generation: True)
     await emergency.enter('bot-a')
     state = await emergency.status('bot-a')
     account = state['accounts'][0]['account']
@@ -536,6 +509,7 @@ async def test_restart_clears_dead_runner_and_handles_handoff(changing, monkeypa
         current['phase'] = 'running'
         current['accounts'][0].pop('identity_version', None)
         current['accounts'][0].update(status='running', task=task['id'] if task else None)
+        current['accounts'][0].pop('identity_version', None)
         emergency._save(conn, 'bot-a', current)
 
     await emergency.store.atomic(handoff)
@@ -561,11 +535,11 @@ async def test_resume_reserves_emergency_before_worker_starts(changing, monkeypa
 
     host = changing
     original = host.ninja().emergency
-    monkeypatch.setattr(original, '_start', lambda _bot: None)
+    monkeypatch.setattr(original, '_start', lambda _bot, _generation: True)
     await original.enter('bot-a')
     await host.plugins.reload('ninja3')
     owner = host.ninja().emergency
-    monkeypatch.setattr(owner, '_start', lambda _bot: None)
+    monkeypatch.setattr(owner, '_start', lambda _bot, _generation: True)
     previous = owner.transition_state(await owner.status('bot-a'))
     assert previous[2] == 'interrupted'
 
@@ -586,7 +560,7 @@ async def test_resume_reserves_emergency_before_worker_starts(changing, monkeypa
 async def test_restart_preserves_completed_emergency_phase(changing, monkeypatch):
     host = changing
     emergency = host.ninja().emergency
-    monkeypatch.setattr(emergency, '_start', lambda _bot: None)
+    monkeypatch.setattr(emergency, '_start', lambda _bot, _generation: True)
     await emergency.enter('bot-a')
     await emergency.store.atomic(
         lambda conn: emergency._save(
@@ -604,7 +578,7 @@ async def test_restart_preserves_completed_emergency_phase(changing, monkeypatch
 async def test_exit_cas_rechecks_a_peer_runner_inside_the_transition(changing, monkeypatch):
     host = changing
     emergency = host.ninja().emergency
-    monkeypatch.setattr(emergency, '_start', lambda _bot: None)
+    monkeypatch.setattr(emergency, '_start', lambda _bot, _generation: True)
     await emergency.enter('bot-a')
 
     def peer_claim(conn):

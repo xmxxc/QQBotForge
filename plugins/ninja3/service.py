@@ -25,7 +25,7 @@ from core.display import display_group, display_member, format_group, format_mem
 from core.plugin._blacklist import get_blacklist_map
 
 from . import owner_commands
-from .emergency import INTENT_KEY_UNAVAILABLE, EmergencyError, EmergencyMode
+from .emergency import ACCOUNT_CHANGED, ACCOUNT_REMOVED, INTENT_KEY_UNAVAILABLE, EmergencyError, EmergencyMode
 from .password_batches import OUTCOMES, PasswordBatches
 from .password_rotation import DELIVERY_LEASE, PasswordRotation
 from .password_tasks import IntentKeyUnavailableError, PasswordTasks, TaskError
@@ -480,8 +480,11 @@ class Ninja3:
             return '需要确认（已核验，待保存）'
         if status == 'pending' and phase in {'interrupted', 'exited'}:
             return '没有改（还没开始）'
-        if status == 'not_submitted' and item.get('reason') == 'account_changed':
-            return '没有改（账号已变化，请重新选择并确认）'
+        if status == 'not_submitted':
+            if item.get('reason') == ACCOUNT_CHANGED:
+                return '没有改（账号已变化，请重新选择并确认）'
+            if item.get('reason') == ACCOUNT_REMOVED:
+                return '没有改（账号已移除）'
         labels = {
             'pending': '等待处理',
             'running': '正在改',

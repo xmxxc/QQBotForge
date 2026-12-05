@@ -163,7 +163,7 @@ class PasswordTasks:
         self.held: dict[tuple[str, str], tuple[str, Record, bool]] = {}
         self.flushers: dict[tuple[str, str], asyncio.Task[None]] = {}
         # Held outcomes being written and settled; like workers, they block retry/release/recover.
-        self.flushing: set[tuple[str, str]] = set()
+        self.flushing: dict[tuple[str, str], str] = {}
         self.closed = False
 
     @staticmethod
@@ -277,8 +277,7 @@ class PasswordTasks:
 
     def _view(self, bot: str, task: Record) -> Record:
         view = self.public(task)
-        key = (bot, task['id'])
-        if task['local'] != 'committed' and (key in self.held or key in self.flushing):
+        if self.result_pending_save(bot, task):
             view['error'] = 'result_not_persisted'
         elif task['state'] == 'paused' and task['active'] and task['remote'] in UNCHANGED_REMOTE:
             actor = task['actor']
@@ -287,6 +286,15 @@ class PasswordTasks:
             elif actor.startswith('qq:'):
                 view['retry_via'] = 'qq'
         return view
+
+    def result_pending_save(self, bot: str, task: Record) -> bool:
+        """Whether this executor has settled the remote step for the durable attempt."""
+        runner = task.get('runner')
+        if not runner or not task['active'] or task['local'] == 'committed':
+            return False
+        key = (bot, task['id'])
+        held = self.held.get(key)
+        return self.flushing.get(key) == runner or (held is not None and held[0] == runner)
 
     async def list(self, bot: str) -> list[Record]:
         def read(conn: sqlite3.Connection) -> list[Record]:
@@ -321,11 +329,13 @@ class PasswordTasks:
             return 'key_unavailable'
         return 'available'
 
-    async def select(self, bot: str, account: str, actor: str) -> Record:
+    async def select(self, bot: str, account: str, actor: str, *, guard: Callable[[sqlite3.Connection], None] | None = None) -> Record:
         if not account or self.closed:
             raise TaskError('请明确选择一个账号')
 
         def select(conn: sqlite3.Connection) -> Record:
+            if guard is not None:
+                guard(conn)
             account_row = self.store._account_row(conn, bot, account)
             if not account_row:
                 raise TaskError('账号不存在')
@@ -772,7 +782,7 @@ class PasswordTasks:
         if held is None:
             return False
         runner, changes, guarded = held
-        self.flushing.add((bot, key))
+        self.flushing[(bot, key)] = runner
         try:
             try:
                 await self._mutate(bot, key, runner=runner, guarded_state='verifying' if guarded else None, reject_cancel=guarded, **changes)
@@ -786,7 +796,7 @@ class PasswordTasks:
             await self._settle(bot, key, runner)
             return True
         finally:
-            self.flushing.discard((bot, key))
+            self.flushing.pop((bot, key), None)
 
     async def _commit_local(self, bot: str, key: str) -> None:
         def commit(conn: sqlite3.Connection) -> None:
