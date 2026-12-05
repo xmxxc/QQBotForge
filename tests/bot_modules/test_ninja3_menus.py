@@ -74,6 +74,7 @@ async def test_acl_disabled_names_filtered(ninja):
 async def test_owner_menu_is_shared_but_management_rechecks_owner(ninja):
     h = ninja
     await h.setup()
+    await h.setup(name='账号B')
     assert '忍者必须死3 菜单' in (await h.say('菜单', user='MEMBERU'))[0]
     assert not (await h.ninja_api('GET', 'notices'))[1]['data']
     await h.say('菜单', user='owner-a')
@@ -85,11 +86,10 @@ async def test_owner_menu_is_shared_but_management_rechecks_owner(ninja):
         assert h.texts() == ['仅主人可用' if b['text'] == '主人菜单' else '仅主人可以管理']
         await h.click(b['data'], user='owner-a', group='group-a')
         if b['text'] == '紧急模式':
-            assert h.texts() == []
-            assert (await h.ninja_api('GET', 'emergency'))[1]['data']['state'] == 'active'
-            await asyncio.gather(*list(h.ninja().emergency.runners.values()))
-            await h.event('忍3退出紧急模式', user='owner-a')
-            assert (await h.ninja_api('GET', 'emergency'))[1]['data']['state'] == 'exited'
+            messages = h.texts()
+            assert any('私聊' in message and '主人菜单' in message for message in messages)
+            assert all('账号A' not in message and '账号B' not in message for message in messages)
+            assert (await h.ninja_api('GET', 'emergency'))[1]['data']['state'] == 'inactive'
         elif b['text'] == '主人菜单':
             assert h.texts() == ['主人菜单模块未启用']
         else:

@@ -97,6 +97,10 @@ class IntentCipher:
     def __repr__(self) -> str:
         return 'IntentCipher()'
 
+    @property
+    def ready(self) -> bool:
+        return self._fernet is not None
+
     def seal(self, value: Record) -> str:
         if self._fernet is None:
             raise IntentKeyUnavailableError('待用密码密钥不可用，改密未开始')
@@ -159,7 +163,7 @@ class PasswordTasks:
         self.held: dict[tuple[str, str], tuple[str, Record, bool]] = {}
         self.flushers: dict[tuple[str, str], asyncio.Task[None]] = {}
         # Held outcomes being written and settled; like workers, they block retry/release/recover.
-        self.flushing: set[tuple[str, str]] = set()
+        self.flushing: dict[tuple[str, str], str] = {}
         self.closed = False
 
     @staticmethod
@@ -273,9 +277,24 @@ class PasswordTasks:
 
     def _view(self, bot: str, task: Record) -> Record:
         view = self.public(task)
-        if (bot, task['id']) in self.held:
+        if self.result_pending_save(bot, task):
             view['error'] = 'result_not_persisted'
+        elif task['state'] == 'paused' and task['active'] and task['remote'] in UNCHANGED_REMOTE:
+            actor = task['actor']
+            if actor == 'backend':
+                view['retry_via'] = 'web'
+            elif actor.startswith('qq:'):
+                view['retry_via'] = 'qq'
         return view
+
+    def result_pending_save(self, bot: str, task: Record) -> bool:
+        """Whether this executor has settled the remote step for the durable attempt."""
+        runner = task.get('runner')
+        if not runner or not task['active'] or task['local'] == 'committed':
+            return False
+        key = (bot, task['id'])
+        held = self.held.get(key)
+        return self.flushing.get(key) == runner or (held is not None and held[0] == runner)
 
     async def list(self, bot: str) -> list[Record]:
         def read(conn: sqlite3.Connection) -> list[Record]:
@@ -294,19 +313,13 @@ class PasswordTasks:
     def _awaits_verification(task: Record) -> bool:
         return bool(task['active'] and task['state'] == 'paused' and task['remote'] == RemoteStatus.UNKNOWN)
 
-    def verification_status(self, conn: sqlite3.Connection, bot: str, key: str | None) -> str:
-        """Current owner guidance for a task whose batch recorded an unknown result."""
-        if not key:
-            return 'unavailable'
-        try:
-            task = self._read(conn, bot, key)
-        except TaskError:
-            return 'unavailable'
+    def verification_status(self, bot: str, task: Record) -> str:
+        """Current owner guidance for a linked task with an unknown or verified result."""
         if task['remote'] == RemoteStatus.VERIFIED_SUCCESS:
             return 'verified' if task['local'] == 'committed' else 'verified_pending_save'
-        if task['state'] == 'verifying' or self._verification_busy(bot, key):
+        if task['state'] == 'verifying':
             return 'in_progress'
-        if self.closed or not self._awaits_verification(task):
+        if self.closed or self._verification_busy(bot, task['id']) or not self._awaits_verification(task):
             return 'unavailable'
         if task.get('verification_attempts', 0) >= MAX_VERIFICATION_ATTEMPTS:
             return 'exhausted'
@@ -316,18 +329,21 @@ class PasswordTasks:
             return 'key_unavailable'
         return 'available'
 
-    async def select(self, bot: str, account: str, actor: str) -> Record:
+    async def select(self, bot: str, account: str, actor: str, *, guard: Callable[[sqlite3.Connection], None] | None = None) -> Record:
         if not account or self.closed:
             raise TaskError('请明确选择一个账号')
 
         def select(conn: sqlite3.Connection) -> Record:
+            if guard is not None:
+                guard(conn)
             account_row = self.store._account_row(conn, bot, account)
             if not account_row:
                 raise TaskError('账号不存在')
             digest = account_digest(account_row)
+            name = json.loads(account_row)['name']
             row = conn.execute('SELECT payload FROM ninja3_password_tasks WHERE bot=? AND account=? AND active=1', (bot, account)).fetchone()
             if row:
-                return self.public(json.loads(row[0]))
+                return {**self.public(json.loads(row[0])), 'account_name': name}
             # Repeated selection by the same actor of an unchanged account shows the same task.
             row = conn.execute(
                 'SELECT payload FROM ninja3_password_tasks WHERE bot=? AND account=? AND active=0 '
@@ -336,10 +352,10 @@ class PasswordTasks:
                 (bot, account, actor, digest),
             ).fetchone()
             if row:
-                return self.public(json.loads(row[0]))
+                return {**self.public(json.loads(row[0])), 'account_name': name}
             task = self._selection(account, actor, digest)
             self._save(conn, bot, task)
-            return self.public(task)
+            return {**self.public(task), 'account_name': name}
 
         return dict(await self.store.atomic(select))
 
@@ -766,7 +782,7 @@ class PasswordTasks:
         if held is None:
             return False
         runner, changes, guarded = held
-        self.flushing.add((bot, key))
+        self.flushing[(bot, key)] = runner
         try:
             try:
                 await self._mutate(bot, key, runner=runner, guarded_state='verifying' if guarded else None, reject_cancel=guarded, **changes)
@@ -780,7 +796,7 @@ class PasswordTasks:
             await self._settle(bot, key, runner)
             return True
         finally:
-            self.flushing.discard((bot, key))
+            self.flushing.pop((bot, key), None)
 
     async def _commit_local(self, bot: str, key: str) -> None:
         def commit(conn: sqlite3.Connection) -> None:

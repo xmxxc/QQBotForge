@@ -21,14 +21,14 @@ from aiohttp import web
 
 from core.base.config import cfg
 from core.base.logger import PLUGIN, get_logger
-from core.display import display_group, display_member, format_member
+from core.display import display_group, display_member, format_group, format_member
 from core.plugin._blacklist import get_blacklist_map
 
 from . import owner_commands
-from .emergency import INTENT_KEY_UNAVAILABLE, EmergencyError, EmergencyMode
+from .emergency import ACCOUNT_CHANGED, ACCOUNT_REMOVED, INTENT_KEY_UNAVAILABLE, EmergencyError, EmergencyMode
 from .password_batches import OUTCOMES, PasswordBatches
 from .password_rotation import DELIVERY_LEASE, PasswordRotation
-from .password_tasks import PasswordTasks, TaskError
+from .password_tasks import IntentKeyUnavailableError, PasswordTasks, TaskError
 from .storage import AccountLockedError, ExtensionStore
 
 log = get_logger(PLUGIN, '忍者必须死3')
@@ -63,6 +63,7 @@ REASONS = {
     'state_changed': '检查期间状态变化',
 }
 CHANGED = '账号或授权刚刚变化，请重新发送查询'
+PASSWORD_UNAVAILABLE = '改密暂不可用。请到后台「忍者必须死3」查看处理方法。'
 # Directory rows: SQLite projects these fields, so login/password never reach the plugin.
 DIRECTORY = ('id', 'name', 'enabled', 'open_groups')
 # Owner page fields holding native QQ IDs; names are looked up for display only.
@@ -177,6 +178,10 @@ class Ninja3:
         if module is None or not module.active:
             raise BusinessError('黑白名单授权模块未启用，查询暂停，请联系主人', 503)
         return module
+
+    def password_change_ready(self, bot):
+        # The loaded key can seal a new intent. Each existing intent has its own recovery checks.
+        return self.active and self.plugin_available(bot) and not self.password_tasks.closed and self.password_tasks.cipher.ready
 
     def rotation_available(self, bot):
         config = cfg.get_bot_config(bot)
@@ -446,7 +451,10 @@ class Ninja3:
         return self.password_tasks.is_paused(bot, account) or self.emergency.active(bot)
 
     async def password_receipt(self, bot, task):
-        return await self.owner_private(bot, self.password_summary(task))
+        account = task['account']
+        row = await self.store.atomic(lambda conn: self.store._account_row(conn, bot, account, fields=('name',)))
+        label = format_group(account, json.loads(row)['name']) if row else '已移除的账号'
+        return await self.owner_private(bot, f'{label} · {self.password_summary(task)}\n任务编号 {task["id"]}')
 
     async def password_batch_receipt(self, bot, batch):
         return await self.owner_private(bot, self.batch_summary(batch, detailed=True))
@@ -455,36 +463,62 @@ class Ninja3:
         return await self.owner_private(bot, self.emergency_summary(state))
 
     @staticmethod
-    def emergency_summary(state):
+    def emergency_item_label(item, phase):
+        status = item.get('current_status', item.get('status'))
+        verification = item.get('verification_status')
+        if item.get('pending_save'):
+            return '需要确认（待保存）'
+        if verification == 'verified':
+            return '已改好（已核验）'
+        if verification == 'key_unavailable':
+            return '需要确认（恢复改密设置后核验）'
+        if verification == 'exhausted':
+            return '需要确认（请人工核对）'
+        if verification == 'in_progress':
+            return '正在改（正在核验）'
+        if verification == 'verified_pending_save':
+            return '需要确认（已核验，待保存）'
+        if status == 'pending' and phase in {'interrupted', 'exited'}:
+            return '没有改（还没开始）'
+        if status == 'not_submitted':
+            if item.get('reason') == ACCOUNT_CHANGED:
+                return '没有改（账号已变化，请重新选择并确认）'
+            if item.get('reason') == ACCOUNT_REMOVED:
+                return '没有改（账号已移除）'
         labels = {
             'pending': '等待处理',
-            'running': '处理中',
-            'success': '完成',
-            'not_submitted': '尚未提交',
-            'rejected': '服务端明确拒绝',
-            'unknown': '服务端结果未知',
-            'reported_success': '服务端报告成功，待本地保存',
-            'verified_success': '登录核验成功，待本地保存',
+            'running': '正在改',
+            'success': '已改好',
+            'not_submitted': '没有改（尚未提交）',
+            'rejected': '没有改（平台拒绝）',
+            'unknown': '需要确认（结果未知）',
+            'reported_success': '需要确认（待保存）',
+            'verified_success': '需要确认（待保存）',
+            'failed': '需要确认（结果未能读取）',
         }
+        return labels.get(status, '需要确认')
+
+    @staticmethod
+    def emergency_summary(state):
         items = state.get('accounts', [])
-        counts = Counter(labels.get(item.get('status'), '未能判定任务状态') for item in items)
+        counts = Counter(Ninja3.emergency_item_label(item, state['phase']) for item in items)
         summary = '，'.join(f'{label} {count}' for label, count in counts.items()) or '无账号'
         lines = [
-            f'忍3紧急模式：{state["state"]}；阶段：{state["phase"]}；批次记录：{summary}。',
-            '请到已登录后台的“忍者必须死3”页，选择对应 Bot，重新加载后查看“紧急改密记录”。',
+            f'紧急换密码 · {summary}。',
+            '请在主人菜单的「查看结果」逐个查看，或到后台「忍者必须死3」查看「紧急改密记录」。',
         ]
         if any(item.get('status') == 'not_submitted' and item.get('reason') == INTENT_KEY_UNAVAILABLE for item in items):
             lines.append(
-                '因待用密码密钥不可用而尚未提交的账号，请先检查现有密钥文件及读取权限并重载忍3插件，'
-                '如仍需改密，请在主人私聊发送“忍3改密 账号名称”，再按提示发送“忍3确认 任务编号”。'
+                '有账号因改密暂不可用而尚未提交。请先按后台帮助恢复改密，再单独为该账号换密码。'
             )
-        verification = Counter(item.get('verification_status') for item in items if item.get('status') == 'unknown')
+        if any(item.get('pending_save') for item in items):
+            lines.append('请在后台对应账号的「查看详情」获取恢复命令。')
+        verification = Counter(item['verification_status'] for item in items if 'verification_status' in item)
         if verification['available']:
-            lines.append(f'服务端结果未知的账号中，当前可核验 {verification["available"]}，请在主人私聊发送后台对应行的“忍3核验 任务编号”。')
+            lines.append(f'服务端结果未知的账号中，当前可核验 {verification["available"]}，请在后台对应账号的「查看详情」获取核验命令。')
         if verification['key_unavailable']:
             lines.append(
-                f'服务端结果未知的账号中，待密钥恢复 {verification["key_unavailable"]}，请先恢复同一密钥及读取权限并重载忍3插件，'
-                '再在主人私聊发送后台对应行的“忍3核验 任务编号”。'
+                f'待原有改密设置恢复后核验 {verification["key_unavailable"]} 个账号。请按后台「查看详情」处理。'
             )
         if any(status not in {'verified', 'verified_pending_save'} for status in verification):
             lines.append('服务端结果仍未知的账号，在结果明确前暂勿重新改密。')
@@ -517,7 +551,7 @@ class Ninja3:
             return await self.owner_private(event.appid, content)
         return await self.reply(event, content)
 
-    async def emergency_command(self, event, command=None):
+    async def emergency_command(self, event, command=None, *, expected=None, expected_accounts=None, allowed=None):
         """Enter, inspect, or leave persistent emergency mode.
 
         Group invocations deliberately have no public acknowledgement.  A
@@ -531,13 +565,14 @@ class Ninja3:
         command = command or (event.content or '').strip().split(maxsplit=1)[0]
         try:
             if command == '忍3紧急模式':
-                result = await self.emergency.enter(bot)
-                message = f'紧急模式已开启（{result["generation"]}），成员查询已暂停；全账号改密已开始，结果将在主人私聊或后台查看。'
+                await self.emergency.enter(bot, expected=expected, expected_accounts=expected_accounts, allowed=allowed)
+                message = '紧急模式已开启，成员查询已暂停。请到后台「忍者必须死3」查看结果。'
             elif command == '忍3紧急状态':
                 result = await self.emergency.status(bot)
-                message = self.emergency_summary(result)
+                status = {'active': '已开启', 'starting': '已开启', 'exited': '已退出'}.get(result['state'], '未开启')
+                message = f'紧急模式：{status}。\n{self.emergency_summary(result)}'
             else:
-                result = await self.emergency.exit(bot)
+                await self.emergency.exit(bot, expected=expected, allowed=allowed)
                 message = '紧急模式已退出；未解决改密账号仍保持暂停，其他账号恢复查询。'
         except EmergencyError as error:
             message = str(error)
@@ -548,14 +583,19 @@ class Ninja3:
 
     @staticmethod
     def password_summary(task):
-        labels = {
-            'not_submitted': '尚未提交',
-            'reported_success': '远端报告成功',
-            'verified_success': '登录核验确认成功',
-            'rejected': '远端明确拒绝',
-            'unknown': '远端结果未知',
-        }
-        return f'忍3改密任务 {task["id"]}：{labels[task["remote"]]}；本地 {task["local"]}；状态 {task["state"]}。详细记录可在已登录后台查看。'
+        if task['state'] == 'selected':
+            return '等待确认。确认后才会换密码。'
+        if task['local'] == 'committed':
+            return '已改好。'
+        if task['state'] in {'prepared', 'preparing', 'submitting', 'verifying'} and task['error'] != 'result_not_persisted':
+            return '正在改。稍后到后台「忍者必须死3」查看结果。'
+        if task['remote'] in {'reported_success', 'verified_success'} or task['error'] == 'result_not_persisted':
+            return '需要确认。请在后台「忍者必须死3」查看如何补存结果。'
+        if task['remote'] == 'unknown':
+            return '需要确认。请到后台「忍者必须死3」查看如何核验，先别再换密码。'
+        if task['state'] == 'released':
+            return '没有改。已放弃本次改密。'
+        return '没有改。请到后台「忍者必须死3」查看下一步。'
 
     @staticmethod
     def batch_summary(batch, *, detailed):
@@ -662,10 +702,13 @@ class Ninja3:
             else:
                 task = await self.password_tasks.get(bot, argument)
             # Group acknowledgement contains no detailed remote result or credentials.
-            content = f'改密任务 {task["id"]} 已记录，请在主人私聊或后台查看结果。' if event.is_group else self.password_summary(task)
+            content = (
+                '改密请求已记录，请在主人私聊或后台查看结果。'
+                if event.is_group else f'{self.password_summary(task)}\n任务编号 {task["id"]}'
+            )
             await self.management_reply(event, content)
         except TaskError as error:
-            await self.management_reply(event, str(error))
+            await self.management_reply(event, PASSWORD_UNAVAILABLE if isinstance(error, IntentKeyUnavailableError) else str(error))
         except (sqlite3.Error, OSError, RuntimeError) as error:
             log.error(f'[{bot}] 改密任务操作失败: {type(error).__name__}')
             await self.management_reply(event, '改密任务暂不可用，账号保持原有暂停状态，请查看后台')
@@ -949,10 +992,7 @@ class Ninja3:
                 return self.menu_current(event, menu) and self.is_owner(event) and self.scope_current(event, revision, acl, snapshot)
 
             if action['manage'] == '紧急模式':
-                if not gate():
-                    await self.reply(event, CHANGED)
-                    return
-                await self.emergency_command(event, '忍3紧急模式')
+                await self.reply(event, '请在主人私聊打开「主人菜单 → 忍3 → 紧急换密码」确认。', gate=gate)
             else:
                 await self.reply(event, action['manage'] + '尚未交付，当前不可用', gate=gate)
         else:
@@ -1182,7 +1222,14 @@ class Ninja3:
             + [r['group'] + '（入群自动授权不一致）' for r in rows if r['plugin_open'] and r['acl_open'] and r['plugin_auto_grant'] != r['acl_auto_grant']]
             + [i['name'] for i in items if i['plugin_enabled'] and i['acl_resource'] != 'enabled']
         )
-        return {'acl': 'available' if snapshot else reason, 'policy': policy, 'groups': rows, 'accounts': items, 'restricted_by_acl': mismatched}
+        return {
+            'acl': 'available' if snapshot else reason,
+            'policy': policy,
+            'groups': rows,
+            'accounts': items,
+            'restricted_by_acl': mismatched,
+            'password_change_ready': self.password_change_ready(bot) if self.plugin_available(bot) else None,
+        }
 
     # ---------- HTTP ----------
 

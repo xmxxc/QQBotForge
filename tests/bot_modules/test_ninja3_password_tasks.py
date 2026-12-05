@@ -222,7 +222,7 @@ async def test_message_owner_confirmation_group_and_private_real_entries(changin
     assert host.center.changes == 1
     assert '远端' not in str(await host.say('忍3任务 ' + key, user='owner-a'))
     await host.event('忍3任务 ' + key, user='owner-a')
-    assert any('远端报告成功' in str(m) for m in host.sender.messages)
+    assert any('已改好' in str(m) for m in host.sender.messages)
     # Private selection/confirmation also uses the actual plugin event dispatcher.
     await host.setup(name='账号B', login=LOGIN, password=OLD)
     await host.event('忍3改密 账号B', user='owner-a')
@@ -817,6 +817,19 @@ async def test_group_reply_lists_no_account_names_but_private_does(changing):
     host.sender.messages.clear()
     await host.event('忍3改密', user='owner-a')
     assert any('账号A' in str(m) for m in host.sender.messages)
+
+
+async def test_legacy_private_command_finds_an_existing_task_number(changing):
+    host = changing
+    host.center.change_result = httpx.Response(200, json={'code': 1300})
+    task = await host.select()
+    await host.action(task)
+    await host.finished()
+    group = (await host.say('忍3改密 账号A', user='owner-a'))[0]
+    assert task['id'] not in group and '私聊' in group
+    await host.event('忍3改密 账号A', user='owner-a')
+    assert task['id'] in str(host.sender.messages[-1])
+    assert host.center.changes == 1
 
 
 async def test_group_delete_during_task_and_stale_credential_write_never_reverts_password(changing):

@@ -14,21 +14,29 @@ import sqlite3
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import closing
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 from uuid import uuid4
 
-from .password_tasks import IntentKeyUnavailableError, PasswordTasks, TaskError
+from .password_tasks import AccountChangedError, IntentKeyUnavailableError, PasswordTasks, TaskError
 from .storage import ExtensionStore
 
 Record = dict[str, Any]
 PUBLIC_FIELDS = ('state', 'phase', 'generation', 'accounts', 'created_at', 'updated_at', 'notification', 'error', 'exit_requested')
+PUBLIC_ACCOUNT_FIELDS = ('account', 'name', 'status', 'task', 'reason')
 INTENT_KEY_UNAVAILABLE = 'intent_key_unavailable'
+ACCOUNT_CHANGED = 'account_changed'
+ACCOUNT_REMOVED = 'account_removed'
 _LIVE_RUNNERS: set[tuple[int, str]] = set()
 
 
 class EmergencyError(ValueError):
     """Safe, owner-facing emergency mode errors."""
+
+
+class _AccountRemovedError(AccountChangedError):
+    """The queued account was removed before its password change was submitted."""
 
 
 class EmergencyMode:
@@ -45,6 +53,7 @@ class EmergencyMode:
         self.notify = notify
         self.clock = clock
         self.runners: dict[str, asyncio.Task[None]] = {}
+        self._handoffs: set[asyncio.Task[Record]] = set()
         self.closed = False
         self._fail_closed: set[str] = set()
         self._locks: dict[str, asyncio.Lock] = {}
@@ -78,7 +87,9 @@ class EmergencyMode:
                 'error': '',
                 'exit_requested': False,
             }
-        return {key: state.get(key, [] if key == 'accounts' else '') for key in PUBLIC_FIELDS}
+        view = {key: state.get(key, [] if key == 'accounts' else '') for key in PUBLIC_FIELDS}
+        view['accounts'] = [{key: item[key] for key in PUBLIC_ACCOUNT_FIELDS if key in item} for item in view['accounts']]
+        return view
 
     def _read_only(self) -> sqlite3.Connection:
         uri = Path(self.store.path).resolve().as_uri() + '?mode=ro'
@@ -118,15 +129,7 @@ class EmergencyMode:
                     # The prior process may have been killed while a child task was
                     # running.  Keep the fail-closed mode and its durable task IDs,
                     # but require an explicit owner command to resume pending items.
-                    state['runner'] = None
-                    state['runner_pid'] = None
-                    state['phase'] = 'interrupted'
-                    state['error'] = 'interrupted'
-                    state['updated_at'] = self.clock()
-                    for item in state.get('accounts', []):
-                        if item.get('status') == 'running' and not item.get('task'):
-                            item['status'] = 'pending'
-                    self._save(conn, bot, state)
+                    self._mark_interrupted(conn, bot, state, 'interrupted')
 
         await self.store.atomic(setup)
         rows = await self.store.atomic(lambda conn: conn.execute('SELECT bot,payload FROM ninja3_emergency').fetchall())
@@ -139,10 +142,11 @@ class EmergencyMode:
     async def _get(self, bot: str) -> Record | None:
         return cast(Record | None, await self.store.atomic(lambda conn: self._read(conn, bot)))
 
-    def _start(self, bot: str) -> None:
-        if self.closed or bot in self.runners:
-            return
-        runner = asyncio.create_task(self._run(bot))
+    def _start(self, bot: str, generation: str) -> bool:
+        previous = self.runners.get(bot)
+        if self.closed or (previous is not None and not previous.done()):
+            return False
+        runner = asyncio.create_task(self._run(bot, generation))
         self.runners[bot] = runner
 
         def finished(done: asyncio.Task[None]) -> None:
@@ -152,6 +156,7 @@ class EmergencyMode:
                 done.exception()
 
         runner.add_done_callback(finished)
+        return True
 
     @staticmethod
     def _runner_live(state: Record) -> bool:
@@ -169,57 +174,149 @@ class EmergencyMode:
             return False
         return True
 
-    async def _claim_runner(self, bot: str, generation: str) -> None:
-        def claim(conn: sqlite3.Connection) -> None:
+    def _mark_interrupted(self, conn: sqlite3.Connection, bot: str, state: Record, error: str) -> None:
+        state.update(runner=None, runner_pid=None, phase='interrupted', error=error, updated_at=self.clock())
+        for item in state['accounts']:
+            if item.get('status') == 'running' and not item.get('task'):
+                item['status'] = 'pending'
+        self._save(conn, bot, state)
+
+    async def _interrupt(self, bot: str, generation: str | None = None, error: str = 'interrupted') -> Record | None:
+        def interrupt(conn: sqlite3.Connection) -> Record | None:
             state = self._read(conn, bot)
-            if not state or state.get('generation') != generation or state.get('state') != 'active':
+            if (
+                state and state.get('runner') == self.runner_id and state['phase'] in {'starting', 'running'}
+                and (generation is None or state['generation'] == generation)
+            ):
+                self._mark_interrupted(conn, bot, state, error)
+            return state
+
+        return cast(Record | None, await self.store.atomic(interrupt))
+
+    async def _claim_runner(self, bot: str, generation: str) -> Record:
+        def claim(conn: sqlite3.Connection) -> Record:
+            state = self._read(conn, bot)
+            if self.closed:
+                raise EmergencyError('紧急改密执行器已停止')
+            if not state or state['generation'] != generation or state['state'] != 'active' or state['phase'] != 'starting':
                 raise EmergencyError('紧急模式已变化，请查看后台状态')
-            owner = state.get('runner')
-            if owner not in {None, self.runner_id}:
+            if state.get('runner') != self.runner_id:
                 raise EmergencyError('紧急模式由另一进程执行，请稍后查看状态')
-            state.update(runner=self.runner_id, phase='running', updated_at=self.clock())
-            state.update(runner_pid=os.getpid())
+            state.update(phase='running', updated_at=self.clock())
             self._save(conn, bot, state)
+            return state
 
-        await self.store.atomic(claim)
-        _LIVE_RUNNERS.add((os.getpid(), self.runner_id))
+        return dict(await self.store.atomic(claim))
 
-    async def enter(self, bot: str) -> Record:
-        async with self._lock(bot):
-            try:
-                existing = await self._get(bot)
-                if existing and existing.get('state') in {'active', 'starting'}:
-                    self._fail_closed.discard(bot)
-                    self._active_cache[bot] = True
-                    result = self.public(existing)
-                    self._start(bot)
-                    return result
-                rows = await self.store.project(bot, 'accounts', ('id', 'name'))
-                now = self.clock()
-                generation = uuid4().hex
-                state = {
-                    'state': 'active',
-                    'phase': 'starting',
-                    'generation': generation,
-                    'accounts': [{'account': row['id'], 'name': row.get('name', ''), 'status': 'pending', 'task': None} for row in rows],
-                    'created_at': now,
-                    'updated_at': now,
-                    'notification': 'not_attempted',
-                    'error': '',
-                    'exit_requested': False,
-                    'runner': None,
-                    'runner_pid': None,
-                }
-                await self.store.atomic(lambda conn: self._save(conn, bot, state))
-            except (sqlite3.Error, OSError, RuntimeError, ValueError) as error:
-                # A failed entry write leaves member queries denied until a later
-                # successful explicit retry proves the state is readable again.
-                self._fail_closed.add(bot)
-                raise EmergencyError('紧急模式未能保存，成员查询已暂停，请稍后重试') from error
-            self._fail_closed.discard(bot)
-            self._active_cache[bot] = True
-            self._start(bot)
-            return self.public(state)
+    @staticmethod
+    def transition_state(state):
+        return state['generation'], state['state'], state['phase']
+
+    def _check_transition(self, state, expected, allowed):
+        if allowed is not None and not allowed():
+            raise EmergencyError('主人或菜单已变化，请重新打开主人菜单')
+        if expected is not None and self.transition_state(self.public(state)) != expected:
+            raise EmergencyError('紧急模式已变化，请重新打开主人菜单')
+
+    @staticmethod
+    def _account_rows(conn, bot):
+        return conn.execute(
+            "SELECT id, json_extract(payload,'$.name'), json_extract(payload,'$.identity_version') "
+            "FROM extension_records WHERE bot=? AND collection='accounts' ORDER BY rowid",
+            (bot,),
+        ).fetchall()
+
+    @staticmethod
+    def _entry_accounts(rows, existing):
+        if existing and existing.get('state') in {'active', 'starting'}:
+            pending = {item['account'] for item in existing['accounts'] if item['status'] in {'pending', 'running'}}
+            rows = [row for row in rows if row[0] in pending]
+        return frozenset((account, identity_version) for account, _, identity_version in rows)
+
+    async def review_entry(self, bot):
+        def snapshot(conn):
+            existing = self._read(conn, bot)
+            return self.transition_state(self.public(existing)), self._entry_accounts(self._account_rows(conn, bot), existing)
+
+        return await self.store.atomic(snapshot)
+
+    async def enter(self, bot: str, *, expected=None, expected_accounts=None, allowed=None) -> Record:
+        def enter(conn):
+            if self.closed:
+                raise EmergencyError('紧急改密执行器已停止')
+            existing = self._read(conn, bot)
+            self._check_transition(existing, expected, allowed)
+            rows = self._account_rows(conn, bot)
+            accounts = self._entry_accounts(rows, existing)
+            if expected_accounts is not None and accounts != expected_accounts:
+                raise EmergencyError('要换密码的账号已变化，请重新打开主人菜单确认')
+            if existing and existing.get('state') in {'active', 'starting'}:
+                if existing.get('phase') != 'interrupted':
+                    return existing, False
+                versions = dict(accounts)
+                for item in existing['accounts']:
+                    if item['status'] in {'pending', 'running'}:
+                        # Explicit continuation supplies the snapshot for legacy or unstarted items.
+                        # A missing row is distinct from an existing row with no version yet.
+                        if item['account'] in versions:
+                            item['identity_version'] = versions[item['account']]
+                        else:
+                            item.pop('identity_version', None)
+                existing.update(state='active', phase='starting', updated_at=self.clock(), runner=self.runner_id, runner_pid=os.getpid())
+                self._save(conn, bot, existing)
+                return existing, True
+            now = self.clock()
+            state = {
+                'state': 'active',
+                'phase': 'starting',
+                'generation': uuid4().hex,
+                'accounts': [
+                    {'account': account, 'name': name or '', 'status': 'pending', 'task': None, 'identity_version': version}
+                    for account, name, version in rows
+                ],
+                'created_at': now,
+                'updated_at': now,
+                'notification': 'not_attempted',
+                'error': '',
+                'exit_requested': False,
+                'runner': self.runner_id,
+                'runner_pid': os.getpid(),
+            }
+            self._save(conn, bot, state)
+            return state, True
+
+        async def reserve_and_start() -> Record:
+            async with self._lock(bot):
+                if self.closed:
+                    raise EmergencyError('紧急改密执行器已停止')
+                # Another connection can initialize as soon as the reservation commits.
+                _LIVE_RUNNERS.add((os.getpid(), self.runner_id))
+                try:
+                    state, start = await self.store.atomic(enter)
+                    if start and not self._start(bot, state['generation']):
+                        state = await self._interrupt(bot, state['generation']) or state
+                except EmergencyError:
+                    raise
+                except (sqlite3.Error, OSError, RuntimeError, ValueError) as error:
+                    # Uncertain entry writes keep member queries paused until an explicit retry.
+                    self._fail_closed.add(bot)
+                    raise EmergencyError('紧急模式未能保存，成员查询已暂停，请稍后重试') from error
+                self._fail_closed.discard(bot)
+                self._active_cache[bot] = True
+                return self.public(state)
+
+        # SQLite may commit even after the requesting chat or HTTP handler is cancelled.
+        if self.closed:
+            raise EmergencyError('紧急改密执行器已停止')
+        handoff = asyncio.create_task(reserve_and_start())
+        self._handoffs.add(handoff)
+        handoff.add_done_callback(self._handoffs.discard)
+        try:
+            return await asyncio.shield(handoff)
+        except asyncio.CancelledError:
+            with contextlib.suppress(EmergencyError):
+                await asyncio.shield(handoff)
+            raise
 
     async def _update(self, bot: str, generation: str, **changes: Any) -> Record:
         def update(conn: sqlite3.Connection) -> Record:
@@ -232,14 +329,24 @@ class EmergencyMode:
 
         return dict(await self.store.atomic(update))
 
-    async def _run(self, bot: str) -> None:
-        state = await self._get(bot)
-        if not state or state.get('state') != 'active':
-            return
-        generation = state['generation']
+    def _guard_account(self, bot: str, generation: str, index: int, conn: sqlite3.Connection) -> None:
+        state = self._read(conn, bot)
+        if (
+            self.closed or not state or state['generation'] != generation or state['state'] != 'active'
+            or state['phase'] != 'running' or state.get('runner') != self.runner_id
+        ):
+            raise EmergencyError('紧急改密已经中断')
+        item = state['accounts'][index]
+        row = self.store._account_row(conn, bot, item['account'], fields=('identity_version',))
+        if not row:
+            raise _AccountRemovedError('账号已移除')
+        if 'identity_version' not in item or json.loads(row)['identity_version'] != item['identity_version']:
+            raise AccountChangedError('账号已变化，请重新选择并确认')
+
+    async def _run(self, bot: str, generation: str) -> None:
         actor = 'emergency:' + generation
         try:
-            await self._claim_runner(bot, generation)
+            state = await self._claim_runner(bot, generation)
             for index, item in enumerate(state['accounts']):
                 state = await self._get(bot)
                 if not state or state.get('state') != 'active' or state.get('generation') != generation:
@@ -255,18 +362,14 @@ class EmergencyMode:
                     # A task ID already recorded for this generation is authoritative.
                     # On restart, never create a fresh task for a completed or paused
                     # item; doing so would submit a second password change.
-                    task = None
-                    if item.get('task'):
-                        try:
-                            task = await self.tasks.get(bot, item['task'])
-                        except TaskError:
-                            task = None
-                    if task is None:
-                        task = await self.tasks.select(bot, account, actor)
+                    guard = partial(self._guard_account, bot, generation, index)
+                    task = await self.tasks.get(bot, item['task']) if item.get('task') else None
+                    if task is None or task['state'] == 'selected':
+                        task = await self.tasks.select(bot, account, actor, guard=guard)
                     await self._update_item(bot, generation, index, task=task['id'], status='running')
                     if task['state'] == 'selected':
                         try:
-                            started = await self.tasks.confirm(bot, task['id'], actor)
+                            started = await self.tasks.confirm(bot, task['id'], actor, guard=guard)
                         except IntentKeyUnavailableError:
                             # Encryption failed inside the claim transaction, before a worker can start.
                             await self._update_item(bot, generation, index, status='not_submitted', reason=INTENT_KEY_UNAVAILABLE)
@@ -279,6 +382,9 @@ class EmergencyMode:
                     final = await self.tasks.get(bot, started['id'])
                     outcome = 'success' if final['state'] == 'completed' else final['remote']
                     await self._update_item(bot, generation, index, status=outcome, task=started['id'])
+                except AccountChangedError as error:
+                    reason = ACCOUNT_REMOVED if isinstance(error, _AccountRemovedError) else ACCOUNT_CHANGED
+                    await self._update_item(bot, generation, index, status='not_submitted', reason=reason)
                 except TaskError:
                     await self._update_item(bot, generation, index, status='failed')
                 except (sqlite3.Error, OSError, RuntimeError):
@@ -292,7 +398,7 @@ class EmergencyMode:
             raise
         except Exception:
             with contextlib.suppress(Exception):
-                await self._update(bot, generation, phase='interrupted', error='runner_failed')
+                await self._interrupt(bot, generation, 'runner_failed')
 
     async def _update_item(self, bot: str, generation: str, index: int, **changes: Any) -> Record:
         def update(conn: sqlite3.Connection) -> Record:
@@ -328,12 +434,12 @@ class EmergencyMode:
                 )
             )
 
-    async def exit(self, bot: str) -> Record:
+    async def exit(self, bot: str, *, expected=None, allowed=None) -> Record:
         async with self._lock(bot):
             if bot in self.runners and not self.runners[bot].done():
                 raise EmergencyError('紧急改密仍在进行，请等待所有账号有结果后再退出')
             try:
-                result = await self.store.atomic(lambda conn: self._leave_if_idle(conn, bot))
+                result = await self.store.atomic(lambda conn: self._leave_if_idle(conn, bot, expected=expected, allowed=allowed))
             except (sqlite3.Error, OSError, RuntimeError) as error:
                 self._fail_closed.add(bot)
                 raise EmergencyError('紧急模式退出未能保存，成员查询仍暂停') from error
@@ -341,9 +447,10 @@ class EmergencyMode:
             self._active_cache[bot] = False
             return self.public(result)
 
-    def _leave_if_idle(self, conn: sqlite3.Connection, bot: str) -> Record:
+    def _leave_if_idle(self, conn: sqlite3.Connection, bot: str, *, expected=None, allowed=None) -> Record:
         """CAS-like exit: read state and child task rows under one SQLite transaction."""
         current = self._read(conn, bot)
+        self._check_transition(current, expected, allowed)
         if not current or current.get('state') in {'inactive', 'exited'}:
             return current or self.public(None)
         if current.get('phase') in {'starting', 'running'}:
@@ -354,54 +461,64 @@ class EmergencyMode:
         self._save(conn, bot, current)
         return current
 
-    @staticmethod
-    def _has_running_tasks_in_conn(conn: sqlite3.Connection, bot: str, state: Record) -> bool:
+    def _has_running_tasks_in_conn(self, conn: sqlite3.Connection, bot: str, state: Record) -> bool:
         for item in state.get('accounts', []):
-            if item.get('status') != 'running':
-                continue
             key = item.get('task')
             if not key:
+                continue
+            try:
+                task = self.tasks._read(conn, bot, key)
+            except TaskError:
                 return True
-            row = conn.execute('SELECT payload FROM ninja3_password_tasks WHERE bot=? AND id=?', (bot, key)).fetchone()
-            if not row:
-                return True
-            task = json.loads(row[0])
-            if task.get('state') == 'selected':
-                return True
-            if task.get('active') and task.get('state') in {'prepared', 'preparing', 'submitting', 'verifying'}:
+            if (
+                task.get('active') and task.get('state') in {'prepared', 'preparing', 'submitting', 'verifying'}
+                and not self.tasks.result_pending_save(bot, task)
+            ):
                 return True
         return False
 
-    async def _has_running_tasks(self, bot: str, state: Record) -> bool:
-        """Check durable child-task handoffs, including tasks owned by another process."""
-
-        def check(conn: sqlite3.Connection) -> bool:
-            return self._has_running_tasks_in_conn(conn, bot, state)
-
-        try:
-            return bool(await self.store.atomic(check))
-        except (sqlite3.Error, OSError, RuntimeError):
-            # An unreadable task table cannot prove that no remote operation is in flight.
-            raise EmergencyError('紧急任务状态暂不可读，成员查询仍暂停') from None
-
     def _status_view(self, conn: sqlite3.Connection, bot: str, state: Record | None) -> Record:
         view = self.public(state)
-        # The batch snapshot remains history; verification can continue after the batch ends.
-        view['accounts'] = [
-            {**item, 'verification_status': self.tasks.verification_status(conn, bot, item.get('task'))}
-            if item.get('status') == 'unknown' else item
-            for item in view['accounts']
-        ]
+        view['accounts'] = [self._item_view(conn, bot, item) for item in view['accounts']]
         return view
+
+    def _item_view(self, conn: sqlite3.Connection, bot: str, item: Record) -> Record:
+        # Keep the saved outcome for history and use the current child state for owner guidance.
+        key = item.get('task')
+        try:
+            task = self.tasks._read(conn, bot, key) if key else None
+        except TaskError:
+            task = None
+        if not task:
+            return {**item, 'verification_status': 'unavailable'} if item.get('status') == 'unknown' else item
+        if task['state'] == 'selected':
+            return {**item, 'current_status': 'not_submitted'} if item.get('status') == 'running' else item
+        if self.tasks.result_pending_save(bot, task):
+            return {**item, 'pending_save': True}
+        if task['state'] in {'prepared', 'preparing', 'submitting'}:
+            return {**item, 'current_status': 'running'}
+        if task['remote'] in {'unknown', 'verified_success'}:
+            return {
+                **item,
+                'current_status': 'success' if task['local'] == 'committed' else task['remote'],
+                'verification_status': self.tasks.verification_status(bot, task),
+            }
+        if task['local'] == 'committed':
+            return {**item, 'current_status': 'success'}
+        return {**item, 'current_status': task['remote']}
 
     async def status(self, bot: str) -> Record:
         return dict(await self.store.atomic(lambda conn: self._status_view(conn, bot, self._read(conn, bot))))
 
     async def shutdown(self) -> None:
         self.closed = True
-        runners = list(self.runners.values())
-        for runner in runners:
+        if self._handoffs:
+            await asyncio.gather(*self._handoffs, return_exceptions=True)
+        runners = dict(self.runners)
+        for runner in runners.values():
             runner.cancel()
         if runners:
-            await asyncio.gather(*runners, return_exceptions=True)
+            await asyncio.gather(*runners.values(), return_exceptions=True)
+            # A runner may have been cancelled before its coroutine started.
+            await asyncio.gather(*(self._interrupt(bot) for bot in runners), return_exceptions=True)
         _LIVE_RUNNERS.discard((os.getpid(), self.runner_id))

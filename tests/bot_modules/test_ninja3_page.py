@@ -115,8 +115,10 @@ async def test_owner_can_verify_from_the_real_emergency_page_after_key_recovery(
             await expect(heading).to_be_visible()
             assert (await heading.inner_text()) in receipt
             await page.select_option('#bot', 'bot-a')
+            await expect(page.locator('#emergency-details')).to_be_visible()
+            await page.locator('#emergency-details > summary').click()
             row = page.locator('#emergency-rows li', has_text='账号A')
-            command = row.locator('code')
+            command = row.locator('code', has_text='忍3核验')
             await expect(command).to_contain_text('忍3核验 ')
             qq_command = await command.inner_text()
             assert qq_command.split()[1] not in receipt
@@ -126,6 +128,9 @@ async def test_owner_can_verify_from_the_real_emergency_page_after_key_recovery(
             await expect(page.locator('#emergency-status')).to_have_text('暂无紧急改密记录')
             await page.select_option('#bot', 'bot-a')
             await expect(command).to_have_text(qq_command)
+            await expect(command).not_to_be_visible()
+            await page.locator('#emergency-details > summary').click()
+            await expect(command).to_be_visible()
             task = {'id': qq_command.split()[1]}
             before = await task_info(host, task)
             assert before['verification_attempts'] == 1
@@ -138,7 +143,7 @@ async def test_owner_can_verify_from_the_real_emergency_page_after_key_recovery(
             await expect(command).to_have_count(0)
             await host.event('忍3紧急状态', user='owner-a')
             receipt = (await private_messages(host))[-1]
-            assert '待密钥恢复 1' in receipt and '恢复同一密钥' in receipt and '当前可核验' not in receipt
+            assert '待原有改密设置恢复后核验 1 个账号' in receipt and '查看详情' in receipt and '当前可核验' not in receipt
             assert task['id'] not in receipt
 
             await host.event(qq_command, user='owner-a')
@@ -246,6 +251,7 @@ async def test_rotation_save_can_retry_after_a_failed_response(menu, first_respo
             page = await context.new_page()
             page.set_default_timeout(5000)
             await page.goto(base)
+            await page.click('#rows tr:has-text("账号A") summary:text-is("账号设置")')
             await page.click('#rows tr:has-text("账号A") button:text-is("自动改密")')
             await page.wait_for_selector('#rotation-form', state='visible')
             await page.fill('#rotation-delay', '29')
@@ -366,6 +372,7 @@ async def test_account_form_new_edit_delete_and_rejection_in_a_real_browser(ninj
                 await page.fill('#login', login)
                 await page.fill('#password', password)
 
+            await page.locator('#account-editor > summary').click()
             # 1. Create A: the list refreshes and the status shows this save's actual sync result.
             await fill('账号A', 'fake-login-a', 'fake-pass-a')
             await page.check('#enabled')
@@ -373,6 +380,7 @@ async def test_account_form_new_edit_delete_and_rejection_in_a_real_browser(ninj
             assert '账号A' in await page.text_content('#rows')
             a = (await accounts())['账号A']
             # 2. Edit A, press 新增, fill B and save: a second ID; A's credentials untouched.
+            await page.locator('#rows tr:has-text("账号A") details:not([open]) > summary:text-is("账号设置")').click()
             await page.click('#rows tr:has-text("账号A") button:text("编辑")')
             await page.click('#account button:text("新增")')
             assert await page.input_value('#name') == ''
@@ -384,6 +392,7 @@ async def test_account_form_new_edit_delete_and_rejection_in_a_real_browser(ninj
             assert (saved['账号A']['id'], saved['账号A']['login']) == (a['id'], 'fake-login-a')
             stored = await host.ninja().store.get('bot-a', 'accounts', a['id'])
             assert stored['password'] == 'fake-pass-a'
+            await page.click('#rows tr:has-text("账号A") summary:text-is("账号设置")')
             await page.click('#rows tr:has-text("账号A") button:text-is("自动改密")')
             await page.wait_for_selector('#rotation-form', state='visible')
             assert not await page.is_checked('#rotation-cron-enabled') and not await page.is_checked('#rotation-query-enabled')
@@ -403,6 +412,9 @@ async def test_account_form_new_edit_delete_and_rejection_in_a_real_browser(ninj
             rotation_path = f'accounts/{a["id"]}/rotation'
             assert (await host.ninja_api('PATCH', rotation_path, {'after_query_enabled': False}))[0] == 200
             await page.fill('#rotation-delay', '29')
+            await page.get_by_role('button', name='重新加载').click()
+            await page.wait_for_function("() => !document.getElementById('rotation-query-enabled').checked")
+            assert await page.input_value('#rotation-delay') == '29'
             save_rotation = page.locator('#rotation-form button:not([type])')
             async with page.expect_response(lambda response: '/rotation' in response.url and response.request.method == 'PATCH') as submitted:
                 await save_rotation.click()
@@ -410,6 +422,8 @@ async def test_account_form_new_edit_delete_and_rejection_in_a_real_browser(ninj
                     await asyncio.wait_for(first_saved.wait(), 5)
                     assert (await host.ninja_api('GET', rotation_path))[1]['data']['delay_minutes'] == 29
                     assert await save_rotation.is_disabled()
+                    assert await page.locator('#rotation-account').is_disabled()
+                    assert await page.input_value('#rotation-account') == a['id']
                     assert await save_rotation.text_content() == '保存中…'
                     await page.fill('#rotation-delay', '17')
                     await page.locator('#rotation-form').evaluate('form => form.requestSubmit()')
@@ -428,11 +442,12 @@ async def test_account_form_new_edit_delete_and_rejection_in_a_real_browser(ninj
             assert restored.ok and restored.request.post_data_json == {'delay_minutes': 17}
             await page.wait_for_function("() => document.getElementById('status').textContent === '自动改密设置已保存'")
             assert (await host.ninja_api('GET', rotation_path))[1]['data']['delay_minutes'] == 17
-            await page.click('#rows tr:has-text("账号B") button:text-is("自动改密")')
+            await page.select_option('#rotation-account', saved['账号B']['id'])
             await page.wait_for_selector('#rotation-title:has-text("账号B")', state='visible')
             assert not await page.is_checked('#rotation-cron-enabled') and not await page.is_checked('#rotation-query-enabled')
             await page.click('#rotation-close')
             # 3. Editing changes only that record; the next 新增 leaves no old ID behind.
+            await page.locator('#rows tr:has-text("账号B") details:not([open]) > summary:text-is("账号设置")').click()
             await page.click('#rows tr:has-text("账号B") button:text("编辑")')
             await page.fill('#login', 'fake-login-b2')
             await save('账号已保存')
@@ -444,6 +459,7 @@ async def test_account_form_new_edit_delete_and_rejection_in_a_real_browser(ninj
             await save('账号已保存')
             assert len(await accounts()) == 3
             # 4. Delete: list and form agree, no page error; 新增 still works afterwards.
+            await page.locator('#rows tr:has-text("账号C") details:not([open]) > summary:text-is("账号设置")').click()
             await page.click('#rows tr:has-text("账号C") button:text("编辑")')
             page.once('dialog', lambda dialog: dialog.accept())
             await page.click('#rows tr:has-text("账号C") button:text("删除")')
@@ -454,6 +470,7 @@ async def test_account_form_new_edit_delete_and_rejection_in_a_real_browser(ninj
             await save('账号已保存')
             assert set(await accounts()) == {'账号A', '账号B', '账号D'}
             # 5. A rejected save reports the error and leaves both server data and the form as they were.
+            await page.locator('#rows tr:has-text("账号D") details:not([open]) > summary:text-is("账号设置")').click()
             await page.click('#rows tr:has-text("账号D") button:text("编辑")')
             await page.fill('#name', '账号A')
             assert await save('名称不能重复') == '同一 Bot 下账号名称不能重复'
@@ -509,6 +526,7 @@ async def test_group_auto_grant_switch_in_a_real_browser(ninja):
             assert await page.input_value('#bot') == 'bot-a'
             assert not await page.is_checked('#group-auto')
             # A closed group with the switch on stores the intent but syncs no rule.
+            await page.locator('#group-settings > summary').click()
             await page.fill('#group', 'group-a')
             await page.check('#group-auto')
             await page.click('#group-form button')
@@ -568,22 +586,148 @@ async def test_bot_select_waits_for_a_choice_and_clears_on_switch(ninja):
             page.on('pageerror', lambda error: errors.append(str(error)))
             await page.goto(base)
             # Several Bots: nothing is guessed or loaded until the owner picks one.
-            await page.wait_for_function("() => document.getElementById('status').textContent === '请先选择 Bot'")
+            await page.wait_for_function("() => document.getElementById('status').textContent === '请先选择机器人'")
             assert await page.input_value('#bot') == ''
             assert await page.text_content('#groups') == ''
             await page.click('#refresh')
-            await page.wait_for_function("() => document.getElementById('status').textContent === '请先选择 Bot'")
+            await page.wait_for_function("() => document.getElementById('status').textContent === '请先选择机器人'")
             await page.select_option('#bot', 'bot-a')
             await page.wait_for_function("() => document.getElementById('status').textContent === '已加载 1 个群、0 个账号'")
             assert 'group-a' in await page.text_content('#groups')
             # Switching Bot drops the previous Bot's rows and form state before loading the new one.
+            await page.locator('#account-editor > summary').click()
             await page.fill('#name', '未保存的账号')
             await page.select_option('#bot', 'bot-b')
             await page.wait_for_function("() => document.getElementById('status').textContent === '已加载 0 个群、0 个账号'")
             assert await page.text_content('#groups') == '' and await page.input_value('#name') == ''
             await page.select_option('#bot', '')
-            await page.wait_for_function("() => document.getElementById('status').textContent === '请先选择 Bot'")
+            await page.wait_for_function("() => document.getElementById('status').textContent === '请先选择机器人'")
             await browser.close()
     finally:
         await server.close()
     assert errors == []
+
+
+
+@pytest.mark.parametrize('case', ['normal', 'lost_reply', 'key_unavailable', 'unsubmitted', 'retry', 'emergency_retry', 'unknown'])
+async def test_single_password_change_from_the_page(changing, monkeypatch, case):
+    executable = chrome()
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+    from playwright.async_api import async_playwright, expect
+
+    from core.base.config import cfg
+    from web import auth
+    from web.api import get_routes
+
+    host = changing
+    original_protocol = host.tasks.protocol
+    if case in {'retry', 'emergency_retry'}:
+        host.center.change_result = httpx.Response(200, json={'code': 1300})
+    if case == 'unknown':
+        host.center.change_result = httpx.ReadTimeout('synthetic-response-detail')
+    if case == 'key_unavailable':
+        original = host.key_file.read_bytes()
+        monkeypatch.setenv('NINJA3_INTENT_KEY_FILE', str(host.key_file))
+        host.key_file.unlink()
+        await host.plugins.reload('ninja3')
+    bots = [{**bot, 'secret': 'fake-web-test-secret'} for bot in cfg.get_bot_configs()]
+    monkeypatch.setattr(cfg, 'get_bot_configs', lambda: bots)
+    app = web.Application()
+    app.add_routes(get_routes())
+    async with TestServer(app, host='127.0.0.1') as server, async_playwright() as playwright:
+        base = str(server.make_url('/'))
+        browser = await playwright.chromium.launch(executable_path=executable, headless=True)
+        try:
+            context = await browser.new_context(viewport={'width': 390, 'height': 840}, is_mobile=True, has_touch=True)
+            await context.add_cookies([{'name': auth.SESSION_COOKIE, 'value': 'group-test', 'url': base}])
+            page = await context.new_page()
+            page.set_default_timeout(5000)
+            if case == 'lost_reply':
+                async def drop_confirmation(route):
+                    assert (await route.fetch()).ok
+                    await route.abort('failed')
+
+                await page.route('**/password-tasks/*/confirm?*', drop_confirmation)
+            assert (await page.goto(str(server.make_url('/api/web-pages/ninja3')))).status == 200
+            await page.select_option('#bot', 'bot-a')
+            button = page.get_by_role('button', name='换密码', exact=True)
+            if case == 'key_unavailable':
+                await expect(page.locator('#password-readiness')).to_contain_text('改密暂不可用')
+                await expect(button).to_be_disabled()
+                assert str(host.key_file) not in await page.locator('#password-readiness').inner_text()
+                await page.get_by_text('查看处理方法', exact=True).click()
+                await expect(page.get_by_text('请在后台恢复这套数据原有的改密密钥', exact=False)).to_be_visible()
+                assert not host.center.requests
+                host.key_file.write_bytes(original)
+                host.key_file.chmod(0o600)
+                await host.plugins.reload('ninja3')
+                host.tasks = host.ninja().password_tasks
+                host.tasks.protocol = original_protocol
+                await page.get_by_role('button', name='重新加载').click()
+            await expect(page.get_by_text('改密可用', exact=True)).to_be_visible()
+            await button.click()
+            await expect(page.get_by_text('为「账号A」换一个随机密码？')).to_be_visible()
+            assert host.center.changes == 0
+            await page.get_by_role('button', name='取消', exact=True).click()
+            assert host.center.changes == 0
+            await button.click()
+            if case == 'unsubmitted':
+                await expect(page.get_by_role('button', name='确认换密码')).to_be_enabled()
+                monkeypatch.setattr(host.tasks.cipher, '_fernet', None)
+                await page.get_by_role('button', name='确认换密码').click()
+                await expect(page.locator('#password-prompt')).to_contain_text('请取消后重新选择')
+                await page.get_by_role('button', name='取消', exact=True).click()
+                await page.get_by_role('button', name='重新加载').click()
+                row = page.locator('#recent-tasks li', has_text='账号A')
+                await expect(row).to_contain_text('没有改')
+                await expect(row).to_contain_text('尚未提交')
+                assert not host.center.requests
+                return
+            if case == 'lost_reply':
+                await page.get_by_role('button', name='确认换密码').click()
+                await expect(page.locator('#password-review')).not_to_be_visible()
+            else:
+                async with page.expect_response(lambda response: response.url.split('?')[0].endswith('/confirm')) as confirmed:
+                    await page.get_by_role('button', name='确认换密码').click()
+                assert (await confirmed.value).ok
+            await host.finished()
+            if case == 'emergency_retry':
+                assert (await host.ninja_api('POST', 'emergency', {}))[0] == 200
+                await wait_emergency(host)
+            await page.get_by_role('button', name='重新加载').click()
+            results = page.locator('#emergency-preview' if case == 'emergency_retry' else '#recent-tasks')
+            detail = page.locator('#emergency-details' if case == 'emergency_retry' else '#recent-tasks details').first
+            retry = detail.get_by_role('button', name='重试这次改密')
+            if case in {'retry', 'emergency_retry'}:
+                await expect(results.get_by_text('没有改', exact=True)).to_be_visible()
+                await expect(retry).not_to_be_visible()
+                await detail.locator('summary').click()
+                host.center.change_result = httpx.Response(200, json={'code': 100})
+                page.once('dialog', lambda dialog: dialog.accept())
+                async with page.expect_response(lambda response: response.url.split('?')[0].endswith('/retry')) as retried:
+                    await retry.click()
+                assert (await retried.value).ok
+                await host.finished()
+                await page.get_by_role('button', name='重新加载').click()
+            if case == 'unknown':
+                await expect(results.get_by_text('需要确认', exact=True)).to_be_visible()
+                await expect(retry).to_have_count(0)
+            else:
+                await expect(results.get_by_text('已改好', exact=True)).to_be_visible()
+            assert host.center.changes == (2 if case in {'retry', 'emergency_retry'} else 1)
+            if case == 'emergency_retry':
+                await expect(detail.locator('code', has_text='忍3任务')).to_be_visible()
+                await host.event('忍3紧急状态', user='owner-a')
+                assert '已改好 1' in (await private_messages(host))[-1]
+                return
+            task_command = detail.locator('code', has_text='忍3任务')
+            await expect(task_command).not_to_be_visible()
+            await detail.locator('summary').click()
+            await expect(task_command).to_be_visible()
+            if case == 'unknown':
+                await expect(detail.locator('code', has_text='忍3核验')).to_be_visible()
+                assert 'synthetic-response-detail' not in await detail.inner_text()
+            assert await page.evaluate('document.documentElement.scrollWidth === window.innerWidth')
+        finally:
+            await browser.close()

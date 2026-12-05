@@ -65,13 +65,13 @@ async def test_emergency_key_failure_is_not_submitted_and_reported_privately(cha
         child = (await host.ninja_api('GET', f'password-tasks/{row["task"]}'))[1]['data']
         assert (child['state'], child['remote']) == ('selected', 'not_submitted')
     receipt = (await private_messages(host))[-1]
-    assert '尚未提交 2' in receipt and '密钥不可用' in receipt and '重载忍3插件' in receipt
+    assert '没有改（尚未提交） 2' in receipt and '按后台帮助恢复改密，再单独为该账号换密码' in receipt
     for private in (key_file, key_value, os_detail, LOGIN, OLD, login, password, host.account['id'], second['id'], '账号A', '合成账号B'):
         assert private not in receipt
 
     await host.plugins.reload('ninja3')
     await host.event('忍3紧急状态', user='owner-a')
-    assert '尚未提交 2' in (await private_messages(host))[-1]
+    assert '没有改（尚未提交） 2' in (await private_messages(host))[-1]
     assert await host.say('账号列表', user='MEMBERA') == []
     await host.event('忍3退出紧急模式', user='owner-a')
     assert len(await host.say('账号 账号A', user='MEMBERA')) == 3
@@ -99,28 +99,31 @@ async def test_emergency_unknown_result_stays_paused_and_points_to_current_verif
     await wait_emergency(host)
     assert host.center.changes == 1
     receipt = (await private_messages(host))[-1]
-    assert '服务端结果未知 1' in receipt and '忍3核验' in receipt and '紧急改密记录' in receipt
+    assert '需要确认（结果未知） 1' in receipt and '核验命令' in receipt and '紧急改密记录' in receipt
     assert '尚未提交' not in receipt and 'synthetic-response-detail' not in receipt
     state = (await host.ninja_api('GET', 'emergency'))[1]['data']
     task = state['accounts'][0]['task']
     assert state['accounts'][0]['status'] == 'unknown'
     assert state['accounts'][0]['verification_status'] == 'available'
     assert task not in receipt
-    await host.event('忍3退出紧急模式', user='owner-a')
-    assert (await host.ninja_api('GET', 'emergency'))[1]['data']['state'] == 'exited'
-    assert await host.say('账号列表', user='MEMBERA') == ['本群暂无开放账号']
     await host.event(f'忍3核验 {task}', user='owner-a')
     try:
         await asyncio.wait_for(entered.wait(), timeout=5)
+        await host.event('忍3退出紧急模式', user='owner-a')
+        assert '仍在进行' in (await private_messages(host))[-1]
+        assert (await host.ninja_api('GET', 'emergency'))[1]['data']['state'] == 'active'
         await host.event('忍3紧急状态', user='owner-a')
         receipt = (await private_messages(host))[-1]
         assert '核验处理中 1' in receipt and '忍3核验' not in receipt
     finally:
         release.set()
     await host.finished()
+    await host.event('忍3退出紧急模式', user='owner-a')
+    assert (await host.ninja_api('GET', 'emergency'))[1]['data']['state'] == 'exited'
     await host.event('忍3紧急状态', user='owner-a')
     receipt = (await private_messages(host))[-1]
-    assert '批次记录' in receipt and '服务端结果未知 1' in receipt
+    assert '紧急换密码' in receipt
+    assert ('已改好（已核验） 1' if verified else '需要确认（请人工核对） 1') in receipt
     assert '忍3核验' not in receipt and task not in receipt
     state = (await host.ninja_api('GET', 'emergency'))[1]['data']
     assert state['accounts'][0]['status'] == 'unknown'
@@ -168,9 +171,9 @@ async def test_mixed_emergency_receipt_guides_recovery_without_exiting_or_resubm
     assert state['phase'] == 'complete'
     assert {row['account']: row['status'] for row in state['accounts']} == {host.account['id']: 'unknown', second['id']: 'not_submitted'}
     receipt = (await private_messages(host))[-1]
-    assert '尚未提交 1' in receipt and '服务端结果未知 1' in receipt
-    assert re.search(r'尚未提交的账号[^。]*现有密钥文件及读取权限[^。]*重载忍3插件[^。]*忍3改密[^。]*忍3确认', receipt)
-    assert re.search(r'服务端结果未知的账号中，待密钥恢复 1[^。]*恢复同一密钥[^。]*忍3核验', receipt)
+    assert '没有改（尚未提交） 1' in receipt and '需要确认（恢复改密设置后核验） 1' in receipt
+    assert '先按后台帮助恢复改密，再单独为该账号换密码' in receipt
+    assert '待原有改密设置恢复后核验 1 个账号' in receipt and '查看详情' in receipt
     assert '服务端结果仍未知的账号，在结果明确前暂勿重新改密。' in receipt
     assert '当前可核验' not in receipt
     assert next(row for row in state['accounts'] if row['task'] == attempted['id'])['verification_status'] == 'key_unavailable'
@@ -224,7 +227,7 @@ async def test_general_preparation_failure_without_a_reason_keeps_a_safe_fallbac
     await host.plugins.reload('ninja3')
     await host.event('忍3紧急状态', user='owner-a')
     receipt = (await private_messages(host))[-1]
-    assert '未能判定任务状态 1' in receipt
+    assert '需要确认（结果未能读取） 1' in receipt
     assert all(value not in receipt for value in ('synthetic-private-prepare-error', '密钥不可用', '忍3改密', '忍3核验'))
     assert await host.say('账号列表', user='MEMBERA') == []
     await host.event('忍3退出紧急模式', user='owner-a')
@@ -380,11 +383,118 @@ async def test_second_emergency_connection_cannot_exit_during_remote_child_task(
     peer_store.close()
 
 
-@pytest.mark.parametrize('persist_task_id', [False, True])
-async def test_restart_clears_dead_runner_and_explicit_reentry_recovers_handoff(changing, monkeypatch, persist_task_id):
+async def test_exit_reports_accounts_that_never_started(changing, monkeypatch):
+    host = changing
+    mode = host.ninja().emergency
+    monkeypatch.setattr(mode, '_start', lambda _bot, _generation: True)
+    await mode.enter('bot-a')
+    await host.plugins.reload('ninja3')
+    await host.event('忍3退出紧急模式', user='owner-a')
+    await host.event('忍3紧急状态', user='owner-a')
+    receipt = (await private_messages(host))[-1]
+    assert '没有改（还没开始） 1' in receipt
+    assert (await host.ninja_api('GET', 'emergency'))[1]['data']['phase'] == 'exited'
+    assert not host.center.requests
+
+
+async def test_cancelled_entry_request_hands_off_the_saved_emergency(changing, monkeypatch):
     host = changing
     emergency = host.ninja().emergency
-    monkeypatch.setattr(emergency, '_start', lambda _bot: None)
+    committed, release = asyncio.Event(), asyncio.Event()
+    atomic = emergency.store.atomic
+
+    async def pause_after_commit(action):
+        result = await atomic(action)
+        if not committed.is_set():
+            committed.set()
+            await release.wait()
+        return result
+
+    monkeypatch.setattr(emergency.store, 'atomic', pause_after_commit)
+    entry = asyncio.create_task(emergency.enter('bot-a'))
+    await asyncio.wait_for(committed.wait(), 5)
+    entry.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await entry
+    await wait_emergency(host)
+    result = await emergency.status('bot-a')
+    assert result['phase'] == 'complete' and host.center.changes == 1
+
+
+@pytest.mark.parametrize('removed', [False, True], ids=['rebound', 'removed'])
+async def test_emergency_skips_accounts_changed_after_entry(changing, removed):
+    host = changing
+    second = await host.setup(name='合成账号B', login='15500000000')
+    emergency = host.ninja().emergency
+    host.center.block_path = CHANGE
+    await emergency.enter('bot-a')
+    try:
+        await asyncio.wait_for(host.center.entered.wait(), 5)
+        path = f'accounts/{second["id"]}'
+        status, _ = await host.ninja_api('DELETE', path) if removed else await host.ninja_api('PATCH', path, {'login': LOGIN})
+        assert status == 200
+    finally:
+        host.center.release.set()
+    await wait_emergency(host)
+    result = (await host.ninja_api('GET', 'emergency'))[1]['data']
+    item = next(item for item in result['accounts'] if item['account'] == second['id'])
+    assert item['status'] == 'not_submitted'
+    assert item['reason'] == ('account_removed' if removed else 'account_changed')
+    assert 'identity_version' not in item and item['task'] is None
+    assert not host.tasks.is_paused('bot-a', second['id'])
+    assert host.center.changes == 1
+    assert ('账号已移除' if removed else '账号已变化') in (await private_messages(host))[-1]
+
+
+async def test_emergency_distinguishes_a_held_success_from_live_verification(changing, monkeypatch):
+    from plugins.ninja3.storage import ExtensionStore
+
+    host = changing
+    persist = host.tasks._persist_outcome
+    blocked = True
+
+    async def fail_result_write(bot, key, runner, changes, **kwargs):
+        if blocked and changes.get('remote') == 'reported_success':
+            raise sqlite3.OperationalError('synthetic result write failure')
+        await persist(bot, key, runner, changes, **kwargs)
+
+    monkeypatch.setattr(host.tasks, '_persist_outcome', fail_result_write)
+    await host.ninja_api('POST', 'emergency', {})
+    await wait_emergency(host)
+    result = (await host.ninja_api('GET', 'emergency'))[1]['data']
+    item = result['accounts'][0]
+    assert item['pending_save'] and item.get('verification_status') != 'in_progress'
+    await host.event('忍3紧急状态', user='owner-a')
+    receipt = (await private_messages(host))[-1]
+    assert '需要确认（待保存）' in receipt and '正在核验' not in receipt
+    emergency = host.ninja().emergency
+    peer_store = ExtensionStore(host.tasks.store.path)
+    peer_tasks = type(host.tasks)(peer_store, notify=host.tasks.notify)
+    peer = type(emergency)(peer_store, peer_tasks, notify=emergency.notify)
+    try:
+        await peer.initialize()
+        with pytest.raises(ValueError, match='仍在进行'):
+            await peer.exit('bot-a')
+        await emergency.exit('bot-a')
+        assert emergency.current('bot-a') and host.tasks.is_paused('bot-a', host.account['id'])
+    finally:
+        await peer.shutdown()
+        await peer_tasks.shutdown()
+        peer_store.close()
+    blocked = False
+    assert (await host.action({'id': item['task']}, 'recover'))[0] == 200
+    await host.event('忍3紧急状态', user='owner-a')
+    assert '已改好 1' in (await private_messages(host))[-1]
+    assert host.center.changes == 1
+
+
+@pytest.mark.parametrize('after_restart', ['resume_pending', 'resume_selected', 'exit_selected'])
+async def test_restart_clears_dead_runner_and_handles_handoff(changing, monkeypatch, after_restart):
+    host = changing
+    persist_task_id = after_restart != 'resume_pending'
+    emergency = host.ninja().emergency
+    monkeypatch.setattr(emergency, '_start', lambda _bot, _generation: True)
     await emergency.enter('bot-a')
     state = await emergency.status('bot-a')
     account = state['accounts'][0]['account']
@@ -397,7 +507,9 @@ async def test_restart_clears_dead_runner_and_explicit_reentry_recovers_handoff(
         current['runner'] = 'dead-runner'
         current['runner_pid'] = os.getpid()
         current['phase'] = 'running'
+        current['accounts'][0].pop('identity_version', None)
         current['accounts'][0].update(status='running', task=task['id'] if task else None)
+        current['accounts'][0].pop('identity_version', None)
         emergency._save(conn, 'bot-a', current)
 
     await emergency.store.atomic(handoff)
@@ -407,16 +519,48 @@ async def test_restart_clears_dead_runner_and_explicit_reentry_recovers_handoff(
     normalized = await restarted.status('bot-a')
     assert normalized['phase'] == 'interrupted'
     assert all(item['status'] == ('running' if persist_task_id else 'pending') for item in normalized['accounts'])
+    if after_restart == 'exit_selected':
+        await host.event('忍3退出紧急模式', user='owner-a')
+        assert (await restarted.status('bot-a'))['state'] == 'exited'
+        assert not host.center.requests
+        return
     await restarted.enter('bot-a')
     await wait_emergency(host)
     assert (await restarted.status('bot-a'))['phase'] == 'complete'
     await restarted.exit('bot-a')
 
 
+async def test_resume_reserves_emergency_before_worker_starts(changing, monkeypatch):
+    from plugins.ninja3.storage import ExtensionStore
+
+    host = changing
+    original = host.ninja().emergency
+    monkeypatch.setattr(original, '_start', lambda _bot, _generation: True)
+    await original.enter('bot-a')
+    await host.plugins.reload('ninja3')
+    owner = host.ninja().emergency
+    monkeypatch.setattr(owner, '_start', lambda _bot, _generation: True)
+    previous = owner.transition_state(await owner.status('bot-a'))
+    assert previous[2] == 'interrupted'
+
+    peer_store = ExtensionStore(owner.store.path)
+    peer = type(owner)(peer_store, owner.tasks, notify=owner.notify)
+    try:
+        await owner.enter('bot-a', expected=previous)
+        await peer.initialize()
+        with pytest.raises(ValueError, match='已变化'):
+            await peer.exit('bot-a', expected=previous)
+        with pytest.raises(ValueError, match='仍在进行'):
+            await peer.exit('bot-a')
+    finally:
+        await peer.shutdown()
+        peer_store.close()
+
+
 async def test_restart_preserves_completed_emergency_phase(changing, monkeypatch):
     host = changing
     emergency = host.ninja().emergency
-    monkeypatch.setattr(emergency, '_start', lambda _bot: None)
+    monkeypatch.setattr(emergency, '_start', lambda _bot, _generation: True)
     await emergency.enter('bot-a')
     await emergency.store.atomic(
         lambda conn: emergency._save(
@@ -434,7 +578,7 @@ async def test_restart_preserves_completed_emergency_phase(changing, monkeypatch
 async def test_exit_cas_rechecks_a_peer_runner_inside_the_transition(changing, monkeypatch):
     host = changing
     emergency = host.ninja().emergency
-    monkeypatch.setattr(emergency, '_start', lambda _bot: None)
+    monkeypatch.setattr(emergency, '_start', lambda _bot, _generation: True)
     await emergency.enter('bot-a')
 
     def peer_claim(conn):
