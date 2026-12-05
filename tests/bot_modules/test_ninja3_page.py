@@ -851,7 +851,7 @@ async def test_sync_game_password_from_the_account_list(changing, monkeypatch):
     assert await host.tasks.list('bot-a') == []
 
 
-@pytest.mark.parametrize('case', ['conflict', 'rejected', 'lost', 'incomplete'])
+@pytest.mark.parametrize('case', ['conflict', 'rebound', 'rejected', 'lost', 'incomplete', 'timeout'])
 async def test_sync_password_shows_rejections_and_uncertain_results(changing, monkeypatch, case):
     executable = chrome()
     from aiohttp import web
@@ -874,11 +874,14 @@ async def test_sync_password_shows_rejections_and_uncertain_results(changing, mo
     app.add_routes(get_routes())
     patch_statuses = []
     password = '   ' if case == 'rejected' else 'fixture-new-password'
+    timeout_seen, route_finished = asyncio.Event(), asyncio.Event()
     async with TestServer(app, host='127.0.0.1') as server, async_playwright() as playwright:
         base = str(server.make_url('/'))
         browser = await playwright.chromium.launch(executable_path=executable, headless=True)
         try:
             context = await browser.new_context()
+            if case == 'timeout':
+                await context.add_init_script('AbortSignal.timeout = AbortSignal.timeout.bind(AbortSignal, 500)')
 
             async def network(route):
                 if not route.request.url.startswith(base):
@@ -889,15 +892,20 @@ async def test_sync_password_shows_rejections_and_uncertain_results(changing, mo
                     if case == 'lost':
                         await route.abort('failed')
                     elif case == 'incomplete':
-                        await route.fulfill(json={'success': True})
+                        await route.fulfill(json={'data': {'id': host.account['id']}})
+                    elif case == 'timeout':
+                        await asyncio.wait_for(timeout_seen.wait(), 8)
+                        await route.abort('failed')
                     else:
                         await route.fulfill(response=response)
+                    route_finished.set()
                 else:
                     await route.continue_()
 
             await context.route('**/*', network)
             await context.add_cookies([{'name': auth.SESSION_COOKIE, 'value': 'group-test', 'url': base}])
             page = await context.new_page()
+            page.set_default_timeout(5000)
             assert (await page.goto(str(server.make_url('/api/web-pages/ninja3')))).status == 200
             await page.select_option('#bot', 'bot-a')
             entry = page.get_by_role('button', name='同步密码', exact=True)
@@ -905,26 +913,36 @@ async def test_sync_password_shows_rejections_and_uncertain_results(changing, mo
             form = page.locator('#sync-password-form')
             field = form.get_by_label('游戏里已改好的密码')
             await field.fill(password)
+            if case == 'rebound':
+                # An authenticated editor in a different tab rebinds the already selected row.
+                updated = await host.ninja_api('PATCH', f'accounts/{host.account["id"]}', {
+                    'login': 'fixture-rebound-login', 'password': 'fixture-rebound-password',
+                })
+                assert updated[0] == 200
             await form.get_by_role('button', name='保存', exact=True).click()
             feedback = page.locator('#sync-password-status')
-            if case == 'conflict':
-                await expect(feedback).to_contain_text('未解决的改密任务')
+            if case in {'conflict', 'rebound'}:
+                await expect(feedback).to_contain_text('改密任务' if case == 'conflict' else '刚被更新')
                 assert patch_statuses == [409]
             elif case == 'rejected':
-                await expect(feedback).to_contain_text('请输入非空密码')
+                await expect(feedback).to_contain_text('请检查密码是否为空或过长')
                 await expect(form).to_be_visible()
                 assert patch_statuses == [422]
             else:
                 await expect(feedback).to_contain_text('无法确认是否已保存')
                 await expect(feedback).not_to_contain_text('fixture-new-password')
                 assert patch_statuses == [200]
+                if case == 'timeout':
+                    timeout_seen.set()
+                    await asyncio.wait_for(route_finished.wait(), 5)
             if case != 'rejected':
                 await expect(form).to_be_hidden()
                 await expect(field).to_have_value('')
         finally:
+            timeout_seen.set()
             await browser.close()
 
-    expected = OLD if case in {'conflict', 'rejected'} else password
+    expected = {'conflict': OLD, 'rejected': OLD, 'rebound': 'fixture-rebound-password'}.get(case, password)
     assert (await host.ninja().store.get('bot-a', 'accounts', host.account['id']))['password'] == expected
     assert host.center.changes == 0
     if case == 'conflict':

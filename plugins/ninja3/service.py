@@ -29,7 +29,7 @@ from .emergency import ACCOUNT_CHANGED, ACCOUNT_REMOVED, INTENT_KEY_UNAVAILABLE,
 from .password_batches import OUTCOMES, PasswordBatches
 from .password_rotation import DELIVERY_LEASE, PasswordRotation
 from .password_tasks import IntentKeyUnavailableError, PasswordTasks, TaskError
-from .storage import AccountLockedError, ExtensionStore
+from .storage import AccountLockedError, ExtensionStore, account_sync_target
 
 log = get_logger(PLUGIN, '忍者必须死3')
 PREFIX = '/api/ext/ninja3/'
@@ -278,8 +278,11 @@ class Ninja3:
     # ---------- owner management (HTTP) ----------
 
     @staticmethod
-    def public(account):
-        return {k: v for k, v in account.items() if k not in {'password', 'identity_version'}}
+    def public(account, *, include_sync_target=False):
+        row = {k: v for k, v in account.items() if k not in {'password', 'identity_version'}}
+        if include_sync_target:
+            row['sync_target'] = account_sync_target(account)
+        return row
 
     async def validate_account(self, bot, data, key='', *, create=False):
         if not isinstance(data, dict) or set(data) - ACCOUNT_FIELDS:
@@ -309,12 +312,12 @@ class Ninja3:
                 raise BusinessError('同一 Bot 下账号名称不能重复', 409)
         return data
 
-    async def manage_account(self, bot, operation, data=None, key=''):
+    async def manage_account(self, bot, operation, data=None, key='', *, include_sync_target=False, expected_target=None):
         if not self.active:
             raise BusinessError('忍者必须死3 未加载', 503)
         async with self.lock:
             if operation == 'list':
-                return [self.public(a) for a in await self.store.all(bot, 'accounts')]
+                return [self.public(a, include_sync_target=include_sync_target) for a in await self.store.all(bot, 'accounts')]
             old = await self.store.get(bot, 'accounts', key) if key else None
             if operation in {'update', 'delete'} and not old:
                 raise BusinessError('账号不存在', 404)
@@ -331,7 +334,7 @@ class Ninja3:
             was_enabled = old['enabled'] if old else None
             account.update(data)
             with self.writing(bot):
-                await self.store.put(bot, 'accounts', account['id'], account, base=old)
+                await self.store.put(bot, 'accounts', account['id'], account, base=old, expected_target=expected_target)
             log.info(f'[{bot}] 保存账号 {account["id"]} 启用={account["enabled"]} 开放群={len(account["open_groups"])}')
             # Only creation or an actual enablement change touches authorization; editing
             # other fields never lifts a restriction the owner set in the authorization page.
@@ -1333,8 +1336,11 @@ class Ninja3:
                 if not operation or bool(key) != (operation in keyed):
                     raise BusinessError('方法不适用', 405)
                 data = await request.json() if request.method in {'POST', 'PATCH'} else None
-                manage = self.manage_account if parts[0] == 'accounts' else self.manage_group
-                result = await manage(bot, operation, data, key)
+                if parts[0] == 'accounts':
+                    expected_target = request.headers.get('X-Ninja3-Account-Target') if operation == 'update' else None
+                    result = await self.manage_account(bot, operation, data, key, include_sync_target=True, expected_target=expected_target)
+                else:
+                    result = await self.manage_group(bot, operation, data, key)
                 body = {'success': True, 'data': result}
                 if operation == 'list':
                     body['names'] = await display_names(bot, result)

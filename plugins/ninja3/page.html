@@ -97,11 +97,11 @@
 </main>
 <script>
 const $=id=>document.getElementById(id);
-async function api(method,path,data,bot=$('bot').value){
+async function api(method,path,data,bot=$('bot').value,{headers,signal}={}){
   if(!bot)throw Error('请先选择机器人');
-  const r=await fetch('/api/ext/ninja3/'+path+'?'+new URLSearchParams({bot}),{method,credentials:'same-origin',headers:{'Content-Type':'application/json'},body:data?JSON.stringify(data):undefined});
+  const r=await fetch('/api/ext/ninja3/'+path+'?'+new URLSearchParams({bot}),{method,credentials:'same-origin',headers:{...headers,'Content-Type':'application/json'},body:data?JSON.stringify(data):undefined,signal});
   const v=await r.json();
-  if(!r.ok||v?.success===false){
+  if(!r.ok||v?.success!==true){
     const rejected=r.status>=400&&r.status<500&&v?.success===false;
     throw Object.assign(Error(v?.error||'操作失败'),{rejected,httpStatus:r.status});
   }
@@ -134,7 +134,12 @@ function closeSyncPassword(restoreFocus=false){
 function selectSyncPassword(bot,account,source){
   if(syncSaving||bot!==$('bot').value)return;
   const target=`${$('bot').selectedOptions[0].textContent} · ${account.name}`;
-  syncSelection={bot,id:account.id,target,source};
+  if(!account.sync_target){
+    closeSyncPassword();
+    $('sync-password-status').textContent=`「${target}」暂时无法同步，请重新加载账号列表。`;
+    return;
+  }
+  syncSelection={bot,id:account.id,target,accountTarget:account.sync_target,source};
   $('sync-password-form').reset();
   $('sync-password-target').textContent=target;
   $('sync-password-status').textContent='';
@@ -162,7 +167,9 @@ $('sync-password-form').onsubmit=async event=>{
   let message;
   let needsCorrection=false;
   try{
-    const saved=await api('PATCH','accounts/'+encodeURIComponent(selection.id),{password},selection.bot);
+    const saved=await api('PATCH','accounts/'+encodeURIComponent(selection.id),{password},selection.bot,{
+      headers:{'X-Ninja3-Account-Target':selection.accountTarget},signal:AbortSignal.timeout(15000)
+    });
     if(saved?.id!==selection.id)throw Error();
     message='已同步密码。';
     void refreshRotation(()=>selection.bot===$('bot').value);
@@ -172,7 +179,7 @@ $('sync-password-form').onsubmit=async event=>{
     else if(error.httpStatus===401||error.httpStatus===403)message='保存失败。请重新登录后台并检查权限。';
     else if(error.httpStatus===404)message='找不到账号。请重新加载账号列表。';
     else if(error.httpStatus===422){
-      message='保存失败。请输入非空密码，最多 4000 字符。';
+      message='保存失败。请检查密码是否为空或过长。';
       needsCorrection=true;
     }else message='保存失败。请重新加载后再试。';
   }finally{

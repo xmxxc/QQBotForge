@@ -5,6 +5,7 @@ import json
 import os
 import sqlite3
 import threading
+from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 
@@ -13,7 +14,12 @@ ROTATION_COLLECTION = 'password_rotation'
 
 
 class AccountLockedError(RuntimeError):
-    """Account has an unresolved password task; credential edits and deletion wait for it."""
+    """An open password task or a stale selection prevents the account update."""
+
+
+def account_sync_target(account):
+    identity = (account['id'], account['name'], account.get('identity_version'))
+    return sha256(json.dumps(identity).encode()).hexdigest()
 
 
 class ExtensionStore:
@@ -128,7 +134,7 @@ class ExtensionStore:
             (bot, ROTATION_COLLECTION, account),
         )
 
-    async def put(self, bot, collection, key, record, base=None):
+    async def put(self, bot, collection, key, record, base=None, *, expected_target=None):
         """base: the account as the caller read it; credentials changed since then (e.g. a
         committed password task) are never overwritten by a stale read-modify-write."""
         if collection == 'accounts':
@@ -136,6 +142,8 @@ class ExtensionStore:
             def save(conn):
                 row = self._account_row(conn, bot, key)
                 old = json.loads(row) if row else {}
+                if expected_target is not None and (not row or account_sync_target(old) != expected_target):
+                    raise AccountLockedError('账号资料已变化，请重新选择')
                 if row and base is not None and any(old.get(field) != base.get(field) for field in CREDENTIALS):
                     raise AccountLockedError('账号凭据刚刚变化，请刷新后重试')
                 # Scope/enablement edits stay possible; credentials belong to the open intent.
