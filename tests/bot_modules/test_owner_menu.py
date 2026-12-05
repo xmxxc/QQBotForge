@@ -891,6 +891,21 @@ async def test_emergency_menu_requires_confirmation_for_current_bot(menu, changi
     assert h.center.changes == 2
 
 
+async def test_unsubmitted_password_selection_is_visible_in_private_results(menu, changing, monkeypatch):
+    h = menu
+    await h.event('主人菜单', user='owner-a')
+    await press(h, '忍3', group='')
+    await press(h, '换一个账号的密码', group='')
+    await press(h, '选择 1', group='')
+    monkeypatch.setattr(h.tasks.cipher, '_fernet', None)
+    await press(h, '确认', group='')
+    await h.event('主人菜单', user='owner-a')
+    await press(h, '忍3', group='')
+    results = str(await press(h, '查看结果', group=''))
+    assert '账号A' in results and '尚未提交' in results
+    assert not h.center.requests
+
+
 @pytest.mark.parametrize('replaced_emergency', [False, True])
 async def test_emergency_results_and_confirmed_exit_stay_in_owner_private_chat(menu, changing, monkeypatch, replaced_emergency):
     from test_ninja3_emergency import wait_emergency

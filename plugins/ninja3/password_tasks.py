@@ -305,17 +305,11 @@ class PasswordTasks:
     def _awaits_verification(task: Record) -> bool:
         return bool(task['active'] and task['state'] == 'paused' and task['remote'] == RemoteStatus.UNKNOWN)
 
-    def verification_status(self, conn: sqlite3.Connection, bot: str, key: str | None) -> str:
-        """Current owner guidance for a task whose batch recorded an unknown result."""
-        if not key:
-            return 'unavailable'
-        try:
-            task = self._read(conn, bot, key)
-        except TaskError:
-            return 'unavailable'
+    def verification_status(self, bot: str, task: Record) -> str:
+        """Current owner guidance for a linked task with an unknown or verified result."""
         if task['remote'] == RemoteStatus.VERIFIED_SUCCESS:
             return 'verified' if task['local'] == 'committed' else 'verified_pending_save'
-        if task['state'] == 'verifying' or self._verification_busy(bot, key):
+        if task['state'] == 'verifying' or self._verification_busy(bot, task['id']):
             return 'in_progress'
         if self.closed or not self._awaits_verification(task):
             return 'unavailable'

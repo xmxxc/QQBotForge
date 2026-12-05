@@ -535,7 +535,7 @@ class OwnerMenu:
         emergency = await ninja.emergency.status(bot)
         emergency_tasks = {item.get('task') for item in emergency['accounts']}
         tasks = [task for task in await ninja.password_tasks.list(bot)
-                 if task['state'] != 'selected' and task['id'] not in emergency_tasks][-3:]
+                 if task['id'] not in emergency_tasks][-3:]
         names = {a['id']: a['name'] for a in await ninja.store.project(bot, 'accounts', ('id', 'name'))}
         lines = ['最近结果']
         buttons = []
@@ -548,7 +548,10 @@ class OwnerMenu:
         for task in reversed(tasks):
             name = names.get(task['account'])
             label = format_group(task['account'], name) + ' · ' if name else ''
-            lines.append(label + ninja.password_summary(task).split('。', 1)[0])
+            if task['state'] == 'selected':
+                lines.append(label + '没有改（尚未提交）。要换密码，请重新选择账号并确认。')
+            else:
+                lines.append(label + ninja.password_summary(task).split('。', 1)[0])
         if not tasks:
             lines.append('还没有单账号改密结果。')
         lines.append('请到后台「忍者必须死3」查看详情和下一步。')

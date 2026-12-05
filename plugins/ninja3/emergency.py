@@ -402,13 +402,32 @@ class EmergencyMode:
 
     def _status_view(self, conn: sqlite3.Connection, bot: str, state: Record | None) -> Record:
         view = self.public(state)
-        # The batch snapshot remains history; verification can continue after the batch ends.
-        view['accounts'] = [
-            {**item, 'verification_status': self.tasks.verification_status(conn, bot, item.get('task'))}
-            if item.get('status') == 'unknown' else item
-            for item in view['accounts']
-        ]
+        view['accounts'] = [self._item_view(conn, bot, item) for item in view['accounts']]
         return view
+
+    def _item_view(self, conn: sqlite3.Connection, bot: str, item: Record) -> Record:
+        # Keep the saved outcome for history and use the current child state for owner guidance.
+        key = item.get('task')
+        try:
+            task = self.tasks._read(conn, bot, key) if key else None
+        except TaskError:
+            task = None
+        if not task:
+            return {**item, 'verification_status': 'unavailable'} if item.get('status') == 'unknown' else item
+        if task['state'] == 'selected':
+            return {**item, 'current_status': 'not_submitted'}
+        if task['remote'] in {'unknown', 'verified_success'}:
+            return {
+                **item,
+                'current_status': 'success' if task['local'] == 'committed' else task['remote'],
+                'verification_status': self.tasks.verification_status(bot, task),
+            }
+        if task['local'] == 'committed':
+            return {**item, 'current_status': 'success'}
+        if (bot, key) in self.tasks.held:
+            return {**item, 'current_status': 'failed'}
+        current = 'running' if task['state'] in {'prepared', 'preparing', 'submitting'} else task['remote']
+        return {**item, 'current_status': current}
 
     async def status(self, bot: str) -> Record:
         return dict(await self.store.atomic(lambda conn: self._status_view(conn, bot, self._read(conn, bot))))

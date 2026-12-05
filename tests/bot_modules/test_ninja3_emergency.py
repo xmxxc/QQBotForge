@@ -381,6 +381,20 @@ async def test_second_emergency_connection_cannot_exit_during_remote_child_task(
     peer_store.close()
 
 
+async def test_exit_reports_accounts_that_never_started(changing, monkeypatch):
+    host = changing
+    mode = host.ninja().emergency
+    monkeypatch.setattr(mode, '_start', lambda _bot: None)
+    await mode.enter('bot-a')
+    await host.plugins.reload('ninja3')
+    await host.event('忍3退出紧急模式', user='owner-a')
+    await host.event('忍3紧急状态', user='owner-a')
+    receipt = (await private_messages(host))[-1]
+    assert '没有改（还没开始） 1' in receipt
+    assert (await host.ninja_api('GET', 'emergency'))[1]['data']['phase'] == 'exited'
+    assert not host.center.requests
+
+
 @pytest.mark.parametrize('persist_task_id', [False, True])
 async def test_restart_clears_dead_runner_and_explicit_reentry_recovers_handoff(changing, monkeypatch, persist_task_id):
     host = changing

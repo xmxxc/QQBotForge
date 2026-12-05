@@ -454,7 +454,7 @@ class Ninja3:
         account = task['account']
         row = await self.store.atomic(lambda conn: self.store._account_row(conn, bot, account, fields=('name',)))
         label = format_group(account, json.loads(row)['name']) if row else '已移除的账号'
-        return await self.owner_private(bot, f'{label} · {self.password_summary(task)}')
+        return await self.owner_private(bot, f'{label} · {self.password_summary(task)}\n任务编号 {task["id"]}')
 
     async def password_batch_receipt(self, bot, batch):
         return await self.owner_private(bot, self.batch_summary(batch, detailed=True))
@@ -464,6 +464,7 @@ class Ninja3:
 
     @staticmethod
     def emergency_item_label(item, phase):
+        status = item.get('current_status', item.get('status'))
         verification = item.get('verification_status')
         if verification == 'verified':
             return '已改好（已核验）'
@@ -471,7 +472,11 @@ class Ninja3:
             return '需要确认（恢复改密设置后核验）'
         if verification == 'exhausted':
             return '需要确认（请人工核对）'
-        if item.get('status') == 'pending' and phase == 'interrupted':
+        if verification == 'in_progress':
+            return '正在改（正在核验）'
+        if verification == 'verified_pending_save':
+            return '需要确认（已核验，待保存）'
+        if status == 'pending' and phase in {'interrupted', 'exited'}:
             return '没有改（还没开始）'
         labels = {
             'pending': '等待处理',
@@ -484,7 +489,7 @@ class Ninja3:
             'verified_success': '需要确认（待保存）',
             'failed': '需要确认（结果未能读取）',
         }
-        return labels.get(item.get('status'), '需要确认')
+        return labels.get(status, '需要确认')
 
     @staticmethod
     def emergency_summary(state):
@@ -499,7 +504,7 @@ class Ninja3:
             lines.append(
                 '有账号因改密暂不可用而尚未提交。请先按后台帮助恢复改密，再单独为该账号换密码。'
             )
-        verification = Counter(item.get('verification_status') for item in items if item.get('status') == 'unknown')
+        verification = Counter(item['verification_status'] for item in items if 'verification_status' in item)
         if verification['available']:
             lines.append(f'服务端结果未知的账号中，当前可核验 {verification["available"]}，请在后台对应账号的「查看详情」获取核验命令。')
         if verification['key_unavailable']:
@@ -688,7 +693,10 @@ class Ninja3:
             else:
                 task = await self.password_tasks.get(bot, argument)
             # Group acknowledgement contains no detailed remote result or credentials.
-            content = '改密请求已记录，请在主人私聊或后台查看结果。' if event.is_group else self.password_summary(task)
+            content = (
+                '改密请求已记录，请在主人私聊或后台查看结果。'
+                if event.is_group else f'{self.password_summary(task)}\n任务编号 {task["id"]}'
+            )
             await self.management_reply(event, content)
         except TaskError as error:
             await self.management_reply(event, PASSWORD_UNAVAILABLE if isinstance(error, IntentKeyUnavailableError) else str(error))

@@ -412,6 +412,9 @@ async def test_account_form_new_edit_delete_and_rejection_in_a_real_browser(ninj
             rotation_path = f'accounts/{a["id"]}/rotation'
             assert (await host.ninja_api('PATCH', rotation_path, {'after_query_enabled': False}))[0] == 200
             await page.fill('#rotation-delay', '29')
+            await page.get_by_role('button', name='重新加载').click()
+            await page.wait_for_function("() => !document.getElementById('rotation-query-enabled').checked")
+            assert await page.input_value('#rotation-delay') == '29'
             save_rotation = page.locator('#rotation-form button:not([type])')
             async with page.expect_response(lambda response: '/rotation' in response.url and response.request.method == 'PATCH') as submitted:
                 await save_rotation.click()
@@ -606,7 +609,7 @@ async def test_bot_select_waits_for_a_choice_and_clears_on_switch(ninja):
 
 
 
-@pytest.mark.parametrize('case', ['normal', 'lost_reply', 'key_unavailable', 'retry', 'emergency_retry', 'unknown'])
+@pytest.mark.parametrize('case', ['normal', 'lost_reply', 'key_unavailable', 'unsubmitted', 'retry', 'emergency_retry', 'unknown'])
 async def test_single_password_change_from_the_page(changing, monkeypatch, case):
     executable = chrome()
     from aiohttp import web
@@ -669,6 +672,18 @@ async def test_single_password_change_from_the_page(changing, monkeypatch, case)
             await page.get_by_role('button', name='取消', exact=True).click()
             assert host.center.changes == 0
             await button.click()
+            if case == 'unsubmitted':
+                await expect(page.get_by_role('button', name='确认换密码')).to_be_enabled()
+                monkeypatch.setattr(host.tasks.cipher, '_fernet', None)
+                await page.get_by_role('button', name='确认换密码').click()
+                await expect(page.locator('#password-prompt')).to_contain_text('请取消后重新选择')
+                await page.get_by_role('button', name='取消', exact=True).click()
+                await page.get_by_role('button', name='重新加载').click()
+                row = page.locator('#recent-tasks li', has_text='账号A')
+                await expect(row).to_contain_text('没有改')
+                await expect(row).to_contain_text('尚未提交')
+                assert not host.center.requests
+                return
             if case == 'lost_reply':
                 await page.get_by_role('button', name='确认换密码').click()
                 await expect(page.locator('#password-review')).not_to_be_visible()
@@ -702,6 +717,8 @@ async def test_single_password_change_from_the_page(changing, monkeypatch, case)
                 await expect(results.get_by_text('已改好', exact=True)).to_be_visible()
             assert host.center.changes == (2 if case in {'retry', 'emergency_retry'} else 1)
             if case == 'emergency_retry':
+                await host.event('忍3紧急状态', user='owner-a')
+                assert '已改好 1' in (await private_messages(host))[-1]
                 return
             task_command = detail.locator('code', has_text='忍3任务')
             await expect(task_command).not_to_be_visible()

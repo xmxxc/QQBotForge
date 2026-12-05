@@ -149,6 +149,22 @@ async function editRotation(account){
   $('rotation-title').textContent=account.name+' · 自动改密';
   showRotation(selection,data);
 }
+async function refreshRotation(current){
+  const selection=rotationSelection,previous=selection?.settings;
+  if(!previous||rotationSaving)return;
+  const applies=()=>current()&&rotationSelection===selection&&selection.settings===previous&&!rotationSaving;
+  try{
+    const data=await api('GET',selection.path,undefined,selection.bot);
+    if(!applies())return;
+    // Keep unsaved fields, including edits made while this request was in flight.
+    const baseline=Object.fromEntries(rotationFields.map(([key,[,property]])=>[
+      key,property==='value'&&Object.hasOwn(previous,key)?String(previous[key]):previous[key]
+    ]));
+    showRotation(selection,data,baseline);
+  }catch{
+    if(applies())$('rotation-pending').textContent='暂时无法重新读取自动改密设置。';
+  }
+}
 $('rotation-close').onclick=()=>{
   resetRotation();
   $('rotation-account').value='';
@@ -321,6 +337,7 @@ function addCommand(details,command,id){
 }
 
 function taskDescription(task){
+  if(task.state==='selected')return ['没有改','尚未提交。要换密码，请重新选择账号并确认。'];
   if(task.local==='committed')return ['已改好','新密码已保存。'];
   if(task.error==='result_not_persisted'||task.remote==='reported_success'||task.remote==='verified_success'){
     return ['需要确认','改密结果需要补存。请展开详情。','忍3恢复'];
@@ -379,7 +396,7 @@ function showTasks(bot,tasks,accounts,emergency){
   recent.replaceChildren();
   history.replaceChildren();
   const emergencyTasks=new Set(emergency?.accounts.map(item=>item.task));
-  const rows=tasks.filter(task=>task.state!=='selected'&&!emergencyTasks.has(task.id)).reverse();
+  const rows=tasks.filter(task=>!emergencyTasks.has(task.id)).reverse();
   const names=new Map(accounts.map(account=>[account.id,account.name]));
   $('tasks-message').textContent=rows.length?'':'还没有普通或自动改密结果。';
   $('task-history').hidden=rows.length<=3;
@@ -436,22 +453,24 @@ function showEmergency(bot,record,tasks){
   const current=new Map(tasks.map(task=>[task.id,task]));
   record.accounts.forEach((item,index)=>{
     const task=current.get(item.task);
-    const [taskLabel,taskHint,command]=task&&task.state!=='selected'?taskDescription(task):[];
-    let [label,hint]=verificationDescriptions[item.verification_status]||(
-      taskLabel?[taskLabel,taskHint]:emergencyDescriptions[item.status]||['需要确认','请重新加载查看结果。']
+    const [taskLabel,taskHint,command]=task?taskDescription(task):[];
+    const itemStatus=item.current_status||item.status;
+    const verification=task?.local==='committed'&&item.verification_status!=='verified'?undefined:item.verification_status;
+    let [label,hint]=verificationDescriptions[verification]||(
+      taskLabel?[taskLabel,taskHint]:emergencyDescriptions[itemStatus]||['需要确认','请重新加载查看结果。']
     );
-    if(item.reason==='intent_key_unavailable')hint='当时改密不可用。恢复改密设置后，可单独为这个账号换密码。';
-    else if(item.status==='pending'&&record.phase==='interrupted'){
+    if(itemStatus==='not_submitted'&&item.reason==='intent_key_unavailable')hint='当时改密不可用。恢复改密设置后，可单独为这个账号换密码。';
+    else if(itemStatus==='pending'&&['interrupted','exited'].includes(record.phase)){
       label='没有改';
       hint='该账号还没开始。';
     }
     if(index<2)preview.append(resultRow(item.name,label,hint));
     const row=resultRow(item.name,label,hint);
-    if(item.verification_status==='available')addCommand(row,'忍3核验',item.task);
-    if(item.verification_status==='key_unavailable'){
+    if(verification==='available')addCommand(row,'忍3核验',item.task);
+    if(verification==='key_unavailable'){
       row.append(' 请在后台恢复原来使用的同一密钥和读取权限，再重载忍3插件。');
     }
-    if(command==='忍3恢复'||item.verification_status==='verified_pending_save')addCommand(row,'忍3恢复',item.task);
+    if(command==='忍3恢复'||verification==='verified_pending_save')addCommand(row,'忍3恢复',item.task);
     if(task)addRetry(row,bot,task);
     if(command==='忍3放弃')addCommand(row,command,item.task);
     rows.append(row);
@@ -534,7 +553,9 @@ async function refresh(){
   },()=>{if(current())showPasswordReadiness(undefined);});
   try{
     const accounts=await accountsRequest;
-    if(current())showAccounts(accounts);
+    if(!current())return;
+    showAccounts(accounts);
+    void refreshRotation(current);
     const settled=await settingsRequest;
     const failure=settled.find(result=>result.status==='rejected');
     if(failure)throw failure.reason;
