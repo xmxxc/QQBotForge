@@ -41,6 +41,16 @@
     <div class="table-wrap"><table>
       <thead><tr><th scope="col">名称</th><th scope="col" class="shared-groups">开放群</th><th scope="col">操作</th></tr></thead><tbody id="rows"></tbody>
     </table></div>
+    <form id="sync-password-form" class="review" aria-labelledby="sync-password-target" hidden>
+      <h3 id="sync-password-target"></h3>
+      <p>已经在游戏里改过密码？保存后，Bot 会用这个密码回答查询。</p>
+      <fieldset id="sync-password-controls">
+        <label>游戏里已改好的密码<input id="sync-password-value" type="password" autocomplete="new-password" required></label>
+        <button class="primary" id="sync-password-save">保存</button>
+        <button type="button" id="sync-password-cancel">取消</button>
+      </fieldset>
+    </form>
+    <p id="sync-password-status" role="status" tabindex="-1"></p>
     <div id="password-review" class="review" hidden aria-labelledby="password-prompt" role="group">
       <p id="password-prompt" role="status"></p>
       <button class="primary" id="password-confirm">确认换密码</button>
@@ -91,9 +101,9 @@ async function api(method,path,data,bot=$('bot').value){
   if(!bot)throw Error('请先选择机器人');
   const r=await fetch('/api/ext/ninja3/'+path+'?'+new URLSearchParams({bot}),{method,credentials:'same-origin',headers:{'Content-Type':'application/json'},body:data?JSON.stringify(data):undefined});
   const v=await r.json();
-  if(!r.ok){
+  if(!r.ok||v?.success===false){
     const rejected=r.status>=400&&r.status<500&&v?.success===false;
-    throw Object.assign(Error(v?.error||'操作失败'),{rejected});
+    throw Object.assign(Error(v?.error||'操作失败'),{rejected,httpStatus:r.status});
   }
   if(v.names&&bot===$('bot').value)for(const k of ['groups','members'])Object.assign(names[k],v.names[k]);
   return v.data;
@@ -113,6 +123,70 @@ function button(parent,label,fn){
   return b;
 }
 function reset(){$('account').reset();$('id').value='';}
+let syncSelection,syncSaving=false;
+function closeSyncPassword(restoreFocus=false){
+  const source=syncSelection?.source;
+  syncSelection=undefined;
+  $('sync-password-form').hidden=true;
+  $('sync-password-form').reset();
+  if(restoreFocus)(source?.isConnected?source:$('accounts-heading')).focus();
+}
+function selectSyncPassword(bot,account,source){
+  if(syncSaving||bot!==$('bot').value)return;
+  const target=`${$('bot').selectedOptions[0].textContent} · ${account.name}`;
+  syncSelection={bot,id:account.id,target,source};
+  $('sync-password-form').reset();
+  $('sync-password-target').textContent=target;
+  $('sync-password-status').textContent='';
+  $('sync-password-form').hidden=false;
+  $('sync-password-value').focus();
+}
+function setSyncSaving(saving){
+  syncSaving=saving;
+  $('sync-password-controls').disabled=saving;
+  $('sync-password-save').textContent=saving?'保存中…':'保存';
+  for(const entry of $('rows').querySelectorAll('.sync-password'))entry.disabled=saving;
+}
+$('sync-password-cancel').onclick=()=>{
+  closeSyncPassword(true);
+  $('sync-password-status').textContent='已取消同步。';
+};
+$('sync-password-form').onsubmit=async event=>{
+  event.preventDefault();
+  const selection=syncSelection;
+  if(syncSaving||!selection||selection.bot!==$('bot').value)return;
+  const password=$('sync-password-value').value;
+  const feedback=$('sync-password-status');
+  setSyncSaving(true);
+  feedback.textContent=`正在保存「${selection.target}」的密码…`;
+  let message;
+  let needsCorrection=false;
+  try{
+    const saved=await api('PATCH','accounts/'+encodeURIComponent(selection.id),{password},selection.bot);
+    if(saved?.id!==selection.id)throw Error();
+    message='已同步密码。';
+    void refreshRotation(()=>selection.bot===$('bot').value);
+  }catch(error){
+    if(!error.rejected)message='无法确认是否已保存。请确认游戏里的当前密码，再决定是否重新同步。';
+    else if(error.httpStatus===409)message='账号有未解决的改密任务，或刚被更新。请先查看「最近结果」，再重新加载。';
+    else if(error.httpStatus===401||error.httpStatus===403)message='保存失败。请重新登录后台并检查权限。';
+    else if(error.httpStatus===404)message='找不到账号。请重新加载账号列表。';
+    else if(error.httpStatus===422){
+      message='保存失败。请输入非空密码，最多 4000 字符。';
+      needsCorrection=true;
+    }else message='保存失败。请重新加载后再试。';
+  }finally{
+    setSyncSaving(false);
+    feedback.textContent=`「${selection.target}」${message}`;
+    if(syncSelection===selection){
+      if(needsCorrection)$('sync-password-value').focus();
+      else{
+        closeSyncPassword();
+        feedback.focus();
+      }
+    }
+  }
+};
 const rotationFields=Object.entries({
   cron_enabled:['rotation-cron-enabled','checked'],
   cron:['rotation-cron','value'],
@@ -503,7 +577,7 @@ async function refreshResults(bot,current,accounts){
   else $('emergency-status').textContent='暂时无法读取紧急改密记录，请重新加载。';
 }
 
-function showAccounts(accounts){
+function showAccounts(accounts,bot){
   const rows=$('rows'),rotationPicker=$('rotation-account'),selected=rotationPicker.value;
   $('accounts-message').textContent=accounts.length?'':'还没有账号，可以在「管理账号资料」新增。';
   rows.replaceChildren();
@@ -518,6 +592,9 @@ function showAccounts(accounts){
     const change=button(actions,'换密码',()=>selectPassword(account,change));
     change.className='primary change-password';
     change.disabled=passwordReady!==true;
+    const sync=button(actions,'同步密码',()=>selectSyncPassword(bot,account,sync));
+    sync.className='sync-password';
+    sync.disabled=syncSaving;
     const settings=addDetails(actions,'账号设置');
     button(settings,'编辑',()=>{
       $('account-editor').open=true;
@@ -561,7 +638,7 @@ async function refresh(){
   try{
     const accounts=await accountsRequest;
     if(!current())return;
-    showAccounts(accounts);
+    showAccounts(accounts,bot);
     void refreshRotation(current);
     const settled=await settingsRequest;
     const failure=settled.find(result=>result.status==='rejected');
@@ -582,6 +659,7 @@ function clear(){
   reset();
   resetRotation();
   closePasswordReview();
+  closeSyncPassword();
   $('account-editor').open=false;
   $('rotation-section').open=false;
   $('rotation-account').replaceChildren(new Option('请选择账号',''));

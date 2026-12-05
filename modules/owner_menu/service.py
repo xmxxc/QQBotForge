@@ -365,6 +365,8 @@ class OwnerMenu:
             await self.show(event, group, '忍3 · 其他设置', rows + [[('返回', ('ninja',))]])
         elif kind == 'password_select':
             await self.offer_password_change(event, group, action[1])
+        elif kind == 'sync_password':
+            await self.reply(event, 'Web 后台 → 忍者必须死3 → 选择机器人 → 账号 → 对应账号的「同步密码」。')
         elif kind == 'emergency_review':
             await self.offer_emergency_change(event, group, exiting=False)
         elif kind == 'emergency_exit':
@@ -434,7 +436,7 @@ class OwnerMenu:
         if not event.group_id and not ninja.password_change_ready(event.appid):
             title += '\n' + PASSWORD_UNAVAILABLE
         await self.show(event, group, title, [
-            [('换一个账号的密码', ('password_accounts', 0))],
+            [('换一个账号的密码', ('password_accounts', 0)), ('同步密码', ('sync_password',))],
             [('自动改密', ('rotation_accounts', 0)), ('查看结果', ('password_results',))],
             [('紧急换密码', ('emergency_review',))],
             [('其他设置', ('ninja_settings',)), ('返回', ('home',) if group else ('groups', 0))],

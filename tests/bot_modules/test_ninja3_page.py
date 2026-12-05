@@ -14,7 +14,7 @@ from cryptography.fernet import Fernet
 from test_access_control import access_host as access_host  # noqa: F401
 from test_ninja3 import ninja as ninja  # noqa: F401
 from test_ninja3_emergency import private_messages, wait_emergency
-from test_ninja3_password_tasks import FakeCenter, task_info
+from test_ninja3_password_tasks import OLD, FakeCenter, task_info
 from test_ninja3_password_tasks import changing as changing  # noqa: F401
 from test_ninja3_password_tasks import forbid_game_network as forbid_game_network  # noqa: F401
 from test_owner_menu import menu as menu  # noqa: F401
@@ -655,6 +655,7 @@ async def test_single_password_change_from_the_page(changing, monkeypatch, case)
             if case == 'key_unavailable':
                 await expect(page.locator('#password-readiness')).to_contain_text('改密暂不可用')
                 await expect(button).to_be_disabled()
+                await expect(page.get_by_role('button', name='同步密码', exact=True)).to_be_enabled()
                 assert str(host.key_file) not in await page.locator('#password-readiness').inner_text()
                 await page.get_by_text('查看处理方法', exact=True).click()
                 await expect(page.get_by_text('请在后台恢复这套数据原有的改密密钥', exact=False)).to_be_visible()
@@ -731,3 +732,203 @@ async def test_single_password_change_from_the_page(changing, monkeypatch, case)
             assert await page.evaluate('document.documentElement.scrollWidth === window.innerWidth')
         finally:
             await browser.close()
+
+
+async def test_sync_game_password_from_the_account_list(changing, monkeypatch):
+    executable = chrome()
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+    from playwright.async_api import async_playwright, expect
+
+    from core.base.config import cfg
+    from web import auth
+    from web.api import get_routes
+
+    host = changing
+    await host.setup(name='同一 Bot 的另一个账号')
+    other_bot_account = await host.setup(bot='bot-b', group='group-b', password='fixture-other-bot')
+    account_path = f'accounts/{host.account["id"]}'
+    rotation_path = f'{account_path}/rotation'
+    assert (await host.ninja_api('PATCH', rotation_path, {'after_query_enabled': True, 'delay_minutes': 1440}))[0] == 200
+    assert (await host.say('账号 账号A', user='MEMBERA'))[-1] == OLD
+    before_rotation = (await host.ninja_api('GET', rotation_path))[1]['data']
+    assert before_rotation['pending_at'] is not None
+    before_acl = await host.access.access_snapshot('bot-a', 'ninja3')
+    new_password = '  fixture-password-with-spaces  '
+    assert (await host.ninja_api('PATCH', account_path, {'password': new_password}, authenticated=False))[0] == 401
+
+    bots = [{**bot, 'secret': 'fake-web-test-secret'} for bot in cfg.get_bot_configs()]
+    monkeypatch.setattr(cfg, 'get_bot_configs', lambda: bots)
+    app = web.Application()
+    app.add_routes(get_routes())
+    submitted, release = asyncio.Event(), asyncio.Event()
+    patches = []
+    async with TestServer(app, host='127.0.0.1') as server, async_playwright() as playwright:
+        base = str(server.make_url('/'))
+        browser = await playwright.chromium.launch(executable_path=executable, headless=True)
+        try:
+            context = await browser.new_context(viewport={'width': 390, 'height': 840}, is_mobile=True, has_touch=True)
+
+            async def network(route):
+                request = route.request
+                if not request.url.startswith(base):
+                    await route.abort()
+                elif request.method == 'PATCH':
+                    patches.append((request.url, request.post_data_json))
+                    response = await route.fetch()
+                    assert response.ok
+                    submitted.set()
+                    await asyncio.wait_for(release.wait(), 10)
+                    await route.fulfill(response=response)
+                else:
+                    await route.continue_()
+
+            await context.route('**/*', network)
+            page = await context.new_page()
+            page.set_default_timeout(5000)
+            url = str(server.make_url('/api/web-pages/ninja3'))
+            assert (await page.goto(url)).status == 401
+            await context.add_cookies([{'name': auth.SESSION_COOKIE, 'value': 'group-test', 'url': base}])
+            assert (await page.goto(url)).status == 200
+            bot = page.locator('#bot')
+            await bot.select_option('bot-a')
+            account = page.get_by_role('row').filter(has_text='账号A')
+            sync = account.get_by_role('button', name='同步密码', exact=True)
+            form = page.locator('#sync-password-form')
+            password = form.get_by_label('游戏里已改好的密码')
+            await expect(account.get_by_role('button', name='换密码', exact=True)).to_be_visible()
+            await sync.click()
+            await expect(form).to_contain_text('bot-a')
+            await expect(form).to_contain_text('账号A')
+            await expect(password).to_have_attribute('type', 'password')
+            await expect(password).to_have_value('')
+            await password.fill('fixture-cancel')
+            await form.get_by_role('button', name='取消').click()
+            await expect(form).to_be_hidden()
+
+            await sync.click()
+            await expect(password).to_have_value('')
+            await password.fill('fixture-wrong-account')
+            await page.get_by_role('row').filter(has_text='同一 Bot 的另一个账号').get_by_role('button', name='同步密码').click()
+            await expect(form).to_contain_text('同一 Bot 的另一个账号')
+            await expect(password).to_have_value('')
+            await password.fill('fixture-wrong-bot')
+            await bot.select_option('bot-b')
+            await expect(form).to_be_hidden()
+            await sync.click()
+            await expect(form).to_contain_text('bot-b')
+            await expect(password).to_have_value('')
+            await bot.select_option('bot-a')
+            await expect(form).to_be_hidden()
+            assert not patches and not host.center.requests
+
+            await sync.click()
+            await password.fill(new_password)
+            save = form.get_by_role('button', name='保存', exact=True)
+            await save.evaluate('(button) => { button.click(); button.click(); }')
+            await asyncio.wait_for(submitted.wait(), 5)
+            await expect(form.get_by_role('button', name='保存中…')).to_be_disabled()
+            await expect(form.get_by_role('button', name='取消')).to_be_disabled()
+            await bot.select_option('bot-b')
+            await expect(form).to_be_hidden()
+            release.set()
+            feedback = page.locator('#sync-password-status')
+            await expect(feedback).to_contain_text('已同步密码')
+            await expect(feedback).to_contain_text('bot-a')
+            await expect(feedback).to_contain_text('账号A')
+            await expect(feedback).not_to_contain_text('fixture-password')
+            await expect(password).to_have_value('')
+            assert patches == [(f'{base}api/ext/ninja3/{account_path}?bot=bot-a', {'password': new_password})]
+        finally:
+            release.set()
+            await browser.close()
+
+    assert (await host.ninja_api('GET', rotation_path))[1]['data'] == {**before_rotation, 'pending_at': None}
+    assert await host.access.access_snapshot('bot-a', 'ninja3') == before_acl
+    assert (await host.say('账号 账号A', user='MEMBERA'))[-1] == new_password
+    assert (await host.ninja().store.get('bot-b', 'accounts', other_bot_account['id']))['password'] == 'fixture-other-bot'
+    assert not host.center.requests
+    assert await host.tasks.list('bot-a') == []
+
+
+@pytest.mark.parametrize('case', ['conflict', 'rejected', 'lost', 'incomplete'])
+async def test_sync_password_shows_rejections_and_uncertain_results(changing, monkeypatch, case):
+    executable = chrome()
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+    from playwright.async_api import async_playwright, expect
+
+    from core.base.config import cfg
+    from web import auth
+    from web.api import get_routes
+
+    host = changing
+    if case == 'conflict':
+        host.center.block_path = '/env.js'
+        task = await host.select()
+        assert (await host.action(task))[0] == 200
+        await asyncio.wait_for(host.center.entered.wait(), 5)
+    bots = [{**bot, 'secret': 'fake-web-test-secret'} for bot in cfg.get_bot_configs()]
+    monkeypatch.setattr(cfg, 'get_bot_configs', lambda: bots)
+    app = web.Application()
+    app.add_routes(get_routes())
+    patch_statuses = []
+    password = '   ' if case == 'rejected' else 'fixture-new-password'
+    async with TestServer(app, host='127.0.0.1') as server, async_playwright() as playwright:
+        base = str(server.make_url('/'))
+        browser = await playwright.chromium.launch(executable_path=executable, headless=True)
+        try:
+            context = await browser.new_context()
+
+            async def network(route):
+                if not route.request.url.startswith(base):
+                    await route.abort()
+                elif route.request.method == 'PATCH':
+                    response = await route.fetch()
+                    patch_statuses.append(response.status)
+                    if case == 'lost':
+                        await route.abort('failed')
+                    elif case == 'incomplete':
+                        await route.fulfill(json={'success': True})
+                    else:
+                        await route.fulfill(response=response)
+                else:
+                    await route.continue_()
+
+            await context.route('**/*', network)
+            await context.add_cookies([{'name': auth.SESSION_COOKIE, 'value': 'group-test', 'url': base}])
+            page = await context.new_page()
+            assert (await page.goto(str(server.make_url('/api/web-pages/ninja3')))).status == 200
+            await page.select_option('#bot', 'bot-a')
+            entry = page.get_by_role('button', name='同步密码', exact=True)
+            await entry.click()
+            form = page.locator('#sync-password-form')
+            field = form.get_by_label('游戏里已改好的密码')
+            await field.fill(password)
+            await form.get_by_role('button', name='保存', exact=True).click()
+            feedback = page.locator('#sync-password-status')
+            if case == 'conflict':
+                await expect(feedback).to_contain_text('未解决的改密任务')
+                assert patch_statuses == [409]
+            elif case == 'rejected':
+                await expect(feedback).to_contain_text('请输入非空密码')
+                await expect(form).to_be_visible()
+                assert patch_statuses == [422]
+            else:
+                await expect(feedback).to_contain_text('无法确认是否已保存')
+                await expect(feedback).not_to_contain_text('fixture-new-password')
+                assert patch_statuses == [200]
+            if case != 'rejected':
+                await expect(form).to_be_hidden()
+                await expect(field).to_have_value('')
+        finally:
+            await browser.close()
+
+    expected = OLD if case in {'conflict', 'rejected'} else password
+    assert (await host.ninja().store.get('bot-a', 'accounts', host.account['id']))['password'] == expected
+    assert host.center.changes == 0
+    if case == 'conflict':
+        assert len(host.center.requests) == 1
+        assert [record['id'] for record in await host.tasks.list('bot-a')] == [task['id']]
+    else:
+        assert not host.center.requests and await host.tasks.list('bot-a') == []

@@ -861,6 +861,19 @@ async def test_simple_password_menu_confirms_one_account(menu, changing):
     assert h.center.changes == 1
 
 
+async def test_sync_password_menu_only_points_to_the_web(menu, changing):
+    h = menu
+    await h.event('主人菜单', user='owner-a')
+    await press(h, '忍3', group='')
+    await h.click(button(h, '同步密码'), user='MEMBERA')
+    assert h.texts() == ['仅主人可用']
+    assert await press(h, '同步密码', group='') == [
+        'Web 后台 → 忍者必须死3 → 选择机器人 → 账号 → 对应账号的「同步密码」。'
+    ]
+    assert await h.tasks.list('bot-a') == []
+    assert not h.center.requests
+
+
 async def test_emergency_menu_requires_confirmation_for_current_bot(menu, changing):
     from test_ninja3_emergency import wait_emergency
 
