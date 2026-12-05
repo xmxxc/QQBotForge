@@ -222,7 +222,7 @@ async def test_message_owner_confirmation_group_and_private_real_entries(changin
     assert host.center.changes == 1
     assert '远端' not in str(await host.say('忍3任务 ' + key, user='owner-a'))
     await host.event('忍3任务 ' + key, user='owner-a')
-    assert any('远端报告成功' in str(m) for m in host.sender.messages)
+    assert any('已改好' in str(m) for m in host.sender.messages)
     # Private selection/confirmation also uses the actual plugin event dispatcher.
     await host.setup(name='账号B', login=LOGIN, password=OLD)
     await host.event('忍3改密 账号B', user='owner-a')

@@ -1,26 +1,90 @@
-<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>忍者必须死3</title>
-<style>body{font:16px system-ui;max-width:1000px;margin:24px auto;padding:16px;color:#263347}input,button{padding:9px;margin:4px}table{width:100%;border-collapse:collapse}td,th{padding:10px;border-bottom:1px solid #ddd;text-align:left}#status{white-space:pre-wrap}label{display:inline-block}details.nid{display:inline-block}details.nid code{display:block;user-select:all}</style>
-<h1>忍者必须死3</h1><p>账号、开放群和通知按 Bot 隔离；新账号和新群默认不开放。成员须由主人在群内发送“授权 @成员”后，才能在已开放的群内用“账号列表”“账号 名称”查询。群内回复公开可见，授权只控制谁能触发查询。本插件不读取或迁移旧“账户共享”数据。</p>
-<p>操作顺序：选择 Bot → 在“群”里保存要开放的群 → 在“账号”里新增账号并填写开放群。</p>
-<label>Bot <select id="bot"></select></label><button id="refresh">重新加载</button><p id="status" role="status"></p>
-<h2>紧急改密记录</h2><p id="emergency-status" role="status"></p><ul id="emergency-rows"></ul>
-<h2>群</h2><p>保存群为“开放”会把该群加入“授权管理”中消费方 ninja3 的群范围；关闭或删除会移出该群。只改这一个群，不改策略类型、私聊开关、拒绝、授权来源、期限或其他消费方；每次保存的前后范围记录在下方“授权同步记录”。成员查询不会写入授权；在“授权管理”收窄的范围会一直保留，直到你在这里再次保存该群。</p><p>“新成员入群自动授权”默认关闭，只对开放群生效：开启后，只有 Bot 在恢复基线可信时收到的平台原生入群事件，才为该成员本次入群授予本群账号查询（长期、覆盖以后开放的账号，不含管理权，拒绝和黑名单仍优先）。成员首次查询不会自动授权；事件缺失、乱序、冲突或重启／新会话后恢复不明时保持未授权并按规则通知你。退群立即失效，重新入群只建立新的授权；关闭开关只停止以后的自动授权，已有授权在“授权管理”撤销。</p><form id="group-form"><label>群原生 ID<input id="group" required></label><label>备注<input id="group-name"></label><label><input id="group-enabled" type="checkbox">开放本群</label><label><input id="group-auto" type="checkbox">新成员入群自动授权</label><button>保存群</button></form>
-<table><thead><tr><th>群（悬停或展开查看原生 ID）</th><th>备注</th><th>状态</th><th>操作</th></tr></thead><tbody id="groups"></tbody></table>
-<h2>账号</h2><form id="account"><input id="id" type="hidden"><label>名称<input id="name" required></label><label>登录账号<input id="login" autocomplete="off"></label><label>密码（编辑时留空不修改）<input id="password" type="password" autocomplete="new-password"></label><label>说明<input id="description"></label><label>地址<input id="url"></label><label>开放群（群原生 ID，逗号分隔）<input id="open-groups"></label><label><input id="enabled" type="checkbox">启用</label><button>保存账号</button><button type="button" id="account-new">新增</button></form>
-<table><thead><tr><th>名称</th><th>开放群</th><th>状态</th><th>操作</th></tr></thead><tbody id="rows"></tbody></table>
-<form id="rotation-form" hidden>
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>忍者必须死3</title>
+<style>
+  *{box-sizing:border-box}
+  body{font:16px/1.5 system-ui,sans-serif;max-width:58rem;margin:auto;padding:clamp(12px,4vw,32px);color:#16283a;background:#f4f7fa;overflow-wrap:anywhere}
+  h1{font-size:clamp(24px,6vw,36px);margin:0 0 12px}h2{font-size:20px;margin:0 0 10px}h3{font-size:17px}
+  p{margin:6px 0 12px}ul{padding-inline-start:24px}
+  section,main>details{padding:clamp(12px,3vw,20px);margin:12px 0;border:1px solid #d8e2eb;border-radius:12px;background:#fff}
+  summary{cursor:pointer;font-weight:600}details[open]>summary{margin-bottom:8px}
+  button,input,select{max-width:100%;font:inherit;padding:8px 10px;margin:3px;border:1px solid #647d92;border-radius:6px;background:#fff;color:inherit}
+  button{cursor:pointer}button:disabled{cursor:default;opacity:.66}
+  :focus-visible{outline:3px solid #1367bd;outline-offset:2px}
+  label{display:inline-block}label:has(input:not([type=checkbox])){margin-inline-end:6px}
+  .primary{background:#164d81;color:#fff;border-color:#164d81}
+  .review{background:#eef5ff;border-radius:8px;padding:12px;margin-top:12px}
+  .table-wrap{overflow:auto}table{width:100%;border-collapse:collapse}
+  td,th{padding:8px;border-bottom:1px solid #d8e2eb;text-align:left}
+  .result{margin:8px 0}.result small{display:block}
+  #status,#password-readiness,pre{white-space:pre-wrap}
+  details.nid{display:inline-block}code{display:block;user-select:all;overflow-wrap:anywhere}
+  @media(max-width:31rem){.shared-groups{display:none}td,th{padding:6px}#rotation-account{display:block}}
+</style>
+<header>
+  <h1>忍者必须死3</h1>
+  <label>Bot <select id="bot"></select></label>
+  <button id="refresh">重新加载</button>
+  <p id="status" role="status"></p>
+</header>
+<main>
+  <section aria-labelledby="accounts-heading">
+    <h2 id="accounts-heading" tabindex="-1">账号</h2>
+    <p id="password-readiness" role="status"></p>
+    <details id="password-help" hidden>
+      <summary>查看处理方法</summary>
+      <p>请在后台恢复这套数据原有的改密密钥和读取权限，再重载忍3插件。恢复后点「重新加载」。如找不到原有密钥，请联系维护人。</p>
+    </details>
+    <p id="accounts-message"></p>
+    <div class="table-wrap"><table>
+      <thead><tr><th scope="col">名称</th><th scope="col" class="shared-groups">开放群</th><th scope="col">操作</th></tr></thead><tbody id="rows"></tbody>
+    </table></div>
+    <div id="password-review" class="review" hidden aria-labelledby="password-prompt" role="group">
+      <p id="password-prompt" role="status"></p>
+      <button class="primary" id="password-confirm">确认换密码</button>
+      <button id="password-cancel">取消</button>
+    </div>
+    <details id="account-editor">
+      <summary>管理账号资料</summary>
+      <form id="account"><input id="id" type="hidden"><label>名称<input id="name" required></label><label>登录账号<input id="login" autocomplete="off"></label><label>密码（编辑时留空不修改）<input id="password" type="password" autocomplete="new-password"></label><label>说明<input id="description"></label><label>地址<input id="url"></label><label>开放群（群原生 ID，逗号分隔）<input id="open-groups"></label><label><input id="enabled" type="checkbox">启用</label><button>保存账号</button><button type="button" id="account-new">新增</button></form>
+    </details>
+  </section>
+  <section aria-labelledby="results-heading">
+    <h2 id="results-heading" tabindex="-1">最近结果</h2>
+    <p id="tasks-message" role="status"></p>
+    <ul id="recent-tasks"></ul>
+    <details id="task-history" hidden><summary>查看历史结果</summary><ul id="older-tasks"></ul></details>
+    <h3>紧急改密记录</h3>
+    <p id="emergency-status" role="status"></p>
+    <ul id="emergency-preview"></ul>
+    <details id="emergency-details" hidden><summary>查看详情</summary><ul id="emergency-rows"></ul></details>
+  </section>
+  <details id="rotation-section">
+    <summary>自动改密</summary>
+    <label>选一个账号 <select id="rotation-account"><option value="">请选择账号</option></select></label>
+    <form id="rotation-form" hidden>
   <h3 id="rotation-title"></h3>
-  <label><input id="rotation-cron-enabled" type="checkbox">定时改密</label>
-  <label>五段 cron<input id="rotation-cron" maxlength="256" placeholder="0 4 * * *"></label>
+  <label><input id="rotation-cron-enabled" type="checkbox">到点自动换密码</label>
+  <label>计划时间（五段 cron）<input id="rotation-cron" maxlength="256" placeholder="0 4 * * *"></label>
   <label>账号时区<input id="rotation-timezone" maxlength="128" required placeholder="Asia/Shanghai"></label>
-  <label><input id="rotation-query-enabled" type="checkbox">查密后延时改密</label>
+  <label><input id="rotation-query-enabled" type="checkbox">发出密码后，等一段时间再换</label>
   <label>延时分钟数<input id="rotation-delay" type="number" min="1" max="525600" step="1" required></label>
-  <p>每次确认发出密码后重新计时。定时任务遇到这段等待时间，会在到期时合并改密。</p>
-  <p id="rotation-pending"></p>
+  <p>每次发出密码后重新计时。如果定时时间先到，会等到这段时间结束，再一起换一次。</p>
+  <p id="rotation-pending"></p><p id="rotation-warning" hidden>改密暂不可用。恢复后，开启的规则会自动运行。</p>
   <button id="rotation-save">保存改密设置</button><button type="button" id="rotation-close">关闭</button>
 </form>
-<h2>授权一致性</h2><p>插件开放范围与“授权管理”同时通过才可查询；不一致时保持限制。下面列出被授权管理限制的群或账号，再次保存对应群或账号即可同步。</p><pre id="acl-status"></pre><h3>授权同步记录</h3><pre id="operations"></pre>
-<h2>未授权查询通知</h2><p>同一 Bot、群、成员十分钟内只通知一次；未送达的通知保留在这里，可重试。重试不会授权或发送账密。</p><div id="notices"></div>
+  </details>
+  <details id="group-settings"><summary>群和入群授权</summary>
+    <p>保存群为“开放”会把该群加入“授权管理”中消费方 ninja3 的群范围；关闭或删除会移出该群。只改这一个群，不改策略类型、私聊开关、拒绝、授权来源、期限或其他消费方；每次保存的前后范围记录在下方“授权同步记录”。成员查询不会写入授权；在“授权管理”收窄的范围会一直保留，直到你在这里再次保存该群。</p><p>“新成员入群自动授权”默认关闭，只对开放群生效：开启后，只有 Bot 在恢复基线可信时收到的平台原生入群事件，才为该成员本次入群授予本群账号查询（长期、覆盖以后开放的账号，不含管理权，拒绝和黑名单仍优先）。成员首次查询不会自动授权；事件缺失、乱序、冲突或重启／新会话后恢复不明时保持未授权并按规则通知你。退群立即失效，重新入群只建立新的授权；关闭开关只停止以后的自动授权，已有授权在“授权管理”撤销。</p><form id="group-form"><label>群原生 ID<input id="group" required></label><label>备注<input id="group-name"></label><label><input id="group-enabled" type="checkbox">开放本群</label><label><input id="group-auto" type="checkbox">新成员入群自动授权</label><button>保存群</button></form>
+<table><thead><tr><th>群（悬停或展开查看原生 ID）</th><th>备注</th><th>状态</th><th>操作</th></tr></thead><tbody id="groups"></tbody></table>
+  </details>
+  <details id="access-settings"><summary>授权记录和查询通知</summary>
+    <h3>授权一致性</h3><p>插件开放范围与“授权管理”同时通过才可查询；不一致时保持限制。下面列出被授权管理限制的群或账号，再次保存对应群或账号即可同步。</p><pre id="acl-status"></pre><h3>授权同步记录</h3><pre id="operations"></pre>
+<h3>未授权查询通知</h3><p>同一 Bot、群、成员十分钟内只通知一次；未送达的通知保留在这里，可重试。重试不会授权或发送账密。</p><div id="notices"></div>
+  </details>
+</main>
 <script>
 const $=id=>document.getElementById(id);
 async function api(method,path,data,bot=$('bot').value){
@@ -40,7 +104,14 @@ const gname=id=>names.groups[id]||id;
 function named(kind,id){let d=document.createElement('details'),s=document.createElement('summary'),c=document.createElement('code');d.className='nid';s.textContent=names[kind][id]||id;s.title=id;c.textContent=id;d.append(s,c);return d;}
 function status(v){$('status').textContent=v;}
 function cell(row,v){let c=document.createElement('td');c.textContent=v;row.append(c);return c;}
-function button(parent,label,fn){let b=document.createElement('button');b.textContent=label;b.onclick=()=>Promise.resolve(fn()).catch(e=>status(e.message));parent.append(b);}
+function button(parent,label,fn){
+  const b=document.createElement('button');
+  b.type='button';
+  b.textContent=label;
+  b.onclick=async()=>{try{await fn();}catch(error){status(error.message);}};
+  parent.append(b);
+  return b;
+}
 function reset(){$('account').reset();$('id').value='';}
 const rotationFields=Object.entries({
   cron_enabled:['rotation-cron-enabled','checked'],
@@ -68,6 +139,8 @@ function showRotation(selection,data,submitted){
 }
 async function editRotation(account){
   if(rotationSaving){status('正在保存改密设置，请稍候');return;}
+  $('rotation-section').open=true;
+  $('rotation-account').value=account.id;
   const selection={bot:$('bot').value,path:'accounts/'+encodeURIComponent(account.id)+'/rotation'};
   rotationSelection=selection;
   $('rotation-form').hidden=true;
@@ -76,7 +149,17 @@ async function editRotation(account){
   $('rotation-title').textContent=account.name+' · 自动改密';
   showRotation(selection,data);
 }
-$('rotation-close').onclick=resetRotation;
+$('rotation-close').onclick=()=>{
+  resetRotation();
+  $('rotation-account').value='';
+  $('rotation-account').focus();
+};
+$('rotation-account').onchange=async event=>{
+  const option=event.target.selectedOptions[0];
+  if(!option.value){resetRotation();return;}
+  try{await editRotation({id:option.value,name:option.textContent});}
+  catch(error){status(error.message);}
+};
 $('rotation-form').onsubmit=async event=>{
   event.preventDefault();
   const selection=rotationSelection;
@@ -109,38 +192,354 @@ $('rotation-form').onsubmit=async event=>{
     save.textContent='保存改密设置';
   }
 };
+let passwordSelection;
+let passwordReady;
 let latest=0;
-async function refreshEmergency(bot,current){
-  const rows=$('emergency-rows'),message=$('emergency-status');
-  rows.replaceChildren();
-  message.textContent='正在加载紧急改密记录';
-  try{
-    const record=await api('GET','emergency',undefined,bot);
-    if(!current())return;
-    message.textContent=record.generation?'最近一次批次结果及当前核验状态':'暂无紧急改密记录';
-    const outcomes={pending:'等待处理',running:'处理中',success:'完成',not_submitted:'尚未提交',rejected:'服务端明确拒绝',unknown:'服务端结果未知',reported_success:'服务端报告成功，待本地保存',verified_success:'登录核验成功，待本地保存'};
-    const verification={in_progress:'核验处理中',verified:'已核验成功',verified_pending_save:'已核验成功，待本地保存',exhausted:'核验次数已用完，请人工核对',unavailable:'当前无法核验',key_unavailable:'待既有密钥恢复后核验'};
-    for(const item of record.accounts){
-      const row=document.createElement('li');
-      const currentStatus=verification[item.verification_status];
-      row.textContent=item.name+' · '+(outcomes[item.status]||'未能判定任务状态');
-      if(currentStatus)row.append(' → '+currentStatus);
-      if(item.verification_status==='available'&&item.task){
-        const command=document.createElement('code');
-        command.textContent='忍3核验 '+item.task;
-        row.append(' → 主人私聊发送 ',command);
-      }
-      rows.append(row);
-    }
-  }catch(error){if(current())message.textContent='紧急改密记录暂不可用';}
+
+function showPasswordReadiness(ready){
+  passwordReady=ready;
+  $('password-readiness').textContent=ready===true?'改密可用':ready===false?'改密暂不可用，请先恢复改密设置。':'暂时无法确认改密是否可用。';
+  $('password-help').hidden=ready!==false;
+  $('rotation-warning').hidden=ready!==false;
+  for(const change of $('rows').querySelectorAll('.change-password'))change.disabled=ready!==true;
 }
-async function refresh(){const request=++latest,bot=$('bot').value,current=()=>request===latest&&bot===$('bot').value;void refreshEmergency(bot,current);try{let groups=await api('GET','groups',undefined,bot),accounts=await api('GET','accounts',undefined,bot),notices=await api('GET','notices',undefined,bot),report=await api('GET','status',undefined,bot),operations=await api('GET','operations',undefined,bot);if(!current())return;$('groups').replaceChildren();for(const g of groups){let row=document.createElement('tr');cell(row,'').append(named('groups',g.group));cell(row,g.name);cell(row,(g.enabled?'开放':'未开放')+(g.auto_grant?(g.enabled?'，入群自动授权':'，入群自动授权（群未开放，不生效）'):''));let actions=cell(row,'');button(actions,g.enabled?'关闭':'开放',async()=>{await api('POST','groups',{group:g.group,enabled:!g.enabled});await refresh();});button(actions,g.auto_grant?'关闭自动授权':'开启自动授权',async()=>{await api('POST','groups',{group:g.group,auto_grant:!g.auto_grant});await refresh();});button(actions,'删除',async()=>{if(confirm('删除此群并从所有账号中移除？')){await api('DELETE','groups/'+encodeURIComponent(g.group));await refresh();}});$('groups').append(row);}
-$('rows').replaceChildren();for(const a of accounts){let row=document.createElement('tr');cell(row,a.name);let open=cell(row,'');a.open_groups.forEach((g,i)=>open.append(...(i?['、']:[]),named('groups',g)));cell(row,a.enabled?'启用':'停用');let actions=cell(row,'');button(actions,'编辑',()=>{for(const k of ['id','name','login','description','url'])$(k).value=a[k];$('password').value='';$('open-groups').value=a.open_groups.join(',');$('enabled').checked=a.enabled;});button(actions,'自动改密',()=>editRotation(a));button(actions,'删除',async()=>{if(confirm('删除此账号？')){await api('DELETE','accounts/'+a.id);reset();resetRotation();await refresh();}});$('rows').append(row);}
-$('notices').replaceChildren();for(const n of notices){let p=document.createElement('p');p.append(named('groups',n.group),' | ',named('members',n.member),' | '+[n.action==='list'?'账号列表':'账号查询','次数 '+n.count,'通知 '+n.notification].join(' | '));if(n.notification!=='sent')button(p,'重试通知',async()=>{await api('POST','notices',{operation:'retry',id:n.id});await refresh();});$('notices').append(p);}
+
+function closePasswordReview(){
+  passwordSelection=undefined;
+  $('password-review').hidden=true;
+}
+
+function showPasswordReview(message,canConfirm){
+  $('password-prompt').textContent=message;
+  $('password-review').hidden=false;
+  $('password-confirm').disabled=!canConfirm;
+  $('password-cancel').disabled=false;
+}
+
+async function selectPassword(account,source){
+  if(passwordReady!==true||passwordSelection?.submitting)return;
+  const selection={bot:$('bot').value,source};
+  passwordSelection=selection;
+  showPasswordReview('正在选择「'+account.name+'」…',false);
+  try{
+    const task=await api('POST','password-tasks',{account:account.id},selection.bot);
+    if(passwordSelection!==selection)return;
+    selection.task=task.id;
+    selection.name=task.account_name;
+    if(task.state!=='selected'){
+      showPasswordReview('这个账号已有改密记录。请到「最近结果」查看下一步。',false);
+      return;
+    }
+    if(typeof selection.name!=='string'||!selection.name){
+      showPasswordReview('暂时无法确认选中的账号，请取消后重新加载。',false);
+      return;
+    }
+    showPasswordReview('为「'+selection.name+'」换一个随机密码？',true);
+    $('password-confirm').focus();
+  }catch(error){
+    if(passwordSelection===selection)showPasswordReview(error.rejected?error.message:'暂时无法选择账号，请取消后重试。',false);
+  }
+}
+
+$('password-cancel').onclick=()=>{
+  const source=passwordSelection?.source;
+  closePasswordReview();
+  if(source?.isConnected)source.focus();
+  else $('accounts-heading').focus();
+};
+
+$('password-confirm').onclick=async()=>{
+  const selection=passwordSelection;
+  if(!selection?.task||selection.submitting||passwordReady!==true)return;
+  const path='password-tasks/'+encodeURIComponent(selection.task);
+  selection.submitting=true;
+  showPasswordReview('正在确认，请稍候…',false);
+  $('password-cancel').disabled=true;
+  try{
+    await api('POST',path+'/confirm',{},selection.bot);
+    if(passwordSelection!==selection)return;
+    closePasswordReview();
+    await refresh();
+    if(selection.bot===$('bot').value)$('results-heading').focus();
+  }catch(error){
+    if(passwordSelection!==selection)return;
+    if(error.rejected){
+      showPasswordReview(error.message+' 请取消后重新选择账号。',false);
+      return;
+    }
+    // A lost reply may have committed. Only reoffer the same existing selection.
+    try{
+      const task=await api('GET',path,undefined,selection.bot);
+      if(passwordSelection!==selection)return;
+      if(task.state==='selected'){
+        showPasswordReview('未收到确认回执。可再次确认「'+selection.name+'」的这次改密。',true);
+      }else{
+        closePasswordReview();
+        await refresh();
+        if(selection.bot===$('bot').value)$('results-heading').focus();
+      }
+    }catch{
+      if(passwordSelection===selection)showPasswordReview('暂时无法确认请求结果。请重新加载查看，确认前先别再换密码。',false);
+    }
+  }finally{
+    selection.submitting=false;
+  }
+};
+
+function addDetails(parent,label='查看详情'){
+  const details=document.createElement('details');
+  const summary=document.createElement('summary');
+  summary.textContent=label;
+  details.append(summary);
+  parent.append(details);
+  return details;
+}
+
+function addCommand(details,command,id){
+  if(!/^[a-f0-9]{32}$/.test(id||''))return;
+  const code=document.createElement('code');
+  code.textContent=command+' '+id;
+  details.append(code);
+  const message=document.createElement('small');
+  message.setAttribute('role','status');
+  button(details,'复制命令',async()=>{
+    try{
+      await navigator.clipboard.writeText(code.textContent);
+      message.textContent='已复制，发到主人私聊即可。';
+    }catch{
+      const range=document.createRange();
+      range.selectNodeContents(code);
+      const selection=window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      message.textContent='已选中命令，可以手动复制。';
+    }
+  });
+  details.append(message);
+}
+
+function taskDescription(task){
+  if(task.local==='committed')return ['已改好','新密码已保存。'];
+  if(task.error==='result_not_persisted'||task.remote==='reported_success'||task.remote==='verified_success'){
+    return ['需要确认','改密结果需要补存。请展开详情。','忍3恢复'];
+  }
+  if(['prepared','preparing','submitting','verifying'].includes(task.state)){
+    return ['正在改',task.state==='verifying'?'正在核对是否已换成功。':'稍后重新加载查看结果。'];
+  }
+  if(task.remote==='unknown'){
+    if(task.verification_attempts>=2){
+      return ['需要确认','核验次数已用完，请人工核对。账号仍暂停。'];
+    }
+    return ['需要确认','结果还没确定，先别再换密码。请展开详情核验。','忍3核验'];
+  }
+  if(task.state==='released'||task.state==='cancelled')return ['没有改','本次操作已结束。'];
+  if(task.remote==='not_submitted'||task.remote==='rejected'){
+    const reason=task.remote==='rejected'?'平台拒绝了这次操作。':task.error==='identity'?'账号身份核对没通过。':'改密请求未提交。';
+    return ['没有改',reason+'账号仍暂停。请核对资料，或在详情中放弃这次改密。','忍3放弃'];
+  }
+  return ['需要确认','请重新加载查看结果。'];
+}
+
+function resultRow(name,label,hint){
+  const row=document.createElement('li');
+  row.className='result';
+  const outcome=document.createElement('strong'),next=document.createElement('small');
+  outcome.textContent=label;
+  next.textContent=hint;
+  row.append(name+' · ',outcome,next);
+  return row;
+}
+
+function showTasks(tasks,accounts,emergency){
+  const recent=$('recent-tasks'),history=$('older-tasks');
+  recent.replaceChildren();
+  history.replaceChildren();
+  const emergencyTasks=new Set(emergency?.accounts.map(item=>item.task));
+  const rows=tasks.filter(task=>task.state!=='selected'&&!emergencyTasks.has(task.id)).reverse();
+  const names=new Map(accounts.map(account=>[account.id,account.name]));
+  $('tasks-message').textContent=rows.length?'':'还没有普通或自动改密结果。';
+  $('task-history').hidden=rows.length<=3;
+  rows.forEach((task,index)=>{
+    const source={cron:'（定时）',after_query:'（发出密码后）'}[task.trigger]||'';
+    const [label,hint,command]=taskDescription(task);
+    const row=resultRow((names.get(task.account)||'已移除的账号')+source,label,hint);
+    const details=addDetails(row);
+    const date=document.createElement('p');
+    date.textContent='记录时间 '+new Date(task.created_at*1000).toLocaleString();
+    details.append(date);
+    if(command==='忍3核验')details.append('如果提示改密设置不可用，请先恢复原来使用的同一密钥和读取权限，再重载忍3插件。');
+    if(command)addCommand(details,command,task.id);
+    addCommand(details,'忍3任务',task.id);
+    (index<3?recent:history).append(row);
+  });
+}
+
+const emergencyDescriptions={
+  pending:['正在改','等待处理。'],
+  running:['正在改','稍后重新加载查看结果。'],
+  success:['已改好','新密码已保存。'],
+  not_submitted:['没有改','没有提交改密请求。'],
+  failed:['没有改','没有开始。'],
+  rejected:['没有改','平台拒绝了这次操作。'],
+  unknown:['需要确认','先别再换密码。请展开详情核验。'],
+  reported_success:['需要确认','新密码需要补存。请展开详情。'],
+  verified_success:['需要确认','新密码需要补存。请展开详情。']
+};
+const verificationDescriptions={
+  in_progress:['正在改','正在核验结果。'],
+  verified:['已改好','已核验成功，新密码已保存。'],
+  verified_pending_save:['需要确认','已核验成功，请展开详情补存。'],
+  exhausted:['需要确认','核验次数已用完，请人工核对。'],
+  unavailable:['需要确认','暂时无法核验，请稍后重新加载。'],
+  key_unavailable:['需要确认','待既有密钥恢复后核验。']
+};
+function showEmergency(record,tasks){
+  const rows=$('emergency-rows'),preview=$('emergency-preview');
+  rows.replaceChildren();
+  preview.replaceChildren();
+  $('emergency-details').hidden=!record.generation;
+  if(!record.generation){
+    $('emergency-status').textContent='暂无紧急改密记录';
+    return;
+  }
+  const active=['active','starting'].includes(record.state);
+  $('emergency-status').textContent=(active?'成员查询已暂停。':'紧急模式已退出。')+(
+    record.phase==='interrupted'?'紧急改密中断，请在主人菜单确认是否继续。':
+      ['starting','running'].includes(record.phase)?'重新加载可查看最新进度。':
+        active?'处理完后，在主人私聊发送“忍3退出紧急模式”。':''
+  );
+  const current=new Map(tasks.map(task=>[task.id,task]));
+  record.accounts.forEach((item,index)=>{
+    const task=current.get(item.task);
+    const [taskLabel,taskHint,command]=task&&task.state!=='selected'?taskDescription(task):[];
+    let [label,hint]=task?.local==='committed'?[taskLabel,taskHint]:verificationDescriptions[item.verification_status]||(
+      taskLabel?[taskLabel,taskHint]:emergencyDescriptions[item.status]||['需要确认','请重新加载查看结果。']
+    );
+    if(item.reason==='intent_key_unavailable')hint='当时改密不可用。恢复改密设置后，可单独为这个账号换密码。';
+    else if(item.status==='pending'&&record.phase==='interrupted'){
+      label='没有改';
+      hint='该账号还没开始。';
+    }
+    if(index<2)preview.append(resultRow(item.name,label,hint));
+    const row=resultRow(item.name,label,hint);
+    if(item.verification_status==='available')addCommand(row,'忍3核验',item.task);
+    if(item.verification_status==='key_unavailable'){
+      row.append(' 请在后台恢复原来使用的同一密钥和读取权限，再重载忍3插件。');
+    }
+    if(command==='忍3恢复'||item.verification_status==='verified_pending_save')addCommand(row,'忍3恢复',item.task);
+    if(command==='忍3放弃')addCommand(row,command,item.task);
+    rows.append(row);
+  });
+  if(!record.accounts.length)$('emergency-status').append(' 当时没有账号。');
+  else if(record.accounts.length>2){
+    const extra=document.createElement('li');
+    extra.textContent='还有 '+(record.accounts.length-2)+' 个账号，展开详情查看。';
+    preview.append(extra);
+  }
+}
+
+async function refreshResults(bot,current,accounts){
+  $('tasks-message').textContent='正在读取改密结果…';
+  $('emergency-status').textContent='正在读取紧急改密记录…';
+  const [tasks,emergency]=await Promise.allSettled([
+    api('GET','password-tasks',undefined,bot),api('GET','emergency',undefined,bot)
+  ]);
+  if(!current())return;
+  if(tasks.status==='fulfilled')showTasks(tasks.value,accounts,emergency.value);
+  else $('tasks-message').textContent='暂时无法读取改密结果，请重新加载。';
+  if(emergency.status==='fulfilled')showEmergency(emergency.value,tasks.value||[]);
+  else $('emergency-status').textContent='暂时无法读取紧急改密记录，请重新加载。';
+}
+
+function showAccounts(accounts){
+  const rows=$('rows'),rotationPicker=$('rotation-account'),selected=rotationPicker.value;
+  $('accounts-message').textContent=accounts.length?'':'还没有账号，可以在「管理账号资料」新增。';
+  rows.replaceChildren();
+  rotationPicker.replaceChildren(new Option('请选择账号',''));
+  for(const account of accounts){
+    rotationPicker.add(new Option(account.name,account.id));
+    const row=document.createElement('tr'),name=cell(row,account.name),open=cell(row,'');
+    if(!account.enabled)name.append('（停用查询）');
+    open.className='shared-groups';
+    account.open_groups.forEach((id,index)=>open.append(...(index?['、']:[]),named('groups',id)));
+    const actions=cell(row,'');
+    const change=button(actions,'换密码',()=>selectPassword(account,change));
+    change.className='primary change-password';
+    change.disabled=passwordReady!==true;
+    const settings=addDetails(actions,'账号设置');
+    button(settings,'编辑',()=>{
+      $('account-editor').open=true;
+      for(const key of ['id','name','login','description','url'])$(key).value=account[key];
+      $('password').value='';
+      $('open-groups').value=account.open_groups.join(',');
+      $('enabled').checked=account.enabled;
+      $('name').focus();
+    });
+    button(settings,'自动改密',()=>editRotation(account));
+    button(settings,'删除',async()=>{
+      if(confirm('删除「'+account.name+'」？')){
+        await api('DELETE','accounts/'+encodeURIComponent(account.id));
+        reset();
+        resetRotation();
+        await refresh();
+      }
+    });
+    rows.append(row);
+  }
+  if(accounts.some(account=>account.id===selected))rotationPicker.value=selected;
+  else resetRotation();
+}
+
+async function refresh(){
+  const bot=$('bot').value;
+  if(!bot){status('请先选择 Bot');return;}
+  const request=++latest,current=()=>request===latest&&bot===$('bot').value;
+  const accountsRequest=api('GET','accounts',undefined,bot);
+  const reportRequest=api('GET','status',undefined,bot);
+  const settingsRequest=Promise.allSettled([
+    api('GET','groups',undefined,bot),reportRequest,api('GET','operations',undefined,bot),api('GET','notices',undefined,bot)
+  ]);
+  // Results and the basic account actions remain usable if other settings fail to load.
+  void accountsRequest.then(accounts=>current()&&refreshResults(bot,current,accounts),()=>{
+    if(current())$('tasks-message').textContent='暂时无法读取改密结果，请重新加载。';
+  });
+  void reportRequest.then(report=>{
+    if(current())showPasswordReadiness(report.password_change_ready);
+  },()=>{if(current())showPasswordReadiness(undefined);});
+  try{
+    const accounts=await accountsRequest;
+    if(current())showAccounts(accounts);
+    const settled=await settingsRequest;
+    const failure=settled.find(result=>result.status==='rejected');
+    if(failure)throw failure.reason;
+    const [groups,report,operations,notices]=settled.map(result=>result.value);
+    if(!current())return;
+    $('groups').replaceChildren();for(const g of groups){let row=document.createElement('tr');cell(row,'').append(named('groups',g.group));cell(row,g.name);cell(row,(g.enabled?'开放':'未开放')+(g.auto_grant?(g.enabled?'，入群自动授权':'，入群自动授权（群未开放，不生效）'):''));let actions=cell(row,'');button(actions,g.enabled?'关闭':'开放',async()=>{await api('POST','groups',{group:g.group,enabled:!g.enabled});await refresh();});button(actions,g.auto_grant?'关闭自动授权':'开启自动授权',async()=>{await api('POST','groups',{group:g.group,auto_grant:!g.auto_grant});await refresh();});button(actions,'删除',async()=>{if(confirm('删除此群并从所有账号中移除？')){await api('DELETE','groups/'+encodeURIComponent(g.group));await refresh();}});$('groups').append(row);}
+    $('notices').replaceChildren();for(const n of notices){let p=document.createElement('p');p.append(named('groups',n.group),' | ',named('members',n.member),' | '+[n.action==='list'?'账号列表':'账号查询','次数 '+n.count,'通知 '+n.notification].join(' | '));if(n.notification!=='sent')button(p,'重试通知',async()=>{await api('POST','notices',{operation:'retry',id:n.id});await refresh();});$('notices').append(p);}
 $('acl-status').textContent=report.acl!=='available'?'授权模块不可用：'+report.acl:report.restricted_by_acl.length?'与授权管理不一致：'+report.restricted_by_acl.map(s=>{const m=s.match(/^(.*?)(（入群自动授权不一致）)?$/);return names.groups[m[1]]?gname(m[1])+(m[2]||''):s;}).join('、'):'一致';$('operations').textContent=operations.map(o=>[new Date(o.created_at*1000).toLocaleString(),o.group?'群 '+gname(o.group):'账号 '+o.account,o.status,o.policy_after?'群范围 '+(o.policy_before||[]).map(gname).join(',')+' → '+o.policy_after.map(gname).join(',')+('auto_grant_after' in o?' | 入群自动授权 '+o.auto_grant_before+' → '+o.auto_grant_after:''):'资源启用 '+o.resource_before+' → '+o.resource_after].join(' | ')).join('\n');
-status('已加载 '+groups.length+' 个群、'+accounts.length+' 个账号');}catch(e){if(current())status(e.message);}}
+
+    status('已加载 '+groups.length+' 个群、'+accounts.length+' 个账号');
+  }catch(error){if(current())status(error.message);}
+}
 $('refresh').onclick=refresh;
-function clear(){++latest;names={groups:{},members:{}};reset();resetRotation();$('group-form').reset();for(const k of ['groups','rows','notices','emergency-rows'])$(k).replaceChildren();$('acl-status').textContent=$('operations').textContent=$('emergency-status').textContent='';}
+function clear(){
+  ++latest;
+  names={groups:{},members:{}};
+  reset();
+  resetRotation();
+  closePasswordReview();
+  $('account-editor').open=false;
+  $('rotation-section').open=false;
+  $('rotation-account').replaceChildren(new Option('请选择账号',''));
+  $('group-form').reset();
+  passwordReady=undefined;
+  for(const id of ['groups','rows','notices','recent-tasks','older-tasks','emergency-preview','emergency-rows'])$(id).replaceChildren();
+  for(const id of ['acl-status','operations','password-readiness','accounts-message','tasks-message','emergency-status'])$(id).textContent='';
+  for(const id of ['task-history','emergency-details','password-help','rotation-warning']){
+    $(id).hidden=true;
+    $(id).open=false;
+  }
+}
 $('bot').onchange=()=>{clear();if($('bot').value)refresh();else status('请先选择 Bot');};
 fetch('/api/bots',{credentials:'same-origin'}).then(r=>{if(!r.ok)throw Error();return r.json();}).then(data=>{const rows=data.data?.bots||data.bots||[];if(rows.length!==1)$('bot').append(new Option(rows.length?'请选择 Bot':'未配置 Bot',''));for(const row of rows)$('bot').append(new Option((row.name||row.appid)+' ('+row.appid+')',row.appid));if(rows.length===1)refresh();else status(rows.length?'请先选择 Bot':'请先配置 Bot');}).catch(()=>status('无法读取 Bot 列表，请检查登录状态'));$('account-new').onclick=reset;
 $('group-form').onsubmit=async e=>{e.preventDefault();try{let r=await api('POST','groups',{group:$('group').value.trim(),name:$('group-name').value,enabled:$('group-enabled').checked,auto_grant:$('group-auto').checked});$('group-form').reset();await refresh();status('群已保存；授权同步：'+r.acl_sync.status);}catch(e){status(e.message);}};

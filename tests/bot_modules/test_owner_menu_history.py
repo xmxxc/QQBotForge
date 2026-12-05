@@ -67,6 +67,7 @@ async def test_historical_all_batch_confirmation_keeps_batch_identity(menu, chan
     h = menu
     await private_group(h)
     await press(h, '忍3', group='')
+    await press(h, '其他设置', group='')
     await press(h, '批量改密', group='')
     await press(h, '全部', group='')
     old = button(h, '确认')
@@ -89,6 +90,7 @@ async def test_group_close_rechecks_current_target_and_confirms(menu):
     await members(h, 0)
     await private_group(h)
     await press(h, '忍3', group='')
+    await press(h, '其他设置', group='')
     data = button(h, '关闭本群')
     await h.click(data, user='owner-a')
     assert '确认关闭' in str(h.texts())
@@ -143,6 +145,7 @@ async def test_historical_account_removed_has_explicit_fallback(menu):
     account = (await h.ninja_api())[1]['data'][0]
     await private_group(h)
     await press(h, '忍3', group='')
+    await press(h, '其他设置', group='')
     await press(h, '账号列表', group='')
     data = button(h, '改密')
     assert (await h.ninja_api('DELETE', 'accounts/' + account['id']))[0] == 200

@@ -52,7 +52,7 @@ class Confirmations:
         self.menu = menu
         self.pending = {}
 
-    async def offer(self, event, prompt, *, label, state, run, business_group=None):
+    async def offer(self, event, prompt, *, label, state, run, business_group=None, fallback='可在后台授权管理页面操作'):
         """``state`` returns a comparable snapshot; ``run`` receives the click and snapshot."""
         plugin = self.plugin
         now = plugin.clock()
@@ -86,7 +86,7 @@ class Confirmations:
         if markdown and await plugin.reply(event, prompt + '\n五分钟内有效，仅发起的主人可以确认', buttons=buttons) != 'failed':
             return  # sent or unknown: the buttons may be live, never duplicate.
         self.pending.pop(token, None)
-        await plugin.reply(event, f'按钮暂不可用，本次{label}未执行；可在后台授权管理页面操作')
+        await plugin.reply(event, f'按钮暂不可用，本次{label}未执行。{fallback}')
 
     async def click(self, event, accepted, token):
         plugin = self.plugin

@@ -97,6 +97,10 @@ class IntentCipher:
     def __repr__(self) -> str:
         return 'IntentCipher()'
 
+    @property
+    def ready(self) -> bool:
+        return self._fernet is not None
+
     def seal(self, value: Record) -> str:
         if self._fernet is None:
             raise IntentKeyUnavailableError('待用密码密钥不可用，改密未开始')
@@ -325,9 +329,10 @@ class PasswordTasks:
             if not account_row:
                 raise TaskError('账号不存在')
             digest = account_digest(account_row)
+            name = json.loads(account_row)['name']
             row = conn.execute('SELECT payload FROM ninja3_password_tasks WHERE bot=? AND account=? AND active=1', (bot, account)).fetchone()
             if row:
-                return self.public(json.loads(row[0]))
+                return {**self.public(json.loads(row[0])), 'account_name': name}
             # Repeated selection by the same actor of an unchanged account shows the same task.
             row = conn.execute(
                 'SELECT payload FROM ninja3_password_tasks WHERE bot=? AND account=? AND active=0 '
@@ -336,10 +341,10 @@ class PasswordTasks:
                 (bot, account, actor, digest),
             ).fetchone()
             if row:
-                return self.public(json.loads(row[0]))
+                return {**self.public(json.loads(row[0])), 'account_name': name}
             task = self._selection(account, actor, digest)
             self._save(conn, bot, task)
-            return self.public(task)
+            return {**self.public(task), 'account_name': name}
 
         return dict(await self.store.atomic(select))
 
