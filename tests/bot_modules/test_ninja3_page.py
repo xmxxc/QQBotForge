@@ -606,7 +606,7 @@ async def test_bot_select_waits_for_a_choice_and_clears_on_switch(ninja):
 
 
 
-@pytest.mark.parametrize('case', ['normal', 'lost_reply', 'key_unavailable', 'retry', 'unknown'])
+@pytest.mark.parametrize('case', ['normal', 'lost_reply', 'key_unavailable', 'retry', 'emergency_retry', 'unknown'])
 async def test_single_password_change_from_the_page(changing, monkeypatch, case):
     executable = chrome()
     from aiohttp import web
@@ -619,7 +619,7 @@ async def test_single_password_change_from_the_page(changing, monkeypatch, case)
 
     host = changing
     original_protocol = host.tasks.protocol
-    if case == 'retry':
+    if case in {'retry', 'emergency_retry'}:
         host.center.change_result = httpx.Response(200, json={'code': 1300})
     if case == 'unknown':
         host.center.change_result = httpx.ReadTimeout('synthetic-response-detail')
@@ -677,11 +677,15 @@ async def test_single_password_change_from_the_page(changing, monkeypatch, case)
                     await page.get_by_role('button', name='确认换密码').click()
                 assert (await confirmed.value).ok
             await host.finished()
+            if case == 'emergency_retry':
+                assert (await host.ninja_api('POST', 'emergency', {}))[0] == 200
+                await wait_emergency(host)
             await page.get_by_role('button', name='重新加载').click()
-            detail = page.locator('#recent-tasks details').first
+            results = page.locator('#emergency-preview' if case == 'emergency_retry' else '#recent-tasks')
+            detail = page.locator('#emergency-details' if case == 'emergency_retry' else '#recent-tasks details').first
             retry = detail.get_by_role('button', name='重试这次改密')
-            if case == 'retry':
-                await expect(page.get_by_text('没有改', exact=True)).to_be_visible()
+            if case in {'retry', 'emergency_retry'}:
+                await expect(results.get_by_text('没有改', exact=True)).to_be_visible()
                 await expect(retry).not_to_be_visible()
                 await detail.locator('summary').click()
                 host.center.change_result = httpx.Response(200, json={'code': 100})
@@ -692,11 +696,13 @@ async def test_single_password_change_from_the_page(changing, monkeypatch, case)
                 await host.finished()
                 await page.get_by_role('button', name='重新加载').click()
             if case == 'unknown':
-                await expect(page.get_by_text('需要确认', exact=True)).to_be_visible()
+                await expect(results.get_by_text('需要确认', exact=True)).to_be_visible()
                 await expect(retry).to_have_count(0)
             else:
-                await expect(page.get_by_text('已改好', exact=True)).to_be_visible()
-            assert host.center.changes == (2 if case == 'retry' else 1)
+                await expect(results.get_by_text('已改好', exact=True)).to_be_visible()
+            assert host.center.changes == (2 if case in {'retry', 'emergency_retry'} else 1)
+            if case == 'emergency_retry':
+                return
             task_command = detail.locator('code', has_text='忍3任务')
             await expect(task_command).not_to_be_visible()
             await detail.locator('summary').click()

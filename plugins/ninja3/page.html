@@ -343,6 +343,27 @@ function taskDescription(task){
   return ['需要确认','请重新加载查看结果。'];
 }
 
+function addRetry(parent,bot,task){
+  if(task.retry_via==='web'){
+    const retry=button(parent,'重试这次改密',async()=>{
+      if(bot!==$('bot').value||!confirm('确认重试这个账号的同一次改密？'))return;
+      retry.disabled=true;
+      try{
+        await api('POST','password-tasks/'+encodeURIComponent(task.id)+'/retry',{},bot);
+        if(bot===$('bot').value)await refresh();
+      }catch(error){
+        if(error.rejected)retry.disabled=false;
+        if(bot===$('bot').value){
+          status(error.rejected?error.message:'暂时无法确认是否已重试，请重新加载查看结果。');
+        }
+      }
+    });
+  }else if(task.retry_via==='qq'){
+    parent.append('由发起这次改密的主人在私聊重试。');
+    addCommand(parent,'忍3重试',task.id);
+  }
+}
+
 function resultRow(name,label,hint){
   const row=document.createElement('li');
   row.className='result';
@@ -371,23 +392,7 @@ function showTasks(bot,tasks,accounts,emergency){
     date.textContent='记录时间 '+new Date(task.created_at*1000).toLocaleString();
     details.append(date);
     if(command==='忍3核验')details.append('如果提示改密设置不可用，请先恢复原来使用的同一密钥和读取权限，再重载忍3插件。');
-    if(task.retry_via==='web'){
-      const retry=button(details,'重试这次改密',async()=>{
-        if(bot!==$('bot').value||!confirm('确认重试这个账号的同一次改密？'))return;
-        retry.disabled=true;
-        try{
-          await api('POST','password-tasks/'+encodeURIComponent(task.id)+'/retry',{},bot);
-          if(bot===$('bot').value)await refresh();
-        }catch(error){
-          if(bot===$('bot').value){
-            status(error.rejected?error.message:'暂时无法确认是否已重试，请重新加载查看结果。');
-          }
-        }finally{retry.disabled=false;}
-      });
-    }else if(task.retry_via==='qq'){
-      details.append('由发起这次改密的主人在私聊重试。');
-      addCommand(details,'忍3重试',task.id);
-    }
+    addRetry(details,bot,task);
     if(command)addCommand(details,command,task.id);
     addCommand(details,'忍3任务',task.id);
     (index<3?recent:history).append(row);
@@ -413,7 +418,7 @@ const verificationDescriptions={
   unavailable:['需要确认','暂时无法核验，请稍后重新加载。'],
   key_unavailable:['需要确认','待既有密钥恢复后核验。']
 };
-function showEmergency(record,tasks){
+function showEmergency(bot,record,tasks){
   const rows=$('emergency-rows'),preview=$('emergency-preview');
   rows.replaceChildren();
   preview.replaceChildren();
@@ -447,6 +452,7 @@ function showEmergency(record,tasks){
       row.append(' 请在后台恢复原来使用的同一密钥和读取权限，再重载忍3插件。');
     }
     if(command==='忍3恢复'||item.verification_status==='verified_pending_save')addCommand(row,'忍3恢复',item.task);
+    if(task)addRetry(row,bot,task);
     if(command==='忍3放弃')addCommand(row,command,item.task);
     rows.append(row);
   });
@@ -467,7 +473,7 @@ async function refreshResults(bot,current,accounts){
   if(!current())return;
   if(tasks.status==='fulfilled')showTasks(bot,tasks.value,accounts,emergency.value);
   else $('tasks-message').textContent='暂时无法读取改密结果，请重新加载。';
-  if(emergency.status==='fulfilled')showEmergency(emergency.value,tasks.value||[]);
+  if(emergency.status==='fulfilled')showEmergency(bot,emergency.value,tasks.value||[]);
   else $('emergency-status').textContent='暂时无法读取紧急改密记录，请重新加载。';
 }
 
