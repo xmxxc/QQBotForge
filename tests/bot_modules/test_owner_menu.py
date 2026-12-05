@@ -49,7 +49,7 @@ async def test_entry_and_actor_channel(menu, entry):
     await h.click(data, user='MEMBERA', group='group-a')
     assert h.texts() == ['仅主人可用']
     await h.event(entry, user='owner-a')
-    assert '主人菜单 · 选群' in str(h.texts())
+    assert '主人菜单 · 请选择群' in str(h.texts())
     assert_button_permissions(h.sender.keyboards[-1], {'type': 2})
 
 
@@ -112,7 +112,8 @@ async def test_private_rotation_entry_without_known_groups(menu, monkeypatch, ca
     assert '设置已保存' in str(await press(h, '开启查密后延时改密', group=''))
     assert (await h.ninja_api('GET', path))[1]['data']['after_query_enabled']
     await press(h, '返回', group='')
-    assert '已知 0 群' in str(await press(h, '返回', group=''))
+    assert '忍3' in str(await press(h, '返回', group=''))
+    assert '主人菜单' in str(await press(h, '返回', group=''))
 
 
 @pytest.mark.parametrize('group', ['', 'group-a'])
@@ -700,6 +701,7 @@ async def test_account_list_masked_and_updater_existing_entry(menu, monkeypatch)
     monkeypatch.setattr(h.menu(), 'updater', lambda: updater)
     await private_group(h)
     await press(h, '忍3', group='')
+    await press(h, '其他设置', group='')
     text = await press(h, '账号列表', group='')
     assert 'fake-login' not in str(text) and 'fake-ninja-secret' not in str(text)
     assert '账号A' in str(text)
@@ -863,12 +865,12 @@ async def test_emergency_menu_requires_confirmation_for_current_bot(menu, changi
     from test_ninja3_emergency import wait_emergency
 
     h = menu
-    second = await h.setup(name='另一个测试账号')
+    second = await h.setup(name='另一个测试账号', login='16600000000')
     await h.setup(bot='bot-b', group='group-b', name='另一个 Bot 的账号')
     await h.event('主人菜单', user='owner-a')
     await press(h, '忍3', group='')
     message = await press(h, '紧急换密码', group='')
-    assert '当前 Bot 的所有账号' in str(message)
+    assert '当前机器人的所有忍3账号' in str(message)
     assert (await h.ninja_api('GET', 'emergency'))[1]['data']['state'] == 'inactive'
     assert h.center.changes == 0
     await press(h, '取消', group='')
@@ -887,6 +889,63 @@ async def test_emergency_menu_requires_confirmation_for_current_bot(menu, changi
     assert h.center.changes == 2
     await h.click(data, user='owner-a')
     assert h.center.changes == 2
+
+
+@pytest.mark.parametrize('replaced_emergency', [False, True])
+async def test_emergency_results_and_confirmed_exit_stay_in_owner_private_chat(menu, changing, monkeypatch, replaced_emergency):
+    from test_ninja3_emergency import wait_emergency
+
+    h = menu
+    await h.setup(name='另一个失败账号')
+    monkeypatch.setattr(h.tasks.cipher, '_fernet', None)
+    await h.event('忍3紧急模式', user='owner-a')
+    await wait_emergency(h)
+
+    await h.say('主人菜单', user='owner-a')
+    await press(h, '忍3')
+    group_result = str(await press(h, '查看结果'))
+    assert '私聊' in group_result and '紧急模式已开启' not in group_result
+
+    await h.event('主人菜单', user='owner-a')
+    await press(h, '忍3', group='')
+    await press(h, '查看结果', group='')
+    rows = str(await press(h, '逐个查看', group=''))
+    assert '账号A' in rows and '另一个失败账号' in rows and '没有改' in rows
+    await press(h, '返回', group='')
+    await press(h, '退出紧急模式', group='')
+    token = button(h, '确认')
+    await h.click(token, user='MEMBERA')
+    assert (await h.ninja_api('GET', 'emergency'))[1]['data']['state'] == 'active'
+    await press(h, '取消', group='')
+    assert (await h.ninja_api('GET', 'emergency'))[1]['data']['state'] == 'active'
+
+    await h.event('主人菜单', user='owner-a')
+    await press(h, '忍3', group='')
+    await press(h, '查看结果', group='')
+    await press(h, '退出紧急模式', group='')
+    token = button(h, '确认')
+    previous = (await h.ninja_api('GET', 'emergency'))[1]['data']
+    if replaced_emergency:
+        mode = h.ninja().emergency
+        exit_emergency = mode.exit
+
+        async def exit_after_peer_restarts(bot, **kwargs):
+            await exit_emergency(bot)
+            await mode.enter(bot)
+            await wait_emergency(h)
+            return await exit_emergency(bot, **kwargs)
+
+        monkeypatch.setattr(mode, 'exit', exit_after_peer_restarts)
+    await h.click(token, user='owner-a')
+    messages = str(h.texts())
+    current = (await h.ninja_api('GET', 'emergency'))[1]['data']
+    if replaced_emergency:
+        assert '紧急模式已变化' in messages
+        assert current['state'] == 'active' and current['generation'] != previous['generation']
+    else:
+        assert '紧急模式已退出' in messages
+        assert current['state'] == 'exited'
+    assert not h.center.requests
 
 
 async def test_batch_all_accounts_changed_after_selection(menu, changing):
@@ -975,6 +1034,7 @@ async def test_empty_new_consumer_lists_and_button_return(menu):
     await press(h, '返回', group='')
     await press(h, '返回', group='')
     await press(h, '忍3', group='')
+    await press(h, '其他设置', group='')
     await press(h, '开放本群', group='')
     assert '主人菜单' in str(await press(h, '返回', group=''))
 

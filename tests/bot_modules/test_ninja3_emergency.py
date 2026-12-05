@@ -120,7 +120,8 @@ async def test_emergency_unknown_result_stays_paused_and_points_to_current_verif
     await host.finished()
     await host.event('忍3紧急状态', user='owner-a')
     receipt = (await private_messages(host))[-1]
-    assert '紧急换密码' in receipt and '需要确认（结果未知） 1' in receipt
+    assert '紧急换密码' in receipt
+    assert ('已改好（已核验） 1' if verified else '需要确认（请人工核对） 1') in receipt
     assert '忍3核验' not in receipt and task not in receipt
     state = (await host.ninja_api('GET', 'emergency'))[1]['data']
     assert state['accounts'][0]['status'] == 'unknown'
@@ -168,7 +169,7 @@ async def test_mixed_emergency_receipt_guides_recovery_without_exiting_or_resubm
     assert state['phase'] == 'complete'
     assert {row['account']: row['status'] for row in state['accounts']} == {host.account['id']: 'unknown', second['id']: 'not_submitted'}
     receipt = (await private_messages(host))[-1]
-    assert '没有改（尚未提交） 1' in receipt and '需要确认（结果未知） 1' in receipt
+    assert '没有改（尚未提交） 1' in receipt and '需要确认（恢复改密设置后核验） 1' in receipt
     assert '先按后台帮助恢复改密，再单独为该账号换密码' in receipt
     assert '待原有改密设置恢复后核验 1 个账号' in receipt and '查看详情' in receipt
     assert '服务端结果仍未知的账号，在结果明确前暂勿重新改密。' in receipt
@@ -224,7 +225,7 @@ async def test_general_preparation_failure_without_a_reason_keeps_a_safe_fallbac
     await host.plugins.reload('ninja3')
     await host.event('忍3紧急状态', user='owner-a')
     receipt = (await private_messages(host))[-1]
-    assert '没有改（未能开始） 1' in receipt
+    assert '需要确认（结果未能读取） 1' in receipt
     assert all(value not in receipt for value in ('synthetic-private-prepare-error', '密钥不可用', '忍3改密', '忍3核验'))
     assert await host.say('账号列表', user='MEMBERA') == []
     await host.event('忍3退出紧急模式', user='owner-a')

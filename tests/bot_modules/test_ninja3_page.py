@@ -419,6 +419,8 @@ async def test_account_form_new_edit_delete_and_rejection_in_a_real_browser(ninj
                     await asyncio.wait_for(first_saved.wait(), 5)
                     assert (await host.ninja_api('GET', rotation_path))[1]['data']['delay_minutes'] == 29
                     assert await save_rotation.is_disabled()
+                    assert await page.locator('#rotation-account').is_disabled()
+                    assert await page.input_value('#rotation-account') == a['id']
                     assert await save_rotation.text_content() == '保存中…'
                     await page.fill('#rotation-delay', '17')
                     await page.locator('#rotation-form').evaluate('form => form.requestSubmit()')
@@ -437,8 +439,7 @@ async def test_account_form_new_edit_delete_and_rejection_in_a_real_browser(ninj
             assert restored.ok and restored.request.post_data_json == {'delay_minutes': 17}
             await page.wait_for_function("() => document.getElementById('status').textContent === '自动改密设置已保存'")
             assert (await host.ninja_api('GET', rotation_path))[1]['data']['delay_minutes'] == 17
-            await page.locator('#rows tr:has-text("账号B") details:not([open]) > summary:text-is("账号设置")').click()
-            await page.click('#rows tr:has-text("账号B") button:text-is("自动改密")')
+            await page.select_option('#rotation-account', saved['账号B']['id'])
             await page.wait_for_selector('#rotation-title:has-text("账号B")', state='visible')
             assert not await page.is_checked('#rotation-cron-enabled') and not await page.is_checked('#rotation-query-enabled')
             await page.click('#rotation-close')
@@ -582,11 +583,11 @@ async def test_bot_select_waits_for_a_choice_and_clears_on_switch(ninja):
             page.on('pageerror', lambda error: errors.append(str(error)))
             await page.goto(base)
             # Several Bots: nothing is guessed or loaded until the owner picks one.
-            await page.wait_for_function("() => document.getElementById('status').textContent === '请先选择 Bot'")
+            await page.wait_for_function("() => document.getElementById('status').textContent === '请先选择机器人'")
             assert await page.input_value('#bot') == ''
             assert await page.text_content('#groups') == ''
             await page.click('#refresh')
-            await page.wait_for_function("() => document.getElementById('status').textContent === '请先选择 Bot'")
+            await page.wait_for_function("() => document.getElementById('status').textContent === '请先选择机器人'")
             await page.select_option('#bot', 'bot-a')
             await page.wait_for_function("() => document.getElementById('status').textContent === '已加载 1 个群、0 个账号'")
             assert 'group-a' in await page.text_content('#groups')
@@ -597,7 +598,7 @@ async def test_bot_select_waits_for_a_choice_and_clears_on_switch(ninja):
             await page.wait_for_function("() => document.getElementById('status').textContent === '已加载 0 个群、0 个账号'")
             assert await page.text_content('#groups') == '' and await page.input_value('#name') == ''
             await page.select_option('#bot', '')
-            await page.wait_for_function("() => document.getElementById('status').textContent === '请先选择 Bot'")
+            await page.wait_for_function("() => document.getElementById('status').textContent === '请先选择机器人'")
             await browser.close()
     finally:
         await server.close()
@@ -605,7 +606,7 @@ async def test_bot_select_waits_for_a_choice_and_clears_on_switch(ninja):
 
 
 
-@pytest.mark.parametrize('case', ['normal', 'lost_reply', 'key_unavailable'])
+@pytest.mark.parametrize('case', ['normal', 'lost_reply', 'key_unavailable', 'retry', 'unknown'])
 async def test_single_password_change_from_the_page(changing, monkeypatch, case):
     executable = chrome()
     from aiohttp import web
@@ -618,6 +619,10 @@ async def test_single_password_change_from_the_page(changing, monkeypatch, case)
 
     host = changing
     original_protocol = host.tasks.protocol
+    if case == 'retry':
+        host.center.change_result = httpx.Response(200, json={'code': 1300})
+    if case == 'unknown':
+        host.center.change_result = httpx.ReadTimeout('synthetic-response-detail')
     if case == 'key_unavailable':
         original = host.key_file.read_bytes()
         monkeypatch.setenv('NINJA3_INTENT_KEY_FILE', str(host.key_file))
@@ -673,12 +678,32 @@ async def test_single_password_change_from_the_page(changing, monkeypatch, case)
                 assert (await confirmed.value).ok
             await host.finished()
             await page.get_by_role('button', name='重新加载').click()
-            await expect(page.get_by_text('已改好', exact=True)).to_be_visible()
-            assert host.center.changes == 1
             detail = page.locator('#recent-tasks details').first
-            await expect(detail.locator('code')).not_to_be_visible()
+            retry = detail.get_by_role('button', name='重试这次改密')
+            if case == 'retry':
+                await expect(page.get_by_text('没有改', exact=True)).to_be_visible()
+                await expect(retry).not_to_be_visible()
+                await detail.locator('summary').click()
+                host.center.change_result = httpx.Response(200, json={'code': 100})
+                page.once('dialog', lambda dialog: dialog.accept())
+                async with page.expect_response(lambda response: response.url.split('?')[0].endswith('/retry')) as retried:
+                    await retry.click()
+                assert (await retried.value).ok
+                await host.finished()
+                await page.get_by_role('button', name='重新加载').click()
+            if case == 'unknown':
+                await expect(page.get_by_text('需要确认', exact=True)).to_be_visible()
+                await expect(retry).to_have_count(0)
+            else:
+                await expect(page.get_by_text('已改好', exact=True)).to_be_visible()
+            assert host.center.changes == (2 if case == 'retry' else 1)
+            task_command = detail.locator('code', has_text='忍3任务')
+            await expect(task_command).not_to_be_visible()
             await detail.locator('summary').click()
-            await expect(detail.locator('code')).to_contain_text('忍3任务')
+            await expect(task_command).to_be_visible()
+            if case == 'unknown':
+                await expect(detail.locator('code', has_text='忍3核验')).to_be_visible()
+                assert 'synthetic-response-detail' not in await detail.inner_text()
             assert await page.evaluate('document.documentElement.scrollWidth === window.innerWidth')
         finally:
             await browser.close()

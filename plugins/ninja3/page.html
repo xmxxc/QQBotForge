@@ -25,7 +25,7 @@
 </style>
 <header>
   <h1>忍者必须死3</h1>
-  <label>Bot <select id="bot"></select></label>
+  <label>机器人 <select id="bot"></select></label>
   <button id="refresh">重新加载</button>
   <p id="status" role="status"></p>
 </header>
@@ -88,7 +88,7 @@
 <script>
 const $=id=>document.getElementById(id);
 async function api(method,path,data,bot=$('bot').value){
-  if(!bot)throw Error('请先选择 Bot');
+  if(!bot)throw Error('请先选择机器人');
   const r=await fetch('/api/ext/ninja3/'+path+'?'+new URLSearchParams({bot}),{method,credentials:'same-origin',headers:{'Content-Type':'application/json'},body:data?JSON.stringify(data):undefined});
   const v=await r.json();
   if(!r.ok){
@@ -171,6 +171,7 @@ $('rotation-form').onsubmit=async event=>{
   const save=$('rotation-save');
   rotationSaving=true;
   save.disabled=true;
+  $('rotation-account').disabled=true;
   save.textContent='保存中…';
   try{
     const saved=await api('PATCH',selection.path,changes,selection.bot);
@@ -189,6 +190,7 @@ $('rotation-form').onsubmit=async event=>{
   finally{
     rotationSaving=false;
     save.disabled=false;
+    $('rotation-account').disabled=false;
     save.textContent='保存改密设置';
   }
 };
@@ -335,7 +337,8 @@ function taskDescription(task){
   if(task.state==='released'||task.state==='cancelled')return ['没有改','本次操作已结束。'];
   if(task.remote==='not_submitted'||task.remote==='rejected'){
     const reason=task.remote==='rejected'?'平台拒绝了这次操作。':task.error==='identity'?'账号身份核对没通过。':'改密请求未提交。';
-    return ['没有改',reason+'账号仍暂停。请核对资料，或在详情中放弃这次改密。','忍3放弃'];
+    const next=task.retry_via?'请核对资料，再展开详情重试或放弃这次改密。':'请核对资料，或在详情中放弃这次改密。';
+    return ['没有改',reason+'账号仍暂停。'+next,'忍3放弃'];
   }
   return ['需要确认','请重新加载查看结果。'];
 }
@@ -350,7 +353,7 @@ function resultRow(name,label,hint){
   return row;
 }
 
-function showTasks(tasks,accounts,emergency){
+function showTasks(bot,tasks,accounts,emergency){
   const recent=$('recent-tasks'),history=$('older-tasks');
   recent.replaceChildren();
   history.replaceChildren();
@@ -368,6 +371,23 @@ function showTasks(tasks,accounts,emergency){
     date.textContent='记录时间 '+new Date(task.created_at*1000).toLocaleString();
     details.append(date);
     if(command==='忍3核验')details.append('如果提示改密设置不可用，请先恢复原来使用的同一密钥和读取权限，再重载忍3插件。');
+    if(task.retry_via==='web'){
+      const retry=button(details,'重试这次改密',async()=>{
+        if(bot!==$('bot').value||!confirm('确认重试这个账号的同一次改密？'))return;
+        retry.disabled=true;
+        try{
+          await api('POST','password-tasks/'+encodeURIComponent(task.id)+'/retry',{},bot);
+          if(bot===$('bot').value)await refresh();
+        }catch(error){
+          if(bot===$('bot').value){
+            status(error.rejected?error.message:'暂时无法确认是否已重试，请重新加载查看结果。');
+          }
+        }finally{retry.disabled=false;}
+      });
+    }else if(task.retry_via==='qq'){
+      details.append('由发起这次改密的主人在私聊重试。');
+      addCommand(details,'忍3重试',task.id);
+    }
     if(command)addCommand(details,command,task.id);
     addCommand(details,'忍3任务',task.id);
     (index<3?recent:history).append(row);
@@ -379,7 +399,7 @@ const emergencyDescriptions={
   running:['正在改','稍后重新加载查看结果。'],
   success:['已改好','新密码已保存。'],
   not_submitted:['没有改','没有提交改密请求。'],
-  failed:['没有改','没有开始。'],
+  failed:['需要确认','暂时无法读取结果，先别再换密码。'],
   rejected:['没有改','平台拒绝了这次操作。'],
   unknown:['需要确认','先别再换密码。请展开详情核验。'],
   reported_success:['需要确认','新密码需要补存。请展开详情。'],
@@ -406,13 +426,13 @@ function showEmergency(record,tasks){
   $('emergency-status').textContent=(active?'成员查询已暂停。':'紧急模式已退出。')+(
     record.phase==='interrupted'?'紧急改密中断，请在主人菜单确认是否继续。':
       ['starting','running'].includes(record.phase)?'重新加载可查看最新进度。':
-        active?'处理完后，在主人私聊发送“忍3退出紧急模式”。':''
+        active?'处理完后，可在主人私聊的「查看结果」退出。':''
   );
   const current=new Map(tasks.map(task=>[task.id,task]));
   record.accounts.forEach((item,index)=>{
     const task=current.get(item.task);
     const [taskLabel,taskHint,command]=task&&task.state!=='selected'?taskDescription(task):[];
-    let [label,hint]=task?.local==='committed'?[taskLabel,taskHint]:verificationDescriptions[item.verification_status]||(
+    let [label,hint]=verificationDescriptions[item.verification_status]||(
       taskLabel?[taskLabel,taskHint]:emergencyDescriptions[item.status]||['需要确认','请重新加载查看结果。']
     );
     if(item.reason==='intent_key_unavailable')hint='当时改密不可用。恢复改密设置后，可单独为这个账号换密码。';
@@ -445,7 +465,7 @@ async function refreshResults(bot,current,accounts){
     api('GET','password-tasks',undefined,bot),api('GET','emergency',undefined,bot)
   ]);
   if(!current())return;
-  if(tasks.status==='fulfilled')showTasks(tasks.value,accounts,emergency.value);
+  if(tasks.status==='fulfilled')showTasks(bot,tasks.value,accounts,emergency.value);
   else $('tasks-message').textContent='暂时无法读取改密结果，请重新加载。';
   if(emergency.status==='fulfilled')showEmergency(emergency.value,tasks.value||[]);
   else $('emergency-status').textContent='暂时无法读取紧急改密记录，请重新加载。';
@@ -492,7 +512,7 @@ function showAccounts(accounts){
 
 async function refresh(){
   const bot=$('bot').value;
-  if(!bot){status('请先选择 Bot');return;}
+  if(!bot){status('请先选择机器人');return;}
   const request=++latest,current=()=>request===latest&&bot===$('bot').value;
   const accountsRequest=api('GET','accounts',undefined,bot);
   const reportRequest=api('GET','status',undefined,bot);
@@ -540,8 +560,8 @@ function clear(){
     $(id).open=false;
   }
 }
-$('bot').onchange=()=>{clear();if($('bot').value)refresh();else status('请先选择 Bot');};
-fetch('/api/bots',{credentials:'same-origin'}).then(r=>{if(!r.ok)throw Error();return r.json();}).then(data=>{const rows=data.data?.bots||data.bots||[];if(rows.length!==1)$('bot').append(new Option(rows.length?'请选择 Bot':'未配置 Bot',''));for(const row of rows)$('bot').append(new Option((row.name||row.appid)+' ('+row.appid+')',row.appid));if(rows.length===1)refresh();else status(rows.length?'请先选择 Bot':'请先配置 Bot');}).catch(()=>status('无法读取 Bot 列表，请检查登录状态'));$('account-new').onclick=reset;
+$('bot').onchange=()=>{clear();if($('bot').value)refresh();else status('请先选择机器人');};
+fetch('/api/bots',{credentials:'same-origin'}).then(r=>{if(!r.ok)throw Error();return r.json();}).then(data=>{const rows=data.data?.bots||data.bots||[];if(rows.length!==1)$('bot').append(new Option(rows.length?'请选择机器人':'未配置机器人',''));for(const row of rows)$('bot').append(new Option((row.name||row.appid)+' ('+row.appid+')',row.appid));if(rows.length===1)refresh();else status(rows.length?'请先选择机器人':'请先配置机器人');}).catch(()=>status('无法读取机器人列表，请检查登录状态'));$('account-new').onclick=reset;
 $('group-form').onsubmit=async e=>{e.preventDefault();try{let r=await api('POST','groups',{group:$('group').value.trim(),name:$('group-name').value,enabled:$('group-enabled').checked,auto_grant:$('group-auto').checked});$('group-form').reset();await refresh();status('群已保存；授权同步：'+r.acl_sync.status);}catch(e){status(e.message);}};
 $('account').onsubmit=async e=>{e.preventDefault();try{let data={open_groups:$('open-groups').value.split(',').map(s=>s.trim()).filter(Boolean),enabled:$('enabled').checked};for(const k of ['name','login','password','description','url'])if($(k).value||['description','url'].includes(k))data[k]=$(k).value;let id=$('id').value;let r=await api(id?'PATCH':'POST','accounts'+(id?'/'+id:''),data);reset();await refresh();status('账号已保存；授权同步：'+({not_needed:'启用状态未变，未改授权',saved:'已同步本账号',unavailable:'授权模块不可用',failed:'失败'}[r.acl_sync.status]||r.acl_sync.status));}catch(e){status(e.message);}};
 </script></html>

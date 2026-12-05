@@ -184,33 +184,48 @@ class EmergencyMode:
         await self.store.atomic(claim)
         _LIVE_RUNNERS.add((os.getpid(), self.runner_id))
 
-    async def enter(self, bot: str) -> Record:
+    @staticmethod
+    def transition_state(state):
+        return state['generation'], state['state'], state['phase']
+
+    def _check_transition(self, state, expected, allowed):
+        if allowed is not None and not allowed():
+            raise EmergencyError('主人或菜单已变化，请重新打开主人菜单')
+        if expected is not None and self.transition_state(self.public(state)) != expected:
+            raise EmergencyError('紧急模式已变化，请重新打开主人菜单')
+
+    async def enter(self, bot: str, *, expected=None, allowed=None) -> Record:
+        def enter(conn):
+            existing = self._read(conn, bot)
+            self._check_transition(existing, expected, allowed)
+            if existing and existing.get('state') in {'active', 'starting'}:
+                return existing
+            rows = conn.execute(
+                "SELECT id, json_extract(payload,'$.name') FROM extension_records WHERE bot=? AND collection='accounts' ORDER BY rowid",
+                (bot,),
+            )
+            now = self.clock()
+            state = {
+                'state': 'active',
+                'phase': 'starting',
+                'generation': uuid4().hex,
+                'accounts': [{'account': account, 'name': name or '', 'status': 'pending', 'task': None} for account, name in rows],
+                'created_at': now,
+                'updated_at': now,
+                'notification': 'not_attempted',
+                'error': '',
+                'exit_requested': False,
+                'runner': None,
+                'runner_pid': None,
+            }
+            self._save(conn, bot, state)
+            return state
+
         async with self._lock(bot):
             try:
-                existing = await self._get(bot)
-                if existing and existing.get('state') in {'active', 'starting'}:
-                    self._fail_closed.discard(bot)
-                    self._active_cache[bot] = True
-                    result = self.public(existing)
-                    self._start(bot)
-                    return result
-                rows = await self.store.project(bot, 'accounts', ('id', 'name'))
-                now = self.clock()
-                generation = uuid4().hex
-                state = {
-                    'state': 'active',
-                    'phase': 'starting',
-                    'generation': generation,
-                    'accounts': [{'account': row['id'], 'name': row.get('name', ''), 'status': 'pending', 'task': None} for row in rows],
-                    'created_at': now,
-                    'updated_at': now,
-                    'notification': 'not_attempted',
-                    'error': '',
-                    'exit_requested': False,
-                    'runner': None,
-                    'runner_pid': None,
-                }
-                await self.store.atomic(lambda conn: self._save(conn, bot, state))
+                state = await self.store.atomic(enter)
+            except EmergencyError:
+                raise
             except (sqlite3.Error, OSError, RuntimeError, ValueError) as error:
                 # A failed entry write leaves member queries denied until a later
                 # successful explicit retry proves the state is readable again.
@@ -328,12 +343,12 @@ class EmergencyMode:
                 )
             )
 
-    async def exit(self, bot: str) -> Record:
+    async def exit(self, bot: str, *, expected=None, allowed=None) -> Record:
         async with self._lock(bot):
             if bot in self.runners and not self.runners[bot].done():
                 raise EmergencyError('紧急改密仍在进行，请等待所有账号有结果后再退出')
             try:
-                result = await self.store.atomic(lambda conn: self._leave_if_idle(conn, bot))
+                result = await self.store.atomic(lambda conn: self._leave_if_idle(conn, bot, expected=expected, allowed=allowed))
             except (sqlite3.Error, OSError, RuntimeError) as error:
                 self._fail_closed.add(bot)
                 raise EmergencyError('紧急模式退出未能保存，成员查询仍暂停') from error
@@ -341,9 +356,10 @@ class EmergencyMode:
             self._active_cache[bot] = False
             return self.public(result)
 
-    def _leave_if_idle(self, conn: sqlite3.Connection, bot: str) -> Record:
+    def _leave_if_idle(self, conn: sqlite3.Connection, bot: str, *, expected=None, allowed=None) -> Record:
         """CAS-like exit: read state and child task rows under one SQLite transaction."""
         current = self._read(conn, bot)
+        self._check_transition(current, expected, allowed)
         if not current or current.get('state') in {'inactive', 'exited'}:
             return current or self.public(None)
         if current.get('phase') in {'starting', 'running'}:

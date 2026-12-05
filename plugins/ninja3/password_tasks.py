@@ -277,8 +277,15 @@ class PasswordTasks:
 
     def _view(self, bot: str, task: Record) -> Record:
         view = self.public(task)
-        if (bot, task['id']) in self.held:
+        key = (bot, task['id'])
+        if key in self.held:
             view['error'] = 'result_not_persisted'
+        elif task['state'] == 'paused' and task['active'] and task['remote'] in UNCHANGED_REMOTE:
+            actor = task['actor']
+            if actor == 'backend':
+                view['retry_via'] = 'web'
+            elif actor.startswith('qq:'):
+                view['retry_via'] = 'qq'
         return view
 
     async def list(self, bot: str) -> list[Record]:

@@ -21,7 +21,7 @@ from aiohttp import web
 
 from core.base.config import cfg
 from core.base.logger import PLUGIN, get_logger
-from core.display import display_group, display_member, format_member
+from core.display import display_group, display_member, format_group, format_member
 from core.plugin._blacklist import get_blacklist_map
 
 from . import owner_commands
@@ -451,7 +451,10 @@ class Ninja3:
         return self.password_tasks.is_paused(bot, account) or self.emergency.active(bot)
 
     async def password_receipt(self, bot, task):
-        return await self.owner_private(bot, self.password_summary(task))
+        account = task['account']
+        row = await self.store.atomic(lambda conn: self.store._account_row(conn, bot, account, fields=('name',)))
+        label = format_group(account, json.loads(row)['name']) if row else '已移除的账号'
+        return await self.owner_private(bot, f'{label} · {self.password_summary(task)}')
 
     async def password_batch_receipt(self, bot, batch):
         return await self.owner_private(bot, self.batch_summary(batch, detailed=True))
@@ -460,7 +463,16 @@ class Ninja3:
         return await self.owner_private(bot, self.emergency_summary(state))
 
     @staticmethod
-    def emergency_summary(state):
+    def emergency_item_label(item, phase):
+        verification = item.get('verification_status')
+        if verification == 'verified':
+            return '已改好（已核验）'
+        if verification == 'key_unavailable':
+            return '需要确认（恢复改密设置后核验）'
+        if verification == 'exhausted':
+            return '需要确认（请人工核对）'
+        if item.get('status') == 'pending' and phase == 'interrupted':
+            return '没有改（还没开始）'
         labels = {
             'pending': '等待处理',
             'running': '正在改',
@@ -470,18 +482,18 @@ class Ninja3:
             'unknown': '需要确认（结果未知）',
             'reported_success': '需要确认（待保存）',
             'verified_success': '需要确认（待保存）',
-            'failed': '没有改（未能开始）',
+            'failed': '需要确认（结果未能读取）',
         }
+        return labels.get(item.get('status'), '需要确认')
+
+    @staticmethod
+    def emergency_summary(state):
         items = state.get('accounts', [])
-        counts = Counter(
-            '已改好' if item.get('verification_status') == 'verified' else
-            labels.get(item.get('status'), '需要确认')
-            for item in items
-        )
+        counts = Counter(Ninja3.emergency_item_label(item, state['phase']) for item in items)
         summary = '，'.join(f'{label} {count}' for label, count in counts.items()) or '无账号'
         lines = [
             f'紧急换密码 · {summary}。',
-            '请到后台「忍者必须死3」的「最近结果」查看「紧急改密记录」。',
+            '请在主人菜单的「查看结果」逐个查看，或到后台「忍者必须死3」查看「紧急改密记录」。',
         ]
         if any(item.get('status') == 'not_submitted' and item.get('reason') == INTENT_KEY_UNAVAILABLE for item in items):
             lines.append(
@@ -525,7 +537,7 @@ class Ninja3:
             return await self.owner_private(event.appid, content)
         return await self.reply(event, content)
 
-    async def emergency_command(self, event, command=None):
+    async def emergency_command(self, event, command=None, *, expected=None, allowed=None):
         """Enter, inspect, or leave persistent emergency mode.
 
         Group invocations deliberately have no public acknowledgement.  A
@@ -539,13 +551,13 @@ class Ninja3:
         command = command or (event.content or '').strip().split(maxsplit=1)[0]
         try:
             if command == '忍3紧急模式':
-                await self.emergency.enter(bot)
+                await self.emergency.enter(bot, expected=expected, allowed=allowed)
                 message = '紧急模式已开启，成员查询已暂停。请到后台「忍者必须死3」查看结果。'
             elif command == '忍3紧急状态':
                 result = await self.emergency.status(bot)
                 message = self.emergency_summary(result)
             else:
-                result = await self.emergency.exit(bot)
+                await self.emergency.exit(bot, expected=expected, allowed=allowed)
                 message = '紧急模式已退出；未解决改密账号仍保持暂停，其他账号恢复查询。'
         except EmergencyError as error:
             message = str(error)
