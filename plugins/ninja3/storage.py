@@ -151,6 +151,10 @@ class ExtensionStore:
                     self._guard_account(conn, bot, key)
                     self._clear_rotation_window(conn, bot, key)
                 saved = dict(record)
+                if not row or any(old.get(field) != record.get(field) for field in ('enabled', 'open_groups')):
+                    saved['scope_version'] = uuid4().hex
+                elif 'scope_version' in old:
+                    saved['scope_version'] = old['scope_version']
                 if row and old.get('login') != record.get('login'):
                     saved['identity_version'] = uuid4().hex
                 elif 'identity_version' in old:
@@ -191,6 +195,7 @@ class ExtensionStore:
                 account = json.loads(payload)
                 if group in account['open_groups']:
                     account['open_groups'] = [item for item in account['open_groups'] if item != group]
+                    account['scope_version'] = uuid4().hex
                     conn.execute('UPDATE extension_records SET payload=? WHERE bot=? AND collection=? AND id=?',
                                  (json.dumps(account, ensure_ascii=False), bot, 'accounts', key))
             conn.execute('DELETE FROM extension_records WHERE bot=? AND collection=? AND id=?', (bot, 'groups', group))

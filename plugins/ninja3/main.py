@@ -4,6 +4,7 @@ from pathlib import Path
 
 from aiohttp import web
 
+from core.application import get_app
 from core.plugin import context
 from core.plugin.decorators import handler, interceptor, on_load, on_unload
 from core.plugin.web_pages import register_page, register_route, unregister_page, unregister_route
@@ -27,6 +28,11 @@ async def web_entry(request):
 register_page('ninja3', '忍者必须死3', source_name='ninja3', html_file=str(Path(__file__).with_name('page.html')))
 
 
+async def group_state_available(source):
+    if _instance is not None and _instance.active:
+        _instance.group_admin.bind(source)
+
+
 @on_load
 async def load():
     global _instance
@@ -38,6 +44,8 @@ async def load():
         _ctx.log.error(UNAVAILABLE)
         raise
     _instance = candidate
+    if app := get_app():
+        app.hook_manager.register('group_state_available', group_state_available, owner='ninja3')
     candidate.rotation.start()
 
 
@@ -46,6 +54,8 @@ async def unload():
     global _instance
     unregister_page('ninja3')
     unregister_route('*', PREFIX + '*')
+    if app := get_app():
+        app.hook_manager.unregister('group_state_available', group_state_available)
     if _instance is not None:
         await _instance.rotation.shutdown()
         await _instance.emergency.shutdown()
@@ -56,7 +66,7 @@ async def unload():
 
 
 @handler(
-    r'^(?:授权|撤销|拉黑|解除拉黑|确认在群|为什么)(?:\s.*)?$',
+    r'^(?:授权(?:管理员)?|撤销(?:管理员)?|拉黑|解除拉黑|确认在群|为什么)(?:\s.*)?$',
     name='忍者必须死3主人命令',
     priority=20,
     block=True,

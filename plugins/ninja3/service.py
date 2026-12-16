@@ -24,7 +24,7 @@ from core.base.logger import PLUGIN, get_logger
 from core.display import display_group, display_member, format_group, format_member
 from core.plugin._blacklist import get_blacklist_map
 
-from . import owner_commands
+from . import group_admin, owner_commands
 from .emergency import ACCOUNT_CHANGED, ACCOUNT_REMOVED, INTENT_KEY_UNAVAILABLE, EmergencyError, EmergencyMode
 from .password_batches import OUTCOMES, PasswordBatches
 from .password_rotation import DELIVERY_LEASE, PasswordRotation
@@ -139,6 +139,7 @@ class Ninja3:
         self.menus = {}  # Process-local references: reload invalidates every old menu.
         self.confirmations = owner_commands.Confirmations(self)  # Process-local too: reload invalidates pending buttons.
         self.owner_commands = owner_commands.OwnerCommands(self)
+        self.group_admin = group_admin.GroupAdmins(self)
         self.password_tasks = PasswordTasks(self.store, notify=self.password_receipt, on_change=self._task_changed, clock=clock)
         self.password_batches = PasswordBatches(self.store, self.password_tasks, notify=self.password_batch_receipt, clock=clock)
         self.emergency = EmergencyMode(self.store, self.password_tasks, notify=self.emergency_receipt, clock=clock)
@@ -164,9 +165,11 @@ class Ninja3:
         await self.password_tasks.initialize()
         await self.password_batches.initialize()
         await self.emergency.initialize()
+        self.group_admin.attach()
 
     def close(self):
         self.active = False
+        self.group_admin.close()
         self.rotation.stop.set()
         self.emergency.closed = True
         self.password_tasks.closed = True
@@ -279,7 +282,7 @@ class Ninja3:
 
     @staticmethod
     def public(account, *, include_sync_target=False):
-        row = {k: v for k, v in account.items() if k not in {'password', 'identity_version'}}
+        row = {k: v for k, v in account.items() if k not in {'password', 'identity_version', 'scope_version'}}
         if include_sync_target:
             row['sync_target'] = account_sync_target(account)
         return row
@@ -347,7 +350,7 @@ class Ninja3:
             raise BusinessError('忍者必须死3 未加载', 503)
         async with self.lock:
             if operation == 'list':
-                return await self.store.all(bot, 'groups')
+                return [{k: v for k, v in record.items() if k != 'scope_version'} for record in await self.store.all(bot, 'groups')]
             if operation == 'delete':
                 if not await self.store.get(bot, 'groups', key):
                     raise BusinessError('群不存在', 404)
@@ -367,11 +370,14 @@ class Ninja3:
             record['auto_grant'] = data.get('auto_grant', record['auto_grant'])
             if 'name' in data:
                 record['name'] = text(data['name'], '群备注')[:100]
-            record['enabled'] = data.get('enabled', record['enabled'])
+            enabled = data.get('enabled', record['enabled'])
+            if enabled != record['enabled'] or 'scope_version' not in record:
+                record['scope_version'] = uuid4().hex
+            record['enabled'] = enabled
             with self.writing(bot):
                 await self.store.put(bot, 'groups', group, record)
             log.info(f'[{bot}] 保存群 {group} 开放={record["enabled"]} 入群自动授权={record["auto_grant"]}')
-            return {**record, 'acl_sync': await self.sync_group(bot, group)}
+            return {**{k: v for k, v in record.items() if k != 'scope_version'}, 'acl_sync': await self.sync_group(bot, group)}
 
     # ---------- replies ----------
 
@@ -447,7 +453,10 @@ class Ninja3:
 
     async def owner_command(self, event, name):
         """``@Bot <命令> @成员`` short commands; see owner_commands."""
-        await self.owner_commands.run(event, name)
+        if name in {'授权管理员', '撤销管理员'} or name in {'授权', '撤销'} and event.is_group and not self.is_owner(event):
+            await self.group_admin.command(event, name)
+        else:
+            await self.owner_commands.run(event, name)
 
     def account_paused(self, bot, account):
         """Current durable task pause; future emergency checks must be ORed, never reset here."""
@@ -717,6 +726,38 @@ class Ninja3:
             await self.management_reply(event, '改密任务暂不可用，账号保持原有暂停状态，请查看后台')
 
     # ---------- member queries ----------
+
+    async def queryable_accounts(self, bot, group, member):
+        """Account IDs the member can actually query now, mirroring ``query``.
+
+        Function-level invoke eligibility alone is not enough: the group must be
+        open, each account must be enabled and open in this group, and a
+        per-account ``view`` decision must still pass. Returns the open, enabled,
+        unpaused account IDs the member can still read credentials for.
+        """
+        try:
+            acl = self.access()
+        except BusinessError:
+            return []
+        opened = await self.store.get(bot, 'groups', group)
+        if not opened or not opened['enabled']:
+            return []
+        invoke = await acl.evaluate(bot, CONSUMER, FUNCTION, group, member, action='invoke')
+        if not (invoke['allowed'] and invoke['reason'] == 'explicit'):
+            return []
+        paused = self.password_tasks.paused_accounts(bot)
+        if paused is None:
+            return []
+        accounts = [
+            a for a in await self.store.project(bot, 'accounts', DIRECTORY)
+            if a['enabled'] and group in (a['open_groups'] or []) and a['id'] not in paused
+        ]
+        available = []
+        for account in accounts:
+            view = await acl.evaluate(bot, CONSUMER, FUNCTION, group, member, account['id'], action='view')
+            if view['allowed'] and view['reason'] == 'explicit':
+                available.append(account['id'])
+        return available
 
     async def query(self, event, name=None, *, resource=None, page=0, menu=None):
         """``name=None`` lists the names; otherwise answers that account in this group."""
@@ -1073,6 +1114,19 @@ class Ninja3:
     async def on_interaction(self, event):
         raw = event.interaction_data or {}
         event.set_callback_code(0)  # Receipt only; business authorization is separate.
+        admin_confirm = re.fullmatch(r'n3:admin:(ok|no):([0-9a-f]{32})', event.content or '')
+        if admin_confirm:
+            if (
+                raw.get('type') in {11, 12}
+                and raw.get('scene') == ('group' if event.group_id else 'c2c')
+                and raw.get('chat_type') == (1 if event.group_id else 2)
+                and raw.get('application_id') == event.appid
+                and event.raw_user_id and event.raw_user_id == raw.get('group_member_openid' if event.group_id else 'user_openid')
+                and (not event.group_id or event.group_id == raw.get('group_openid'))
+                and not event.channel_id and not event.is_channel
+            ):
+                await self.group_admin.confirmations.click(event, admin_confirm[1] == 'ok', admin_confirm[2])
+            return
         if not (
             raw.get('type') in {11, 12}
             and raw.get('scene') == 'group'

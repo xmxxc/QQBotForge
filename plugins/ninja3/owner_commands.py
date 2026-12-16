@@ -37,22 +37,36 @@ WHY = {
 
 
 class Confirmations:
-    """【确认】【取消】 buttons for one owner request; #144 owner menus reuse them.
+    """【确认】【取消】 buttons bound to one request and its initiating actor.
 
-    A request is valid for five minutes, once, and only for the owner who started
-    it in the same Bot and group; anything else answers “已失效”. Requests live in
+    A request is valid for five minutes and usable once by an authorized initiator
+    in the same Bot and group. Other clicks answer “已失效”. Requests live in
     this process only: a restart or plugin reload invalidates every pending
     button. On 确认 the target state is read again; if it differs from the state
     the owner saw, nothing runs and the owner is asked to start over.
     """
 
-    def __init__(self, plugin, *, prefix="n3", menu=False):
+    def __init__(self, plugin, *, prefix='n3', menu=False, authorized=None):
         self.plugin = plugin
         self.prefix = prefix
         self.menu = menu
+        self.authorized = authorized or (lambda event, request: plugin.is_owner(event))
         self.pending = {}
 
-    async def offer(self, event, prompt, *, label, state, run, business_group=None, fallback='可在后台授权管理页面操作'):
+    def changed(self, label):
+        return '目标状态已变化，请重新发起' if self.menu else f'目标状态已变化，请重新发送“{label} @成员”'
+
+    def invalidate(self, predicate):
+        """Drop pending requests for which predicate(request) is true.
+
+        Owns traversal and deletion of the pending dictionary; callers describe
+        which requests to retire without reaching into its internal keys.
+        """
+        for token, request in tuple(self.pending.items()):
+            if predicate(request):
+                del self.pending[token]
+
+    async def offer(self, event, prompt, *, label, state, run, business_group=None, fallback='可在后台授权管理页面操作', initiator='发起的主人'):
         """``state`` returns a comparable snapshot; ``run`` receives the click and snapshot."""
         plugin = self.plugin
         now = plugin.clock()
@@ -60,7 +74,7 @@ class Confirmations:
         try:
             snapshot = await state()
         except TargetStateChangedError:
-            await plugin.reply(event, '目标状态已变化，请重新打开主人菜单' if self.menu else f'目标状态已变化，请重新发送“{label} @成员”')
+            await plugin.reply(event, self.changed(label))
             return
         token = uuid4().hex
         self.pending[token] = {
@@ -83,7 +97,7 @@ class Confirmations:
             ]
         ]
         markdown = cfg.get_bot_setting(event.appid, 'message.use_markdown', True)
-        if markdown and await plugin.reply(event, prompt + '\n五分钟内有效，仅发起的主人可以确认', buttons=buttons) != 'failed':
+        if markdown and await plugin.reply(event, f'{prompt}\n五分钟内有效，仅{initiator}可以确认', buttons=buttons) != 'failed':
             return  # sent or unknown: the buttons may be live, never duplicate.
         self.pending.pop(token, None)
         await plugin.reply(event, f'按钮暂不可用，本次{label}未执行；{fallback}')
@@ -99,7 +113,7 @@ class Confirmations:
             and request['bot'] == event.appid
             and request['group'] == event.group_id
             and request['owner'] == event.raw_user_id
-            and plugin.is_owner(event)
+            and self.authorized(event, request)
         ):
             # Someone else's click never consumes the owner's request.
             await plugin.reply(event, '已失效')
@@ -117,14 +131,14 @@ class Confirmations:
             if not changed:
                 await request['run'](event, request['snapshot'])
         except TargetStateChangedError:
-            await plugin.reply(event, ('目标状态已变化，请重新打开主人菜单' if self.menu else f'目标状态已变化，请重新发送“{label} @成员”'))
+            await plugin.reply(event, self.changed(label))
             return
         except (ValueError, RuntimeError, sqlite3.Error, OSError) as error:
             log.error(f'[{event.appid}] {label}确认失败: {type(error).__name__}')
             await plugin.reply(event, f'{label}未完成：授权或群状态暂不可用，请检查后台')
             return
         if changed:
-            await plugin.reply(event, ('目标状态已变化，请重新打开主人菜单' if self.menu else f'目标状态已变化，请重新发送“{label} @成员”'))
+            await plugin.reply(event, self.changed(label))
 
 
 class TargetStateChangedError(Exception):
