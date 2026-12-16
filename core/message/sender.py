@@ -11,6 +11,7 @@ from urllib.parse import quote
 from core.base.config import cfg
 from core.base.logger import FRAMEWORK, report_error_raw
 from core.base.metrics import counter
+from core.base.sensitive import sensitive_actor
 from core.display import clean_display_name, queue_member_name
 from core.message import bot_openid
 from core.message._http import (
@@ -153,6 +154,7 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
         prompt_buttons=None,
         auto_delete_time=None,
         send_check=None,
+        sensitive=False,
         **kwargs,
     ):
         """回复事件消息; send_check 见 _HttpMixin._request"""
@@ -188,7 +190,7 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
             prompt_buttons=prompt_buttons,
             **kwargs,
         )
-        return await self._reply_send(endpoint, event, payload, content, auto_delete_time, send_check=send_check)
+        return await self._reply_send(endpoint, event, payload, content, auto_delete_time, send_check=send_check, sensitive=sensitive)
 
     async def reply_stream(
         self,
@@ -261,6 +263,8 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
         min_interval=0.25,
     ):
         """QQ 单聊流式消息公共实现。"""
+        if getattr(event, 'is_sensitive', False) or sensitive_actor.get() is not None:
+            raise ValueError('敏感消息不支持流式发送')
         user_id = str(user_id or '').strip()
         if not user_id:
             raise ValueError('私聊流式消息缺少 user_openid')
@@ -357,9 +361,9 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
             self._log_push(endpoint, last_payload, full_text, last_data)
         return last_data
 
-    async def _reply_send(self, endpoint, event, payload, content, auto_delete_time, *, send_check=None):
+    async def _reply_send(self, endpoint, event, payload, content, auto_delete_time, *, send_check=None, sensitive=False):
         """回复发送公共尾部: 发送 + 成功后自动撤回 (reply/reply_ark/reply_card 共用)"""
-        success, data = await self._send_with_error_handling(endpoint, payload, event, content, send_check=send_check)
+        success, data = await self._send_with_error_handling(endpoint, payload, event, content, send_check=send_check, sensitive=sensitive)
         if success:
             self._maybe_auto_recall(event, data, auto_delete_time)
         return data
@@ -455,6 +459,8 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
         msg_type=None,
         skip_suffix=False,
         send_check=None,
+        sensitive=False,
+        sensitive_actor_id='',
         **kwargs,
     ):
         return await self._send_push(
@@ -467,6 +473,8 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
             event_id=event_id,
             skip_suffix=skip_suffix,
             send_check=send_check,
+            sensitive=sensitive,
+            sensitive_actor_id=sensitive_actor_id,
             **kwargs,
         )
 
@@ -482,6 +490,8 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
         msg_type=None,
         skip_suffix=False,
         send_check=None,
+        sensitive=False,
+        sensitive_actor_id='',
         **kwargs,
     ):
         return await self._send_push(
@@ -494,10 +504,12 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
             event_id=event_id,
             skip_suffix=skip_suffix,
             send_check=send_check,
+            sensitive=sensitive,
+            sensitive_actor_id=sensitive_actor_id,
             **kwargs,
         )
 
-    async def _send_push(self, endpoint, content, buttons, media, msg_type, *, send_check=None, **kwargs):
+    async def _send_push(self, endpoint, content, buttons, media, msg_type, *, send_check=None, sensitive=False, sensitive_actor_id='', **kwargs):
         if send_check is not None and (
             media is not None
             or msg_type in (MSG_TYPE_MEDIA, MSG_TYPE_ARK, MSG_TYPE_CARD)
@@ -513,6 +525,9 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
             skip_suffix=skip_suffix,
             **kwargs,
         )
+        if sensitive or sensitive_actor.get() is not None:
+            ok, data = await self._send_sensitive(endpoint, payload, send_check, operation='proactive', actor_id=sensitive_actor_id)
+            return ok, data, payload
         ok, data = await self._post_message(endpoint, payload, send_check)
         if ok:
             self._log_push(endpoint, payload, content, data)
@@ -531,7 +546,7 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
                 )
         return ok, data, payload
 
-    async def send_to_channel(self, channel_id, content=None, *, msg_id=None, buttons=None, send_check=None, **kwargs):
+    async def send_to_channel(self, channel_id, content=None, *, msg_id=None, buttons=None, send_check=None, sensitive=False, sensitive_actor_id='', **kwargs):
         endpoint = f'/channels/{channel_id}/messages'
         payload = {'content': content or ''}
         if msg_id:
@@ -540,6 +555,8 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
             payload['keyboard'] = build_keyboard(buttons, self._appid)
         payload.update(kwargs)
         _reject_rich_send_check(payload, send_check)
+        if sensitive or sensitive_actor.get() is not None:
+            return await self._send_sensitive(endpoint, payload, send_check, operation='proactive', actor_id=sensitive_actor_id)
         return await self._post_message(endpoint, payload, send_check)
 
     async def send_image(self, target_type, target_id, image_data, content='', *, msg_id=None):

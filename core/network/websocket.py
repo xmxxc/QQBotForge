@@ -13,7 +13,7 @@ import websockets
 
 from core.base.logger import SERVICE, get_logger
 from core.base.tasks import spawn
-from core.message.event import Event
+from core.message.event import MESSAGE_TYPES, Event
 from core.module.connection_status import ConnectionCapabilities, ConnectionStatusManager
 
 log = get_logger(SERVICE, 'WebSocket')
@@ -262,11 +262,17 @@ class WSClient:
             if self._defer_event(event):
                 continue
             try:
-                await self._on_event(event)
-            except Exception as e:
-                log.error(f'[{self._appid}] 事件回调异常: {e}')
+                await self._invoke_event_callback(event)
             finally:
                 self._event_queue.task_done()
+
+    async def _invoke_event_callback(self, event):
+        """调用事件回调并记录异常；敏感消息只记脱敏占位，不泄露正文。"""
+        try:
+            await self._on_event(event)
+        except Exception as e:
+            detail = '敏感消息处理失败' if event.is_sensitive else str(e)
+            log.error(f'[{self._appid}] 事件回调异常: {detail}')
 
     def _defer_event(self, event):
         # 等待群屏障的事件不能占满固定 worker。
@@ -450,7 +456,8 @@ class WSClient:
         except Exception as e:
             self._resume_provable = False
             self._status.publish('unknown', reason='event_dispatch_failed')
-            log.error(f'[{self._appid}] 事件处理异常: {e}')
+            detail = '消息事件处理失败' if event_type in MESSAGE_TYPES else str(e)
+            log.error(f'[{self._appid}] 事件处理异常: {detail}')
 
     def _start_interaction_task(self, coro, event):
         task = spawn(coro)
@@ -473,10 +480,7 @@ class WSClient:
         async with self._event_sem:
             if self._closed:
                 return
-            try:
-                await self._on_event(event)
-            except Exception as e:
-                log.error(f'[{self._appid}] 事件回调异常: {e}')
+            await self._invoke_event_callback(event)
 
     async def _send_op(self, op, data, label=''):
         """发送 WS 操作帧"""

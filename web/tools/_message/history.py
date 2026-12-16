@@ -7,9 +7,9 @@ import sqlite3
 from contextlib import closing
 from datetime import date, timedelta
 from pathlib import Path
-from urllib.parse import parse_qs
 
 import web.tools._message.shared as shared
+from core.message.reference import explicit_reference_ids, reference_elements, scene_reference_ids
 
 _COLS = 'id,timestamp,message_id,reference_id,user_id,group_id,content,raw_message,plugin_name,direction'
 
@@ -128,26 +128,14 @@ def compact_reference(raw):
     try:
         payload = json.loads(raw)
         data = payload.get('d') or payload
-        scene = data.get('message_scene') or {}
-        ext = scene.get('ext') or []
-        reference = ''
-        for item in ext if isinstance(ext, list) else [ext]:
-            if not isinstance(item, str):
-                continue
-            values = parse_qs(item.split('?', 1)[-1])
-            for key in ('ref_msg_idx', 'ref_msg_id', 'reference_id', 'message_reference_id'):
-                if values.get(key):
-                    reference = values[key][0]
-                    break
-            if reference:
-                break
-        elements = data.get('msg_elements') or []
+        reference = next(scene_reference_ids(data.get('message_scene')), '')
+        elements = reference_elements(data)
         element = next((e for e in elements if isinstance(e, dict) and e.get('msg_idx') == reference), None)
         element = element or (elements[0] if elements and isinstance(elements[0], dict) else {})
         if reference or element:
             author = element.get('author') or {}
             return {'id': reference or element.get('msg_idx', ''), 'author': author.get('member_nickname') or author.get('username') or author.get('id') or ('Bot' if author.get('bot') else '引用消息'), 'text': ' '.join(str(element.get('content') or '').split())}
-        ref = (payload.get('message_reference') or {}).get('message_id') or payload.get('message_reference_id') or payload.get('reference_message_id')
-        return {'id': str(ref), 'author': '', 'text': ''} if ref else None
+        ref = next(explicit_reference_ids(payload), '')
+        return {'id': ref, 'author': '', 'text': ''} if ref else None
     except (ValueError, TypeError, AttributeError):
         return None

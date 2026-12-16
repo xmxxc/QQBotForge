@@ -7,6 +7,7 @@ import re
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from core.base.config import cfg
@@ -47,6 +48,12 @@ def _scene_mask(h: dict[str, Any]) -> int:
 
 def _event_scene(event: Event) -> int:
     return (_S_GROUP if event.is_group else 0) | (_S_DIRECT if event.is_direct else 0) | (_S_CHANNEL if event.is_channel else 0)
+
+
+@dataclass(frozen=True, slots=True)
+class _PermissionBlock:
+    reason: str
+    detail: tuple[str, str] | None = None
 
 
 def _strip_leading_bot_name_at(content, bot_name):
@@ -116,6 +123,28 @@ class _DispatchMixin:
         cooldowns[key] = now + _BLACKLIST_REPLY_COOLDOWN
         return True
 
+    def _message_permission_block(self, event: Event) -> _PermissionBlock | None:
+        """消息事件的框架权限拒绝 (黑名单/维护/非@权限)；放行返回 None。
+
+        敏感分发与普通分发共用同一判断，保证拒绝语义一致；拒绝原因与黑名单匹配详情一并返回。
+        """
+        appid = event.appid or self._appid
+        _get = cfg.get_bot_setting
+        is_group_msg: bool = event.event_type == 'GROUP_MESSAGE_CREATE'
+        is_at_self: bool = getattr(event, 'is_at_self', False)
+        is_non_at: bool = is_group_msg and not is_at_self
+        bl = self._check_blacklist(event)
+        if bl:
+            return _PermissionBlock('blacklist', bl)
+        if _get(appid, 'maintenance.enabled', False) and not self._is_owner(event):
+            return _PermissionBlock('maintenance')
+        if is_non_at and not _get(appid, 'non_at_message.enabled', False):
+            gid: str = event.group_id or ''
+            whitelist: list[str] = _get(appid, 'non_at_message.group_whitelist', []) or []
+            if not (gid and gid in whitelist):
+                return _PermissionBlock('non_at')
+        return None
+
     async def dispatch(self, event: Event, sender: Any, *, explicit_only: bool = False) -> bool:
         """分发事件；explicit_only 或机器人回调设置可要求处理器显式声明 event_types。"""
         content: str = event.content or ''
@@ -175,11 +204,11 @@ class _DispatchMixin:
             )
         )
 
-        # 黑名单 (始终拦截，启用回复时按用户或群冷却)
-        bl: tuple[str, str] | None = self._check_blacklist(event)
-        if bl:
-            if not suppress_reply and _get(appid, 'blacklist.reply', True):
-                kind, reason = bl
+        # 黑名单 / 维护 / 非@权限: 与敏感分发共用的框架拒绝判断。
+        block = self._message_permission_block(event)
+        if block is not None and block.reason == 'blacklist':
+            if block.detail and not suppress_reply and _get(appid, 'blacklist.reply', True):
+                kind, reason = block.detail
                 target_id = user_id if kind == 'user' else event.group_id
                 if self._reserve_blacklist_reply(appid, kind, str(target_id)):
                     tpl: str = 'blacklist' if kind == 'user' else 'group_blacklist'
@@ -188,23 +217,16 @@ class _DispatchMixin:
             return True
 
         # 维护模式
-        if _get(appid, 'maintenance.enabled', False) and not self._is_owner(event):
+        if block is not None and block.reason == 'maintenance':
             if not suppress_reply and _get(appid, 'maintenance.reply', True):
                 spawn(event.reply(template_name='maintenance'))
             return True
 
         # 非AT群消息权限
-        non_at_ok: bool = False
-        if is_non_at:
-            if _get(appid, 'non_at_message.enabled', False):
-                non_at_ok = True
-            else:
-                gid: str = event.group_id or ''
-                wl: list[str] = _get(appid, 'non_at_message.group_whitelist', []) or []
-                non_at_ok = bool(gid and gid in wl)
-                if not non_at_ok and time.time() - _non_at_debug_ts.get(appid, 0) >= 60:
-                    _non_at_debug_ts[appid] = time.time()
-                    log.debug(f'[{appid}] 收到全量群消息但 non_at_message 未启用 (group={gid})')
+        non_at_ok: bool = bool(is_non_at and (block is None or block.reason != 'non_at'))
+        if is_non_at and not non_at_ok and time.time() - _non_at_debug_ts.get(appid, 0) >= 60:
+            _non_at_debug_ts[appid] = time.time()
+            log.debug(f'[{appid}] 收到全量群消息但 non_at_message 未启用 (group={event.group_id or ""})')
 
         # 拦截器
         for ic in self._all_interceptors:
