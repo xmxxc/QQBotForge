@@ -1,6 +1,7 @@
 """忍者必须死3 owner page: real DOM behaviour against the real plugin routes (fake data only)."""
 
 import asyncio
+import json
 import os
 import shutil
 from functools import partial
@@ -21,6 +22,7 @@ from test_owner_menu import menu as menu  # noqa: F401
 from test_owner_menu import press, rotation_accounts
 
 from plugins.ninja3.password_protocol import verify_password
+from plugins.ninja3.storage import ROTATION_COLLECTION
 
 PAGE = Path(__file__).absolute().parents[2] / 'plugins/ninja3/page.html'
 # Named form controls override these HTMLFormElement members ([LegacyOverrideBuiltIns]).
@@ -190,7 +192,164 @@ async def test_owner_can_verify_from_the_real_emergency_page_after_key_recovery(
             await browser.close()
 
 
-@pytest.mark.parametrize('first_response', ['lost', 'gateway_error', 'incomplete', 'validation_error'])
+@pytest.mark.parametrize('legacy_timezone', ['', None, 'Asia/\nTokyo'], ids=['empty', 'null', 'embedded-newline'])
+async def test_rotation_defaults_and_legacy_timezone_in_authenticated_browser(menu, monkeypatch, legacy_timezone):
+    executable = chrome()
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+    from playwright.async_api import async_playwright, expect
+
+    from core.base.config import cfg
+    from web import auth
+    from web.api import get_routes
+
+    host = menu
+    default = await host.setup()
+    legacy = await host.setup(name='账号B')
+    other = await host.setup(bot='bot-b', group='group-b', name='另一个 Bot 的账号', enabled=False)
+    race = await host.setup(name='账号C')
+    displayed_legacy = json.dumps(legacy_timezone) if legacy_timezone else ''
+    repaired_zone = 'Asia/Tokyo' if legacy_timezone else 'UTC'
+    default_id, legacy_id, other_id = (account['id'] for account in (default, legacy, other))
+    store = host.ninja().store
+    legacy_settings = {'cron_enabled': True, 'cron': '0 4 * * *', 'timezone': legacy_timezone}
+    await store.put('bot-a', ROTATION_COLLECTION, legacy_id, {'settings': legacy_settings})
+    legacy_cron = '0 4 * * 5\n,6'
+    broken = await host.setup(name='损坏计划')
+    broken_path = f'accounts/{broken["id"]}/rotation'
+    await store.put('bot-a', ROTATION_COLLECTION, broken['id'], {
+        'settings': {'cron_enabled': True, 'cron': legacy_cron},
+    })
+    other_path = f'accounts/{other_id}/rotation'
+    assert (await host.ninja_api('PATCH', other_path, {'timezone': 'Asia/Tokyo'}, bot='bot-b'))[0] == 200
+    other_before = await store.get('bot-b', ROTATION_COLLECTION, other_id)
+
+    bots = [{**bot, 'secret': 'fake-web-test-secret'} for bot in cfg.get_bot_configs()]
+    monkeypatch.setattr(cfg, 'get_bot_configs', lambda: bots)
+    app = web.Application()
+    app.add_routes(get_routes())
+    async with TestServer(app, host='127.0.0.1') as server, async_playwright() as playwright:
+        browser = await playwright.chromium.launch(executable_path=executable, headless=True)
+        try:
+            base = str(server.make_url('/'))
+            context = await browser.new_context()
+            page = await context.new_page()
+            url = str(server.make_url('/api/web-pages/ninja3'))
+            assert (await page.goto(url)).status == 401
+            await context.add_cookies([{'name': auth.SESSION_COOKIE, 'value': 'group-test', 'url': base}])
+            assert (await page.goto(url)).status == 200
+            cron, zone = page.locator('#rotation-cron'), page.locator('#rotation-timezone')
+            enabled = page.locator('#rotation-cron-enabled')
+            delay = page.locator('#rotation-delay')
+            reload = page.get_by_role('button', name='重新加载')
+
+            async def pick(account, page=page):
+                if not await page.locator('#rotation-account').is_visible():
+                    await page.locator('#rotation-section > summary').click()
+                await page.select_option('#rotation-account', account['id'])
+                await expect(page.locator('#rotation-title')).to_have_text(account['name'] + ' · 自动改密')
+                await expect(page.locator('#rotation-form')).to_be_visible()
+
+            async def save(fields, status=200):
+                async with page.expect_response(lambda r: r.request.method == 'PATCH' and '/rotation?' in r.url) as result:
+                    await page.click('#rotation-save')
+                response = await result.value
+                assert response.status == status
+                assert response.request.post_data_json == fields
+                await expect(page.locator('#rotation-save')).to_be_enabled()
+
+            await page.select_option('#bot', 'bot-a')
+            await pick(broken)
+            await expect(cron).to_have_value(json.dumps(legacy_cron))
+            await expect(page.locator('#rotation-schedule-error')).to_be_visible()
+            await delay.fill('28')
+            await save({'delay_minutes': 28})
+            assert (await host.ninja_api('GET', broken_path))[1]['data']['cron'] == legacy_cron
+            await cron.fill('0 4 * * 5,6')
+            await save({'cron': '0 4 * * 5,6'})
+            await expect(page.locator('#rotation-schedule-error')).to_be_hidden()
+            repaired = (await host.ninja_api('GET', broken_path))[1]['data']
+            assert repaired['cron'] == '0 4 * * 5,6'
+            assert repaired['delay_minutes'] == 28
+
+            await pick(race)
+            await expect(cron).to_have_value('0 3 * * 5')
+            other_tab = await context.new_page()
+            assert (await other_tab.goto(url)).status == 200
+            await other_tab.select_option('#bot', 'bot-a')
+            await pick(race, other_tab)
+            await other_tab.fill('#rotation-cron', '0 4 * * *')
+            async with other_tab.expect_response(lambda r: r.request.method == 'PATCH' and '/rotation?' in r.url) as result:
+                await other_tab.click('#rotation-save')
+            assert (await result.value).ok
+            await other_tab.close()
+            await enabled.check()
+            await save({'cron_enabled': True, 'cron': '0 3 * * 5'}, 409)
+            await expect(page.locator('#status')).to_contain_text('重新加载')
+            assert (await store.get('bot-a', ROTATION_COLLECTION, race['id']))['settings'] == {'cron': '0 4 * * *'}
+
+            await pick(default)
+            await expect(cron).to_have_value('0 3 * * 5')
+            await expect(zone).to_have_value('Asia/Shanghai')
+            await expect(enabled).not_to_be_checked()
+            assert await store.get('bot-a', ROTATION_COLLECTION, default_id) is None
+            await enabled.check()
+            await save({'cron_enabled': True, 'cron': '0 3 * * 5'})
+            await cron.fill('')
+            await save({'cron': ''}, 422)
+            await enabled.uncheck()
+            await save({'cron_enabled': False, 'cron': ''})
+            await expect(cron).to_have_value('0 3 * * 5')
+            assert (await store.get('bot-a', ROTATION_COLLECTION, default_id))['settings']['cron'] == ''
+
+            await rotation_accounts(host, group='group-a')
+            await press(host, '选择 1')
+            assert '定时改密：开启（每周五 03:00，北京时间）' in str(await press(host, '开启定时改密'))
+            await reload.click()
+            await expect(enabled).to_be_checked()
+            await expect(cron).to_have_value('0 3 * * 5')
+            assert (await store.get('bot-a', ROTATION_COLLECTION, default_id))['settings']['cron'] == '0 3 * * 5'
+
+            await pick(legacy)
+            await expect(zone).to_have_value(displayed_legacy)
+            await expect(page.locator('#rotation-schedule-error')).to_be_visible()
+            await delay.fill('27')
+            await save({'delay_minutes': 27})
+            await enabled.uncheck()
+            await save({'cron_enabled': False})
+            await enabled.check()
+            await save({'cron_enabled': True}, 422)
+            assert (await store.get('bot-a', ROTATION_COLLECTION, legacy_id))['settings'] == {
+                **legacy_settings, 'cron_enabled': False, 'delay_minutes': 27,
+            }
+
+            await page.select_option('#bot', 'bot-b')
+            await expect(page.locator('#rotation-account option', has_text='账号B')).to_have_count(0)
+            await pick(other)
+            await expect(cron).to_have_value('0 3 * * 5')
+            await expect(zone).to_have_value('Asia/Tokyo')
+            await expect(enabled).not_to_be_checked()
+            accounts = (await host.ninja_api(bot='bot-b'))[1]['data']
+            assert [(account['id'], account['enabled']) for account in accounts] == [(other_id, False)]
+            assert await store.get('bot-b', ROTATION_COLLECTION, other_id) == other_before
+            await page.select_option('#bot', 'bot-a')
+            await pick(legacy)
+            await expect(zone).to_have_value(displayed_legacy)
+            await expect(delay).to_have_value('27')
+            await expect(enabled).not_to_be_checked()
+            await zone.fill(repaired_zone)
+            await save({'timezone': repaired_zone})
+            await expect(page.locator('#rotation-schedule-error')).to_be_hidden()
+            await enabled.check()
+            await save({'cron_enabled': True})
+            assert (await store.get('bot-a', ROTATION_COLLECTION, legacy_id))['settings'] == {
+                **legacy_settings, 'timezone': repaired_zone, 'delay_minutes': 27,
+            }
+        finally:
+            await browser.close()
+
+
+@pytest.mark.parametrize('first_response', ['lost', 'lost_prefill', 'gateway_error', 'incomplete', 'validation_error'])
 async def test_rotation_save_can_retry_after_a_failed_response(menu, first_response):
     executable = chrome()
     from aiohttp import web
@@ -207,6 +366,7 @@ async def test_rotation_save_can_retry_after_a_failed_response(menu, first_respo
     await rotation_accounts(host, group='group-a')
     await press(host, '选择 1')
     validation_error = first_response == 'validation_error'
+    lost_prefill = first_response == 'lost_prefill'
     handled, release_response = asyncio.Event(), asyncio.Event()
     patches = []
 
@@ -240,7 +400,7 @@ async def test_rotation_save_can_retry_after_a_failed_response(menu, first_respo
             async def network(route):
                 if not route.request.url.startswith(base):
                     await route.abort()
-                elif first_response == 'lost' and route.request.method == 'PATCH' and not patches:
+                elif first_response in ('lost', 'lost_prefill') and route.request.method == 'PATCH' and not patches:
                     assert (await route.fetch()).ok
                     await route.abort('failed')
                 else:
@@ -255,6 +415,8 @@ async def test_rotation_save_can_retry_after_a_failed_response(menu, first_respo
             await page.click('#rows tr:has-text("账号A") button:text-is("自动改密")')
             await page.wait_for_selector('#rotation-form', state='visible')
             await page.fill('#rotation-delay', '29')
+            if lost_prefill:
+                await page.check('#rotation-cron-enabled')
             if validation_error:
                 await page.fill('#rotation-timezone', 'Invalid/Timezone')
             await page.click('#rotation-save')
@@ -270,6 +432,7 @@ async def test_rotation_save_can_retry_after_a_failed_response(menu, first_respo
             assert await page.input_value('#rotation-delay') == '17'
             messages = {
                 'lost': 'Failed to fetch',
+                'lost_prefill': '本次设置已保存，表单还有未保存的修改',
                 'gateway_error': '网关超时',
                 'incomplete': '未收到完整的改密设置',
                 'validation_error': '时区须为有效的 IANA 名称',
@@ -281,6 +444,12 @@ async def test_rotation_save_can_retry_after_a_failed_response(menu, first_respo
             assert await page.text_content('#status') == '自动改密设置已保存'
             if validation_error:
                 assert patches == [{'delay_minutes': 29, 'timezone': 'Invalid/Timezone'}, {'timezone': 'UTC'}]
+            elif lost_prefill:
+                assert patches == [
+                    {'cron_enabled': True, 'cron': '0 3 * * 5', 'delay_minutes': 29},
+                    {'delay_minutes': 17},
+                ]
+                assert await page.is_checked('#rotation-cron-enabled')
             else:
                 assert patches == [{'delay_minutes': 29}, {'delay_minutes': 17}]
             settings = (await host.ninja_api('GET', path))[1]['data']
@@ -395,6 +564,9 @@ async def test_account_form_new_edit_delete_and_rejection_in_a_real_browser(ninj
             await page.click('#rows tr:has-text("账号A") summary:text-is("账号设置")')
             await page.click('#rows tr:has-text("账号A") button:text-is("自动改密")')
             await page.wait_for_selector('#rotation-form', state='visible')
+            assert await page.input_value('#rotation-cron') == '0 3 * * 5'
+            assert await page.input_value('#rotation-timezone') == 'Asia/Shanghai'
+            assert '每周五 03:00' in await page.text_content('#rotation-cron-help')
             assert not await page.is_checked('#rotation-cron-enabled') and not await page.is_checked('#rotation-query-enabled')
             await page.check('#rotation-cron-enabled')
             await page.fill('#rotation-cron', '0 4 * * *')
@@ -444,7 +616,29 @@ async def test_account_form_new_edit_delete_and_rejection_in_a_real_browser(ninj
             assert (await host.ninja_api('GET', rotation_path))[1]['data']['delay_minutes'] == 17
             await page.select_option('#rotation-account', saved['账号B']['id'])
             await page.wait_for_selector('#rotation-title:has-text("账号B")', state='visible')
+            assert await page.input_value('#rotation-cron') == '0 3 * * 5'
             assert not await page.is_checked('#rotation-cron-enabled') and not await page.is_checked('#rotation-query-enabled')
+            await page.select_option('#rotation-account', a['id'])
+            await page.wait_for_selector('#rotation-title:has-text("账号A")', state='visible')
+            assert await page.input_value('#rotation-cron') == '0 4 * * *'
+            await page.fill('#rotation-cron', '')
+            async with page.expect_response(lambda response: '/rotation' in response.url and response.request.method == 'PATCH') as submitted:
+                await save_rotation.click()
+            assert (await submitted.value).status == 422
+            await page.wait_for_selector('#rotation-save:enabled')
+            assert (await host.ninja_api('GET', rotation_path))[1]['data']['cron'] == '0 4 * * *'
+            await page.select_option('#rotation-account', saved['账号B']['id'])
+            await page.wait_for_selector('#rotation-title:has-text("账号B")', state='visible')
+            assert await page.input_value('#rotation-cron') == '0 3 * * 5'
+            assert (await host.ninja_api('PATCH', rotation_path, {'cron_enabled': False}))[0] == 200
+            await page.select_option('#rotation-account', a['id'])
+            await page.wait_for_selector('#rotation-title:has-text("账号A")', state='visible')
+            await page.fill('#rotation-cron', '')
+            async with page.expect_response(lambda response: '/rotation' in response.url and response.request.method == 'PATCH') as submitted:
+                await save_rotation.click()
+            cleared = await submitted.value
+            assert cleared.ok and cleared.request.post_data_json == {'cron': ''}
+            await page.wait_for_function("() => document.getElementById('rotation-cron').value === '0 3 * * 5'")
             await page.click('#rotation-close')
             # 3. Editing changes only that record; the next 新增 leaves no old ID behind.
             await page.locator('#rows tr:has-text("账号B") details:not([open]) > summary:text-is("账号设置")').click()

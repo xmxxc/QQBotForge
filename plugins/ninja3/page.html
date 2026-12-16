@@ -74,15 +74,16 @@
   <details id="rotation-section">
     <summary>自动改密</summary>
     <label>选一个账号 <select id="rotation-account"><option value="">请选择账号</option></select></label>
-    <form id="rotation-form" hidden>
+    <form id="rotation-form" hidden novalidate>
   <h3 id="rotation-title"></h3>
   <label><input id="rotation-cron-enabled" type="checkbox">到点自动换密码</label>
-  <label>计划时间（五段 cron）<input id="rotation-cron" maxlength="256" placeholder="0 4 * * *"></label>
-  <label>账号时区<input id="rotation-timezone" maxlength="128" required placeholder="Asia/Shanghai"></label>
+  <label>计划时间（五段 cron）<input id="rotation-cron" maxlength="256" aria-describedby="rotation-cron-help"></label>
+  <p id="rotation-cron-help">定时改密关闭时，清空计划并保存会恢复为账号时区的每周五 03:00。</p>
+  <label>账号时区<input id="rotation-timezone" maxlength="128" placeholder="Asia/Shanghai"></label>
   <label><input id="rotation-query-enabled" type="checkbox">发出密码后，等一段时间再换</label>
   <label>延时分钟数<input id="rotation-delay" type="number" min="1" max="525600" step="1" required></label>
   <p>每次发出密码后重新计时。如果定时时间先到，会等到这段时间结束，再一起换一次。</p>
-  <p id="rotation-pending"></p><p id="rotation-warning" hidden>改密暂不可用。恢复后，开启的规则会自动运行。</p>
+  <p id="rotation-pending"></p><p id="rotation-schedule-error" role="status" hidden></p><p id="rotation-warning" hidden>改密暂不可用。恢复后，开启的规则会自动运行。</p>
   <button id="rotation-save">保存改密设置</button><button type="button" id="rotation-close">关闭</button>
 </form>
   </details>
@@ -201,10 +202,22 @@ const rotationFields=Object.entries({
   after_query_enabled:['rotation-query-enabled','checked'],
   delay_minutes:['rotation-delay','value']
 });
+function rotationFormValues(settings){
+  return Object.fromEntries(rotationFields.filter(([key])=>Object.hasOwn(settings,key)).map(([key,[,property]])=>{
+    const value=settings[key];
+    if((key==='cron'||key==='timezone')&&value!=null&&(typeof value!=='string'||/[\r\n]/.test(value))){
+      // A text input strips line breaks. Keep malformed values distinct from their repairs.
+      return [key,JSON.stringify(value)];
+    }
+    return [key,property==='value'?String(value??'').replace(/[\r\n]/g,''):Boolean(value)];
+  }));
+}
 let rotationSelection,rotationSaving=false;
 function resetRotation(){rotationSelection=null;$('rotation-form').hidden=true;}
 function showRotation(selection,data,submitted){
   selection.settings=data;
+  selection.prefill=data.cron_defaulted?encodeURIComponent(JSON.stringify([data.cron,data.timezone,true])):null;
+  const values=rotationFormValues(data);
   let edited=false;
   for(const [key,[id,property]] of rotationFields){
     const control=$(id);
@@ -212,9 +225,11 @@ function showRotation(selection,data,submitted){
       edited=true;
       continue;
     }
-    control[property]=data[key];
+    control[property]=values[key];
   }
   $('rotation-pending').textContent=data.pending_at?'密码使用窗口截至 '+new Date(data.pending_at*1000).toLocaleString()+'（本地时间）':'';
+  $('rotation-schedule-error').textContent=data.schedule_error?'请检查定时改密设置：'+data.schedule_error:'';
+  $('rotation-schedule-error').hidden=!data.schedule_error;
   $('rotation-form').hidden=false;
   return edited;
 }
@@ -238,10 +253,7 @@ async function refreshRotation(current){
     const data=await api('GET',selection.path,undefined,selection.bot);
     if(!applies())return;
     // Keep unsaved fields, including edits made while this request was in flight.
-    const baseline=Object.fromEntries(rotationFields.map(([key,[,property]])=>[
-      key,property==='value'&&Object.hasOwn(previous,key)?String(previous[key]):previous[key]
-    ]));
-    showRotation(selection,data,baseline);
+    showRotation(selection,data,rotationFormValues(previous));
   }catch{
     if(applies())$('rotation-pending').textContent='暂时无法重新读取自动改密设置。';
   }
@@ -263,22 +275,48 @@ $('rotation-form').onsubmit=async event=>{
   if(rotationSaving||!selection?.settings)return;
   const submitted=Object.fromEntries(rotationFields.map(([key,[id,property]])=>[key,$(id)[property]]));
   const data={...submitted,cron:submitted.cron.trim(),timezone:submitted.timezone.trim(),delay_minutes:$('rotation-delay').valueAsNumber};
-  const changes=Object.fromEntries(Object.entries(data).filter(([key,value])=>value!==selection.settings[key]));
+  const baseline=rotationFormValues(selection.settings);
+  const changes=Object.fromEntries(rotationFields.filter(([key])=>
+    submitted[key]!==baseline[key]
+  ).map(([key])=>[key,data[key]]));
+  const prefill=changes.cron_enabled===true&&selection.prefill;
+  if(prefill)changes.cron=data.cron;
   if(!Object.keys(changes).length){status('设置没有改动');return;}
   const save=$('rotation-save');
   rotationSaving=true;
   save.disabled=true;
   $('rotation-account').disabled=true;
   save.textContent='保存中…';
-  try{
-    const saved=await api('PATCH',selection.path,changes,selection.bot);
-    if(rotationSelection!==selection)return;
-    if(!saved||rotationFields.some(([key])=>!Object.hasOwn(saved,key)))throw Error('未收到完整的改密设置');
+  const complete=saved=>saved&&rotationFields.every(([key])=>Object.hasOwn(saved,key));
+  const showSaved=saved=>{
     const edited=showRotation(selection,saved,submitted);
     status(edited?'本次设置已保存，表单还有未保存的修改':'自动改密设置已保存');
+  };
+  try{
+    const saved=await api('PATCH',selection.path,changes,selection.bot,{
+      headers:prefill?{'X-Ninja3-Rotation-Prefill':prefill}:undefined
+    });
+    if(rotationSelection!==selection)return;
+    if(!complete(saved))throw Error('未收到完整的改密设置');
+    showSaved(saved);
   }catch(error){
     if(rotationSelection!==selection)return;
     if(!error.rejected){
+      if(prefill){
+        const saved=await api('GET',selection.path,undefined,selection.bot,{
+          signal:AbortSignal.timeout(15000)
+        }).catch(()=>null);
+        if(rotationSelection!==selection)return;
+        const expected={
+          ...changes,
+          cron:changes.cron.replace(/\s+/g,' '),
+          timezone:changes.timezone??JSON.parse(decodeURIComponent(prefill))[1]
+        };
+        if(complete(saved)&&!saved.cron_defaulted&&Object.entries(expected).every(([key,value])=>saved[key]===value)){
+          showSaved(saved);
+          return;
+        }
+      }
       // The write may have committed. Treat only the submitted fields as unknown until the next save.
       for(const key of Object.keys(changes))delete selection.settings[key];
     }
