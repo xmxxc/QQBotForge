@@ -184,6 +184,9 @@ _SCHEMAS = {
         CREATE TABLE IF NOT EXISTS groups_users {_GROUPS_USERS_DEFINITION};
         {_GROUP_MEMBERS_SQL}
         {_BOTS_SQL}
+        CREATE TABLE IF NOT EXISTS sensitive_message_refs (
+            ref TEXT PRIMARY KEY
+        ) WITHOUT ROWID;
     """,
 }
 

@@ -10,7 +10,13 @@ server:
   host: "0.0.0.0"
   port: 5200
 
-# 注: message/identity/welcome/maintenance/blacklist 已移至 bot.yaml (每个机器人可独立配置)
+# 注: message/identity/welcome/maintenance/blacklist 已移至 bot.yaml (每个机器人可独立配置)。
+# 例外: message.sensitive_inputs 是框架全局敏感输入规则，仍登记在本 settings.yaml 中，
+#      由文档「敏感消息」一节和分类器读取；不要把它写进 bot.yaml，否则保护不会生效。
+message:
+  sensitive_inputs: {}
+  # sensitive_inputs:
+  #   example.seal: "/example-seal"
 
 # Web 面板
 web:

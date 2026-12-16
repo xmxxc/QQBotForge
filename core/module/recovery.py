@@ -255,11 +255,14 @@ class RecoverySubscription:
         for task in (*self._running, *self._workers):
             task.cancel()
 
-    def _prepare(self, event, delivery_id):
+    def _matches(self, event):
+        return self.active and event.event_type in self.event_types and (self.appid is None or self.appid == str(event.appid))
+
+    def _prepare(self, event, delivery_id, *, skip_delivery=False):
         context = event.connection_context
         appid = str(event.appid)
         transport = context.transport if context else 'internal'
-        if not self.active or event.event_type not in self.event_types or (self.appid is not None and self.appid != appid):
+        if not self._matches(event):
             return None
         key = (appid, transport)
         progress = self._progress.setdefault(key, _Progress())
@@ -308,6 +311,10 @@ class RecoverySubscription:
         progress.seen[sequence] = identity
         if len(progress.seen) > 256:
             progress.seen.popitem(last=False)
+        if skip_delivery:
+            # 敏感正文被框架隔离，匹配的订阅无法收到其声明的必投事件，按自身来源失效关闭。
+            self.invalidate(appid, transport=transport, reason='sensitive_withheld')
+            return None
         if len(progress.pending) >= self.max_pending or sum(scope == key for scope in self._running.values()) >= self.max_pending:
             self.invalidate(appid, transport=transport, reason='overflow')
             return None
@@ -348,7 +355,7 @@ class RecoverySubscription:
 
     def _generic(self, event):
         delivery_id = uuid4().hex
-        delivery = self._prepare(event, delivery_id)
+        delivery = self._prepare(event, delivery_id, skip_delivery=event.is_sensitive)
         if delivery is None:
             return
         task = asyncio.create_task(self._invoke(delivery_id, delivery))
@@ -441,7 +448,7 @@ class RecoveryManager:
         prepared = event._group_lifecycle_prepared if event.event_type in GROUP_LIFECYCLE_TYPES else event._recovery_prepared
         if not prepared:
             for subscription in tuple(self._subscriptions.values()):
-                if event.event_type in subscription.event_types and (subscription.appid is None or subscription.appid == event.appid):
+                if subscription._matches(event):
                     subscription.invalidate(event.appid, reason='unobserved_dispatch')
 
     def _invalidate_dependents(self, source, appid, transport):

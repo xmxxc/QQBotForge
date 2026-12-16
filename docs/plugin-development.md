@@ -1517,6 +1517,43 @@ except Exception as error:
 
 ---
 
+## 敏感消息
+
+在全局 `settings.yaml` 登记操作标识和保留的消息前缀。下面的示例使用合成命令。
+
+```yaml
+message:
+  sensitive_inputs:
+    example.seal: "/example-seal"
+```
+
+框架使用去除 QQ @ 标签及首尾空白后的正文做区分大小写的前缀匹配。前缀本身和缺少分隔符的输入也会受到保护。前缀重叠时使用最长匹配。此规则适用于私聊、原生群 @ 和全量群消息，模块卸载或业务会话失效后仍然生效。操作标识可使用字母、数字、点、下划线和连字符，最多 64 个字符，以字母或数字开头。
+
+模块在 `setup(ctx)` 中用 `register_sensitive_input_handler` 绑定一个异步处理器。同一操作只能绑定一个处理器，模块卸载时会自动解绑。处理器是可以读取原文的受信任入口，应先校验操作者身份、权限、会话及输入格式，再继续业务操作。处理完成返回 `True`，拒绝或未完成返回 `False`，异常由框架记录为失败。框架在调用处理器前仍执行普通分发路径的黑名单、维护模式和全量群非 @ 权限判断；被拒绝的输入同样记录脱敏审计，处理器不会运行。日志和面板只收到标记与审计字段。通用插件、模块事件钩子和恢复订阅收不到该原始事件。
+
+```python
+async def setup(ctx):
+    async def handle_input(event, sender):
+        if not await can_process(event.raw_user_id, event.group_id):
+            return False
+        return await process_input(event.content)
+
+    ctx.register_sensitive_input_handler("example.seal", handle_input)
+```
+
+发送单条敏感文本或 Markdown 时可向 `sender.reply`、`send_to_group`、`send_to_user` 或 `send_to_channel` 传入 `sensitive=True`。主动发送可传 `sensitive_actor_id` 记录发起者。专用处理器通过这些接口发出的消息自动受保护。
+
+```python
+ok, response, payload = await sender.send_to_group(
+    group_id, "SYNTHETIC_EXAMPLE_216", sensitive=True,
+    sensitive_actor_id=operator_id, send_check=still_allowed,
+)
+```
+
+这些接口沿用原有返回结构和 `send_check`。载荷和返回值只供调用方在业务流程中使用。敏感回复仍经过 `before_send`。钩子收到 `sensitive=True`、端点、Bot 标识、脱敏的正文和载荷，以及包含身份和路由元信息的事件。返回 `None` 可取消发送，对文案或载荷的修改不参与投递。调用方可用 `send_check` 在 HTTP 请求前复核权限。敏感回复不向 `after_send` 或 `send_failed` 传递载荷。处理器内请勿自行记录或转发原文，或将其交给低层网络、媒体和流式接口。
+
+数据库、实时消息和历史预览显示 `[敏感消息]`。框架使用已知消息与引用 ID 保护带有正文快照的 QQ 引用。引用保护依赖平台提供的标识或快照包含已登记前缀。仅引用敏感消息的普通回复只脱敏引用快照，其自身正文仍按常规路径分发。框架在接收前加载已持久化的标识，新标识即时在内存生效并随日志后台刷写。发送中的敏感消息在确认前按正文保护可信 Bot 回显（仅限对应会话）与引用，普通用户的同文消息不受影响；成功发送后，机器人消息自身已登记的消息/引用 ID 仍整体脱敏，不会退回仅改引用快照。群内消息及 QQ 客户端的留存由平台管理。
+
 ## 10. 参考实现
 
 | 路径 | 内容 |

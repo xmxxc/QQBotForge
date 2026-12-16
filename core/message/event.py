@@ -5,6 +5,7 @@ import asyncio
 import json
 from functools import partial
 
+from core.base.sensitive import REDACTED_MESSAGE
 from core.message.parsers.base import MessageParser
 from core.message.parsers.channel import ChannelDirectMessageParser, ChannelMessageParser
 from core.message.parsers.direct import DirectMessageParser
@@ -22,6 +23,7 @@ from core.message.parsers.lifecycle import (
     GroupMsgRejectParser,
     SubscribeStatusParser,
 )
+from core.message.sensitive import ProtectedReference, SensitiveEcho, SensitiveInput
 
 # 交互回调 (op12 ACK) 默认状态码与默认等待插件超时 (秒)
 _DEFAULT_CALLBACK_CODE = 0
@@ -186,6 +188,7 @@ class Event:
 
     __slots__ = (
         '_recovery_prepared',
+        '_sensitive_classification',
         '_group_lifecycle_scope',
         '_group_lifecycle_prepared',
         '_group_lifecycle_barriers',
@@ -252,6 +255,7 @@ class Event:
 
     def __init__(self):
         self._recovery_prepared = False
+        self._sensitive_classification = None
         self._group_lifecycle_scope = None
         self._group_lifecycle_prepared = False
         self._group_lifecycle_barriers = ()
@@ -512,6 +516,14 @@ class Event:
     # ==================== 发送代理 (event.reply → sender.reply) ====================
 
     @property
+    def is_sensitive(self):
+        return isinstance(self._sensitive_classification, (SensitiveInput, SensitiveEcho))
+
+    @property
+    def has_sensitive_reference(self):
+        return self._sensitive_classification is ProtectedReference.MATCH
+
+    @property
     def sender(self):
         """底层 MessageSender 实例 (高级用法)"""
         return self._sender
@@ -531,7 +543,9 @@ class Event:
             parts.append(f'user={self.user_id[:8]}...')
         if self.group_id:
             parts.append(f'group={self.group_id[:8]}...')
-        if self.content:
+        if self.is_sensitive:
+            parts.append(REDACTED_MESSAGE)
+        elif self.content:
             preview = self.content[:30] + ('...' if len(self.content) > 30 else '')
             parts.append(f'content={preview!r}')
         return ' '.join(parts) + ')'

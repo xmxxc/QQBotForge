@@ -4,14 +4,33 @@ import contextlib
 import contextvars
 import json
 
-from core.base.logger import FRAMEWORK, report_error_raw
+from core.base.logger import FRAMEWORK, now_str, report_error_raw
+from core.base.sensitive import REDACTED_MESSAGE, protect_message, sensitive_actor, sensitive_audit
 from core.message._http import _IGNORE_ERROR_CODES, MSG_TYPE_MEDIA, _is_rate_limited, _is_send_check_blocked, _is_violation
+from core.message.event import Event
 from core.message.response import extract_message_id, extract_reference_id
 from core.message.template import tpl
 from core.module.hook import get_hook_manager as _get_hooks
 
 # 发送失败处理上下文: None=不在链路内, 否则 {'failed': bool} 记录链路内是否再失败 (切断递归)
 _failure_ctx = contextvars.ContextVar('_failure_ctx', default=None)
+
+
+def _sensitive_payload_text(payload):
+    """从发送载荷提取正文，用于在途敏感发送的正文匹配。"""
+    if not isinstance(payload, dict):
+        return ''
+    md = payload.get('markdown')
+    if isinstance(md, dict) and md.get('content'):
+        return md['content']
+    return payload.get('content') or payload.get('content_raw') or ''
+
+
+def _endpoint_target(endpoint):
+    """从发送端点提取目标会话 (kind, id)，用于可信回显匹配。"""
+    target_kind, _, target_path = endpoint.removeprefix('/v2/').strip('/').partition('/')
+    target_id = target_path.partition('/')[0]
+    return target_kind, target_id
 
 
 class _SenderLogMixin:
@@ -131,7 +150,102 @@ class _SenderLogMixin:
                     },
                 )
 
-    async def _send_with_error_handling(self, endpoint, payload, event, content=None, *, media_label='', send_check=None):
+    async def _send_sensitive(self, endpoint, payload, send_check, *, operation, actor_id='', event=None):
+        actor_id = actor_id or (getattr(event, 'user_id', '') or '') or sensitive_actor.get() or self._appid
+        # 发送前登记在途正文，确认前的回显/引用同样受保护。
+        pending_text = _sensitive_payload_text(payload)
+        target = _endpoint_target(endpoint)
+        if self._log_service is not None and pending_text:
+            self._log_service.remember_sensitive_send(pending_text, target)
+        try:
+            # 仍使用原 HTTP 发送、重试与发送前检查。通用 hook 和错误模板无法看到敏感载荷。
+            try:
+                with protect_message(str(actor_id)):
+                    success, data = await self._post_message(endpoint, payload, send_check)
+            except Exception:
+                self._record_sensitive_send(endpoint, operation, actor_id, 'failure', event=event)
+            else:
+                status = 'success' if success else 'blocked' if _is_send_check_blocked(data) else 'failure'
+                self._record_sensitive_send(endpoint, operation, actor_id, status, data, event)
+                return success, data
+            raise RuntimeError('敏感消息发送异常')
+        finally:
+            if self._log_service is not None and pending_text:
+                self._log_service.forget_sensitive_send(pending_text, target)
+
+    def _record_sensitive_send(self, endpoint, operation, actor_id, status, data=None, event=None):
+        target_kind, target_id = _endpoint_target(endpoint)
+        context = sensitive_audit(operation, status, actor_id=actor_id, target_type=target_kind, target_id=target_id)
+        if status == 'success':
+            msg_id = extract_message_id(data)
+            ref_id = extract_reference_id(data)
+            if self._log_service:
+                self._log_service.remember_sensitive_references(msg_id, ref_id)
+            # 复用既有发送日志路径，仅提供脱敏正文、空原始报文与审计元数据。
+            self._emit_log(
+                REDACTED_MESSAGE,
+                getattr(event, 'user_id', '') or (target_id if target_kind == 'users' else ''),
+                target_id if target_kind == 'groups' else '',
+                '',
+                'reply' if operation == 'reply' else 'proactive',
+                getattr(event, '_reply_plugin_name', '') or 'framework',
+                message_id=msg_id,
+                reference_id=ref_id,
+                context=context,
+            )
+            return
+        if status == 'blocked':
+            # send_check 拦截不是错误：审计走 framework 非错误路径，不进错误库与实时错误推送。
+            kind = 'framework'
+            row = {'timestamp': now_str(), 'content': json.dumps(context, ensure_ascii=False), 'level': 'INFO'}
+        else:
+            # 失败记录进错误日志，避免被算成已投递消息。
+            kind = 'error'
+            row = {
+                'timestamp': now_str(), 'appid': self._appid, 'module_type': FRAMEWORK,
+                'module_name': '消息发送', 'source': '消息发送', 'content': REDACTED_MESSAGE,
+                'traceback': '', 'context': context,
+            }
+        if self._log_service:
+            with contextlib.suppress(Exception):
+                self._log_service.add_sync(kind, row)
+        if self._web_log_cb:
+            with contextlib.suppress(Exception):
+                self._web_log_cb(kind, {'appid': self._appid, 'bot_name': self._bot_name, 'bot_qq': self._bot_qq, **row})
+
+    async def _allow_sensitive_reply(self, endpoint, payload, event):
+        hooks = _get_hooks()
+        if not hooks.has('before_send'):
+            return True
+        # 仅传递路由与权限元信息，避免事件正文、引用、原始报文和载荷透传。
+        safe_event = Event()
+        for field in (
+            'appid', 'event_id', 'event_type', 'message_id', 'user_id', 'raw_user_id',
+            'group_id', 'guild_id', 'channel_id', 'is_group', 'is_direct', 'is_channel',
+            'is_bot', 'member_role', 'bot_member_role', 'is_at_self',
+        ):
+            setattr(safe_event, field, getattr(event, field, getattr(safe_event, field)))
+        safe_event.content = safe_event.raw_content = REDACTED_MESSAGE
+        msg_type = payload.get('msg_type')
+        return await hooks.pipeline('before_send', {
+            'endpoint': endpoint,
+            'payload': {'msg_type': msg_type if type(msg_type) is int else None, 'content': REDACTED_MESSAGE},
+            'event': safe_event,
+            'content': REDACTED_MESSAGE,
+            'appid': self._appid,
+            'sensitive': True,
+        }) is not None
+
+    async def _send_with_error_handling(self, endpoint, payload, event, content=None, *, media_label='', send_check=None, sensitive=False):
+        if sensitive or getattr(event, 'is_sensitive', False) or sensitive_actor.get() is not None:
+            if not await self._allow_sensitive_reply(endpoint, payload, event):
+                actor_id = getattr(event, 'user_id', '') or sensitive_actor.get() or self._appid
+                self._record_sensitive_send(endpoint, 'reply', actor_id, 'blocked', event=event)
+                return False, None
+            success, data = await self._send_sensitive(endpoint, payload, send_check, operation='reply', event=event)
+            if not success and isinstance(data, dict) and data.get('code') in _IGNORE_ERROR_CODES:
+                return False, None
+            return success, data
         # before_send hook (管道模式, 可修改/拦截)
         hooks = _get_hooks()
         if hooks.has('before_send'):

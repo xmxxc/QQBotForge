@@ -2,8 +2,11 @@
 
 import asyncio
 from collections import defaultdict
+from inspect import iscoroutinefunction
 
 from core.base.logger import FRAMEWORK, get_logger
+from core.base.sensitive import protect_message
+from core.message.sensitive import valid_operation
 from core.module.connection_status import ConnectionStatusManager
 from core.module.group_lifecycle import GroupLifecycleManager
 from core.module.recovery import RecoveryManager
@@ -23,7 +26,7 @@ def _make_callback(cb, args, kwargs):
 class HookManager:
     """通用 Hook 管理器 (全局单例, 任意字符串作为 hook 名称)"""
 
-    __slots__ = ('_hooks', '_sorted', 'group_lifecycle', 'connection_status', 'recovery')
+    __slots__ = ('_hooks', '_sorted', 'group_lifecycle', 'connection_status', 'recovery', '_sensitive_handlers')
 
     def __init__(self):
         self.group_lifecycle = GroupLifecycleManager()
@@ -32,6 +35,29 @@ class HookManager:
         # {name: [(pri, owner, cb, is_coro, token)]}; owner 仅用于展示/日志，token 标识注册它的模块实例
         self._hooks = defaultdict(list)
         self._sorted = {}
+        self._sensitive_handlers = {}
+
+    def register_sensitive_input_handler(self, operation, callback, *, _token):
+        if not valid_operation(operation) or not iscoroutinefunction(callback):
+            raise ValueError('敏感输入处理需要有效的操作标识和异步回调')
+        if operation in self._sensitive_handlers:
+            raise ValueError('敏感输入操作已有处理器')
+        self._sensitive_handlers[operation] = (callback, _token)
+
+    def _unregister_sensitive_handlers(self, token):
+        for operation, (_, owner) in tuple(self._sensitive_handlers.items()):
+            if owner is token:
+                del self._sensitive_handlers[operation]
+
+    async def dispatch_sensitive_input(self, operation, event, sender):
+        entry = self._sensitive_handlers.get(operation)
+        if entry is None:
+            return 'unavailable'
+        try:
+            with protect_message(str(event.user_id or '')):
+                return 'success' if await entry[0](event, sender) is True else 'rejected'
+        except Exception:
+            return 'failure'
 
     def register(self, hook_name, callback, *, owner='unknown', priority=100, _token=None):
         """注册 hook 回调 (priority 越小越先执行)"""
@@ -114,6 +140,7 @@ class HookManager:
 
     def clear(self):
         self._hooks.clear()
+        self._sensitive_handlers.clear()
         self._sorted.clear()
 
 

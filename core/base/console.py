@@ -6,6 +6,8 @@ import sys
 import threading
 from datetime import datetime
 
+from core.base.sensitive import REDACTED_MESSAGE, sensitive_actor
+
 MAX_LINES = 500
 
 _ANSI_RE = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
@@ -28,11 +30,14 @@ class _Tee:
         self._buf = ''
 
     def write(self, s):
+        length = len(s)
+        if sensitive_actor.get() is not None and s.strip():
+            s = REDACTED_MESSAGE + '\n'
         with contextlib.suppress(Exception):
             self._raw.write(s)
         with contextlib.suppress(Exception):
             self._capture(s)
-        return len(s)
+        return length
 
     def _capture(self, s):
         if not isinstance(s, str):
