@@ -6,6 +6,7 @@ import re
 import sqlite3
 from contextlib import suppress
 from datetime import datetime
+from urllib.parse import unquote
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -17,19 +18,60 @@ from .password_tasks import TaskError, account_digest
 from .storage import ROTATION_COLLECTION, ExtensionStore
 
 log = get_logger(PLUGIN, '忍者必须死3')
-DEFAULTS = {'cron_enabled': False, 'cron': '', 'timezone': 'Asia/Shanghai', 'after_query_enabled': False, 'delay_minutes': 10}
+DEFAULT_CRON = '0 3 * * 5'
+DEFAULT_TIMEZONE = 'Asia/Shanghai'
+DEFAULTS = {'cron_enabled': False, 'cron': '', 'timezone': DEFAULT_TIMEZONE, 'after_query_enabled': False, 'delay_minutes': 10}
 SWITCHES = ('cron_enabled', 'after_query_enabled')
+SCHEDULE_FIELDS = ('cron_enabled', 'cron', 'timezone')
 POLL_SECONDS = 5
 DELIVERY_LEASE = 600
 CRON_FIELD = re.compile(r'(?:[0-9*/,-]|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|mon|tue|wed|thu|fri|sat|sun)+', re.I | re.ASCII)
 
 
 class CronRequiredError(TaskError):
-    """The account needs a valid schedule before enabling timed rotation."""
+    """The account needs a valid schedule and timezone for timed rotation."""
+
+
+class PrefillConflictError(TaskError):
+    status = 409
 
 
 def valid_cron(fields):
     return len(fields) == 5 and all(CRON_FIELD.fullmatch(field) for field in fields) and croniter.is_valid(' '.join(fields))
+
+
+def missing_cron(expression):
+    return expression is None or isinstance(expression, str) and not expression.strip()
+
+
+def rotation_timezone(zone):
+    if isinstance(zone, str) and 1 <= len(zone) <= 128:
+        with suppress(ZoneInfoNotFoundError, ValueError):
+            return ZoneInfo(zone)
+    return None
+
+
+def rotation_settings(saved):
+    """Resolve display defaults while preserving an explicitly stored invalid timezone."""
+    settings = {**DEFAULTS, **saved}
+    if missing_cron(settings['cron']):
+        if settings['cron_enabled']:
+            settings['cron'] = ''
+        else:
+            settings.update(cron=DEFAULT_CRON, cron_defaulted=True)
+    return settings
+
+
+def valid_schedule_cron(expression):
+    return isinstance(expression, str) and len(expression) <= 256 and valid_cron(expression.split())
+
+
+def schedule_error(settings):
+    if not valid_schedule_cron(settings['cron']):
+        return '请填写有效的五段 cron'
+    if rotation_timezone(settings['timezone']) is None:
+        return '时区须为有效的 IANA 名称，例如 Asia/Shanghai'
+    return None
 
 
 def settings_patch(data):
@@ -48,14 +90,8 @@ def settings_patch(data):
         if fields and not valid_cron(fields):
             raise TaskError('cron 须为有效的五段时间表达式')
         data = {**data, 'cron': ' '.join(fields)}
-    if 'timezone' in data:
-        zone = data['timezone']
-        if not isinstance(zone, str) or not 1 <= len(zone) <= 128:
-            raise TaskError('时区须为有效的 IANA 名称，例如 Asia/Shanghai')
-        try:
-            ZoneInfo(zone)
-        except (ZoneInfoNotFoundError, ValueError):
-            raise TaskError('时区须为有效的 IANA 名称，例如 Asia/Shanghai') from None
+    if 'timezone' in data and rotation_timezone(data['timezone']) is None:
+        raise TaskError('时区须为有效的 IANA 名称，例如 Asia/Shanghai')
     return data
 
 
@@ -89,21 +125,22 @@ class PasswordRotation:
     def _update_settings(self, state, changes):
         old = state['settings']
         new = {**old, **changes}
-        if new['cron_enabled'] and (
-            not new['cron'] or (changes.get('cron_enabled') is True and not valid_cron(new['cron'].split()))
+        if (
+            new.get('cron_enabled') and any(field in changes for field in SCHEDULE_FIELDS)
+            and (error := schedule_error(rotation_settings(new)))
         ):
-            raise CronRequiredError('开启定时改密前请填写五段 cron')
-        if any(new[field] != old[field] for field in ('cron_enabled', 'cron', 'timezone')):
+            raise CronRequiredError(error)
+        if any(new.get(field) != old.get(field) for field in SCHEDULE_FIELDS):
             state['cron_since'] = self.clock()
             state.pop('deferred_cron', None)
-        if not new['after_query_enabled']:
+        if changes.get('after_query_enabled') is False and old.get('after_query_enabled'):
             if state.pop('pending', None) and 'deferred_cron' in state:
                 state['deferred_cron'] = self.clock()
             for flight in state.get('inflight', {}).values():
                 flight['after_query'] = False
         state['settings'] = new
 
-    async def settings(self, bot, account, changes=None):
+    async def settings(self, bot, account, changes=None, *, prefill=None):
         if changes is not None:
             changes = settings_patch(changes)
 
@@ -112,12 +149,27 @@ class PasswordRotation:
             if not row:
                 return None
             record = json.loads(row)
-            state = self._read(conn, bot, account) or {'settings': dict(DEFAULTS)}
+            state = self._read(conn, bot, account) or {'settings': {}}
+            if prefill is not None:
+                current = rotation_settings(state['settings'])
+                try:
+                    displayed = json.loads(unquote(prefill))
+                except (json.JSONDecodeError, RecursionError):
+                    displayed = None
+                if (
+                    changes is None or changes.get('cron_enabled') is not True or 'cron' not in changes
+                    or not current.get('cron_defaulted')
+                    or displayed != [current['cron'], current['timezone'], True]
+                ):
+                    raise PrefillConflictError('定时改密设置已变化，请重新加载后再保存')
             if changes is not None:
                 self._update_settings(state, changes)
                 self._write(conn, bot, account, state)
             pending = self._pending(state, record)
-            return {**state['settings'], 'pending_at': pending['at'] if pending else None}
+            settings = rotation_settings(state['settings'])
+            if error := schedule_error(settings):
+                settings['schedule_error'] = error
+            return {**settings, 'pending_at': pending['at'] if pending else None}
 
         return await self.store.atomic(read_or_update)
 
@@ -134,28 +186,37 @@ class PasswordRotation:
             if not row:
                 return None
             record = json.loads(row)
-            # The original account ID is unique. A login replacement advances its identity version.
-            digest = account_digest(record['identity_version'] or account)
-            if change is not None and digest != expect_digest:
+            state = self._read(conn, bot, account) or {'settings': {}}
+
+            def card_digest(settings):
+                return account_digest(json.dumps((bot, account, record['identity_version'], settings['cron'], settings['timezone'])))
+
+            # A login replacement advances the identity version. The digest also binds
+            # the plan shown on the card while allowing unrelated settings to change.
+            settings = rotation_settings(state['settings'])
+            if not allowed() or (change is not None and card_digest(settings) != expect_digest):
                 return None
-            state = self._read(conn, bot, account) or {'settings': dict(DEFAULTS)}
             write = change is not None and record['enabled']
             if write:
-                self._update_settings(state, changes)
+                confirmed = changes
+                if changes.get('cron_enabled') is True and settings.get('cron_defaulted'):
+                    confirmed = {**changes, 'cron': settings['cron']}
+                self._update_settings(state, confirmed)
             # Owner configuration is published separately from SQLite. This final check
             # authorizes the in-flight transaction immediately before its synchronous write.
             if not allowed():
                 return None
             if write:
                 self._write(conn, bot, account, state)
-            return record['name'], bool(record['enabled']), {field: state['settings'][field] for field in SWITCHES}, digest
+            settings = rotation_settings(state['settings'])
+            return record['name'], bool(record['enabled']), settings, card_digest(settings)
 
         return await self.store.atomic(read_or_update)
 
     @staticmethod
     def _pending(state, record):
         pending = state.get('pending')
-        if pending and state['settings']['after_query_enabled'] and pending['digest'] == credential_digest(record):
+        if pending and state['settings'].get('after_query_enabled') and pending['digest'] == credential_digest(record):
             return pending
         return None
 
@@ -177,7 +238,7 @@ class PasswordRotation:
                 return None
             now = self.clock()
             flights = self._flights(state, now)
-            flights[token] = {'expires_at': now + DELIVERY_LEASE, 'digest': digest, 'after_query': state['settings']['after_query_enabled']}
+            flights[token] = {'expires_at': now + DELIVERY_LEASE, 'digest': digest, 'after_query': state['settings'].get('after_query_enabled', False)}
             state['inflight'] = flights
             self._write(conn, bot, account, state)
             return token
@@ -186,7 +247,7 @@ class PasswordRotation:
 
     @staticmethod
     def _tracks_delivery(state):
-        return state is not None and (state['settings']['cron_enabled'] or state['settings']['after_query_enabled'])
+        return state is not None and any(state['settings'].get(field) for field in SWITCHES)
 
     @staticmethod
     def _flights(state, now):
@@ -206,7 +267,7 @@ class PasswordRotation:
                 return
             pending = state.get('pending')
             if sent_at is not None and flight['after_query'] and (not pending or sent_at >= pending['sent_at']):
-                deadline = sent_at + 60 * state['settings']['delay_minutes']
+                deadline = sent_at + 60 * state['settings'].get('delay_minutes', DEFAULTS['delay_minutes'])
                 state['pending'] = {'digest': flight['digest'], 'sent_at': sent_at, 'at': deadline}
                 if 'deferred_cron' in state:
                     state['deferred_cron'] = deadline
@@ -232,17 +293,29 @@ class PasswordRotation:
                 store.close()
         self.receipts.pop(key, None)
 
-    def _cron_slot(self, state, now):
-        settings = state['settings']
+    def _due_cron(self, state, now):
+        """Return the newly matched slot and whether a valid cron trigger is due."""
+        if not state['settings'].get('cron_enabled'):
+            return None, False
         slot = int(now // 60) * 60
-        if not settings['cron_enabled'] or slot < max(self.started_at, state.get('cron_since', 0)) or slot <= state.get('last_cron', -1):
-            return None
+        current = slot >= max(self.started_at, state.get('cron_since', 0)) and slot > state.get('last_cron', -1)
+        deferred = state.get('deferred_cron', float('inf')) <= now
+        if not (current or deferred):
+            return None, False
+        settings = rotation_settings(state['settings'])
+        zone = rotation_timezone(settings['timezone'])
+        if zone is None or not valid_schedule_cron(settings['cron']):
+            return None, False
+        if not current:
+            return None, deferred
         # Match the local wall-clock minute, but deduplicate using the absolute instant.
-        local = datetime.fromtimestamp(slot, ZoneInfo(settings['timezone'])).replace(tzinfo=None)
+        local = datetime.fromtimestamp(slot, zone).replace(tzinfo=None)
         try:
-            return slot if croniter.match(settings['cron'], local, precision_in_seconds=1) else None
+            if croniter.match(settings['cron'], local, precision_in_seconds=1):
+                return slot, True
         except CroniterBadDateError:
-            return None
+            pass
+        return None, deferred
 
     def _consume(self, conn, bot, record):
         account = record['id']
@@ -250,14 +323,13 @@ class PasswordRotation:
         if not state or not record['enabled'] or self.stop.is_set() or not self.available(bot):
             return None
         now = self.clock()
-        slot = self._cron_slot(state, now)
+        slot, cron_due = self._due_cron(state, now)
         pending = self._pending(state, record)
         inflight = self._flights(state, now)
         waiting = pending is not None and pending['at'] > now
         if slot is not None:
             state['last_cron'] = slot
             state['deferred_cron'] = pending['at'] if waiting else now
-        cron_due = state.get('deferred_cron', float('inf')) <= now
         ready = pending is not None and not waiting
         trigger = None
         if not inflight and not waiting and (ready or cron_due):
@@ -280,8 +352,8 @@ class PasswordRotation:
                         await self._record_delivery(bot, account, token)
                 now = self.clock()
                 pending = state.get('pending')
-                cron_due = state.get('deferred_cron', float('inf')) <= now
-                if self._cron_slot(state, now) is None and not (cron_due or pending and pending['at'] <= now):
+                _, cron_due = self._due_cron(state, now)
+                if not (cron_due or pending and pending['at'] <= now):
                     continue
                 if self.available(bot):
                     await self.tasks.start_automatic(bot, account, lambda conn, record, bot=bot: self._consume(conn, bot, record))

@@ -905,7 +905,7 @@ class OwnerMenu:
         await self.show(event, group, '\n'.join(lines), rows+[nav], tips=ROTATION_TIPS if kind == 'rotation_accounts' else None)
 
     async def rotation_account(self, event, group, action, session):
-        from plugins.ninja3.password_rotation import CronRequiredError
+        from plugins.ninja3.password_rotation import DEFAULT_CRON, DEFAULT_TIMEZONE, CronRequiredError, schedule_error
 
         kind, account, page, *change = action
         bot = event.appid
@@ -917,29 +917,38 @@ class OwnerMenu:
         def allowed():
             return self.ninja(bot) is ninja and self.valid(event, session)
 
-        notice = ''
+        notice = error = ''
         try:
             result = await ninja.rotation.switches(bot, account, change if kind == 'rotation_set' else None, allowed=allowed)
             if kind == 'rotation_set':
                 notice = '设置已保存'
-        except CronRequiredError:
-            notice = '请先到后台填写有效的五段 cron'
+        except CronRequiredError as rejection:
+            error = str(rejection)
             result = await ninja.rotation.switches(bot, account, allowed=allowed)
         if result is None or not allowed():
-            await self.unavailable(event, '账号不存在或菜单状态已变化', tips=ROTATION_TIPS)
+            await self.unavailable(event, '账号不存在或菜单状态已变化，请重新选择账号', tips=ROTATION_TIPS)
             return
-        name, enabled, switches, digest = result
+        name, enabled, settings, digest = result
+        cron = settings['cron']
+        timezone = settings['timezone']
+        zone_name = '北京时间' if timezone == DEFAULT_TIMEZONE else (timezone or '未填写时区')
+        plan = '每周五 03:00' if cron == DEFAULT_CRON else (cron or '未填写计划')
         lines = [format_group(account, name)]
         rows = []
         for field, label in ROTATION_LABELS.items():
-            value = switches[field]
-            lines.append(f'{label}：{"开启" if value else "关闭"}')
+            value = settings[field]
+            state = '开启' if value else '关闭'
+            if field == 'cron_enabled':
+                state += f'（{plan}，{zone_name}）'
+            lines.append(f'{label}：{state}')
             if enabled:
                 rows.append([(('关闭' if value else '开启') + label, ('rotation_set', account, page, field, not value, digest))])
         if not enabled:
             lines.append('账号已停用，请先到后台启用')
         elif notice:
             lines.append(notice)
+        if error := error or schedule_error(settings):
+            lines.append(f'请到后台检查定时改密设置：{error}')
         if enabled and not ninja.password_change_ready(bot):
             lines.append('改密暂不可用。恢复后，开启的规则会自动运行。')
         rows.append([('返回', ('rotation_accounts', page))])

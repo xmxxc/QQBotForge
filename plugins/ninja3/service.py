@@ -1780,7 +1780,8 @@ class Ninja3:
                         raise BusinessError('自动改密设置须为对象')
                 else:
                     raise BusinessError('方法不适用', 405)
-                result = await self.rotation.settings(bot, parts[1], changes)
+                prefill = request.headers.get('X-Ninja3-Rotation-Prefill') if changes is not None else None
+                result = await self.rotation.settings(bot, parts[1], changes, prefill=prefill)
                 if result is None:
                     raise BusinessError('账号不存在', 404)
                 return web.json_response({'success': True, 'data': result})
