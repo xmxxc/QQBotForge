@@ -148,7 +148,7 @@ class PasswordSync:
                     account_id = plan.targets[0].id
                 targets = tuple(
                     (key, label, version, bool(groups - {group} if group else groups))
-                    for key, label, enabled, version, groups in await self.plugin.store.sync_targets(bot)
+                    for key, label, enabled, version, groups in await self.plugin.store._sync_targets(bot)
                     if not group or (enabled and group in groups)
                 )
                 if account_id is not None or name is not None:
@@ -215,7 +215,7 @@ class PasswordSync:
             await self.plugin.store.atomic(lambda conn: session.guard(conn, event))
         if not any(
             row[0] == selected[0] and row[3] == selected[2] and (not group or (row[2] and group in row[4]))
-            for row in await self.plugin.store.sync_targets(bot)
+            for row in await self.plugin.store._sync_targets(bot)
         ):
             raise AccountLockedError
 

@@ -317,7 +317,7 @@ class Ninja3:
         """Caller holds the plugin lock and supplies its final authorization check."""
         text(password, '密码', required=True)
         with self.writing(bot):
-            return await self.store.sync_password(
+            return await self.store._sync_password(
                 bot, key, password, expected_target=expected_target, group=group, allowed=allowed, guard=guard,
             )
 
@@ -358,7 +358,7 @@ class Ninja3:
             if operation == 'list':
                 accounts = [self.public(a) for a in await self.store.all(bot, 'accounts')]
                 if include_sync_target:
-                    targets = {key: version for key, _, _, version, _ in await self.store.sync_targets(bot)}
+                    targets = {key: version for key, _, _, version, _ in await self.store._sync_targets(bot)}
                     for account in accounts:
                         account['sync_target'] = targets.get(account['id'])
                 return accounts
@@ -1386,7 +1386,7 @@ class Ninja3:
             fallback = content + f'\n按钮暂不可用，请使用以上文字编号。\n五分钟内发送“忍3选择 {token} <编号>”'
         await self.reply(event, fallback, msg_type=0, gate=check)
 
-    async def menu(self, event):
+    async def menu(self, event, *, plain_command=False):
         bot, group, actor = event.appid, event.group_id, event.raw_user_id
         revision = self.revision(bot)
         owner = self.is_owner(event)
@@ -1418,6 +1418,8 @@ class Ninja3:
                         active = state['state'] in {'active', 'starting'}
                         if active or opened:
                             label = '退出本群紧急模式' if active else '开启本群紧急模式'
+                            if plain_command:
+                                label = '紧急模式'
                             items.append((label, {
                                 'manage': '紧急模式', 'allowed': emergency_allowed, 'owner_only': True,
                                 'expected': self.emergency.transition_state(state), 'operation': 'exit' if active else 'enter',
@@ -1637,7 +1639,7 @@ class Ninja3:
         if content == '账号列表':
             await self.query(event)
             return True
-        return await self.menu(event)
+        return await self.menu(event, plain_command=content == '菜单' and not self_mentioned)
 
     async def on_interaction(self, event):
         raw = event.interaction_data or {}

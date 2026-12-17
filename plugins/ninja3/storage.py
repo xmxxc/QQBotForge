@@ -150,7 +150,7 @@ class ExtensionStore:
         token = sha256(json.dumps(version).encode()).hexdigest()
         return token, frozenset(group for group, enabled, _ in groups if enabled)
 
-    async def sync_targets(self, bot):
+    async def _sync_targets(self, bot):
         """Read one consistent local directory without exposing stored credentials."""
         def read(conn):
             projection = self._projection(('id', 'name', 'enabled', 'open_groups', 'identity_version', 'scope_version', 'password_version'))
@@ -164,7 +164,7 @@ class ExtensionStore:
 
         return await self.atomic(read)
 
-    async def sync_password(self, bot, key, password, *, expected_target, group=None, allowed=None, guard=None):
+    async def _sync_password(self, bot, key, password, *, expected_target, group=None, allowed=None, guard=None):
         """Compare and update just the saved password and its delivery window."""
         def save(conn):
             row = self._account_row(conn, bot, key)
