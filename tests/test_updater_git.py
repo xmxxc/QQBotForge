@@ -9,6 +9,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from core.application import Application
+from web.tools._bot import restart
 from web.tools._updater import supervisor
 from web.tools._updater.framework import FrameworkUpdater
 
@@ -22,6 +24,12 @@ def git(cwd, *args):
 def github_commit(publisher, path):
     sha = path.split('/')[2]
     return {'sha': sha, 'commit': {'tree': {'sha': git(publisher, 'rev-parse', f'{sha}^{{tree}}')}}}
+
+
+def running_app():
+    app = Application()
+    app._stop_event = asyncio.Event()
+    return app
 
 
 @pytest.fixture
@@ -204,7 +212,8 @@ def test_safe_update_preserves_local_files_and_backs_up_committed_wal(deployment
         def start_watcher(self):
             events.append(('resumed', git(d.work, 'rev-parse', 'HEAD')))
 
-    app = SimpleNamespace(plugin_manager=Watcher(), _stop_event=asyncio.Event(), _restart_requested=False)
+    app = running_app()
+    app._plugin_manager = Watcher()
     monkeypatch.setattr('web.tools._updater.framework.get_app', lambda: app)
     launched = []
     real_popen = subprocess.Popen
@@ -265,7 +274,9 @@ else:
     time.sleep(20)
 """.replace('MODE', repr(mode))
     )
-    assert supervise_update(d.work, [sys.executable, str(script)], 'test', timeout=0.2) == 0
+    # A confirming candidate needs time for two Python launches and Git.
+    timeout = 5 if mode == 'confirm' else 0.2
+    assert supervise_update(d.work, [sys.executable, str(script)], 'test', timeout=timeout) == 0
     state = json.loads(pending.read_text())
     assert state['status'] == ('confirmed' if mode == 'confirm' else 'rolled_back')
     assert git(d.work, 'rev-parse', 'HEAD') == (d.target if mode == 'confirm' else d.old)
@@ -294,7 +305,7 @@ async def test_real_connection_status_confirms_update(deployment):
 
 def test_dead_supervisor_refuses_restart_and_restores_old_checkout(deployment, monkeypatch):
     d = deployment
-    app = SimpleNamespace(plugin_manager=None, _stop_event=asyncio.Event(), _restart_requested=False)
+    app = running_app()
     monkeypatch.setattr('web.tools._updater.framework.get_app', lambda: app)
     real_popen = subprocess.Popen
 
@@ -308,6 +319,93 @@ def test_dead_supervisor_refuses_restart_and_restores_old_checkout(deployment, m
     assert result['success'] is False
     assert git(d.work, 'rev-parse', 'HEAD') == d.old
     assert not app._stop_event.is_set()
+    assert app.request_restart()
+
+
+@pytest.mark.asyncio
+async def test_stop_before_handoff_acceptance_reaps_supervisor_and_rolls_back(deployment, monkeypatch):
+    d = deployment
+    app = running_app()
+    monkeypatch.setattr('web.tools._updater.framework.get_app', lambda: app)
+    real_popen = subprocess.Popen
+    monitor = SimpleNamespace(returncode=None)
+
+    def terminate():
+        monitor.returncode = -15
+
+    monitor.poll = lambda: monitor.returncode
+    monitor.terminate = terminate
+    waited = []
+    monitor.wait = lambda timeout: waited.append(timeout)
+
+    def launch(command, *args, **kwargs):
+        if command[0] == 'git':
+            return real_popen(command, *args, **kwargs)
+        Path(command[1]).with_suffix('.ready').write_text(command[5])
+        app.request_stop()
+        return monitor
+
+    monkeypatch.setattr(subprocess, 'Popen', launch)
+    result = await d.updater.update_to_version(d.target)
+    assert not result['success']
+    assert '已取消更新交接' in result['message']
+    assert monitor.returncode == -15 and waited
+    assert git(d.work, 'rev-parse', 'HEAD') == d.old
+    assert not d.updater.lock_active()
+    assert not app.request_restart()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('source', ['web', 'schedule'])
+async def test_ordinary_restart_does_not_replace_update_handoff(deployment, monkeypatch, source):
+    d = deployment
+    app = running_app()
+    monkeypatch.setattr('web.tools._updater.framework.get_app', lambda: app)
+    monkeypatch.setattr(restart, 'get_app', lambda: app)
+    real_popen = subprocess.Popen
+
+    def launch(command, *args, **kwargs):
+        if command[0] == 'git':
+            return real_popen(command, *args, **kwargs)
+        # An ordinary restart cannot take ownership while the updater is
+        # still waiting for the monitor's readiness handshake.
+        app._trigger_restart()
+        assert not app._stop_event.is_set()
+        Path(command[1]).with_suffix('.ready').write_text(command[5])
+        return SimpleNamespace(poll=lambda: None)
+
+    monkeypatch.setattr(subprocess, 'Popen', launch)
+    result = await d.updater.update_to_version(d.target)
+    assert result['success'], result
+    if source == 'web':
+        response = await restart.handle_restart(None)
+        assert response.status == 409
+    else:
+        app._trigger_restart()
+    assert app._stop_event.is_set()
+    assert not app.restart_requested
+
+
+@pytest.mark.asyncio
+async def test_restart_during_database_backup_prevents_checkout(deployment, monkeypatch):
+    d = deployment
+    app = running_app()
+    monkeypatch.setattr('web.tools._updater.framework.get_app', lambda: app)
+    loop = asyncio.get_running_loop()
+    backup = d.updater.backup_databases
+    accepted = []
+
+    def backup_with_restart():
+        loop.call_soon_threadsafe(lambda: accepted.append(app.request_restart()))
+        return backup()
+
+    monkeypatch.setattr(d.updater, 'backup_databases', backup_with_restart)
+    result = await d.updater.update_to_version(d.target)
+    assert accepted == [True]
+    assert not result['success']
+    assert git(d.work, 'rev-parse', 'HEAD') == d.old
+    assert not d.updater.pending_file.exists()
+    assert not d.updater.lock_active()
 
 
 def test_concurrent_updaters_cannot_switch_same_deployment_twice(deployment):
@@ -361,7 +459,7 @@ def test_corrupt_database_refuses_checkout_and_preserves_local_bytes(deployment,
     (d.work / 'data').mkdir()
     invalid = d.work / 'data/broken.db'
     invalid.write_bytes(b'not a SQLite file')
-    monkeypatch.setattr('web.tools._updater.framework.get_app', lambda: SimpleNamespace(_stop_event=asyncio.Event(), plugin_manager=None))
+    monkeypatch.setattr('web.tools._updater.framework.get_app', running_app)
     result = asyncio.run(d.updater.update_to_version(d.target))
     assert result['success'] is False
     assert git(d.work, 'rev-parse', 'HEAD') == d.old
@@ -587,7 +685,7 @@ def test_proxy_and_git_variables_never_reach_git(monkeypatch):
 
 
 def _switch(d, monkeypatch):
-    app = SimpleNamespace(plugin_manager=None, _stop_event=asyncio.Event(), _restart_requested=False)
+    app = running_app()
     monkeypatch.setattr('web.tools._updater.framework.get_app', lambda: app)
     real_popen = subprocess.Popen
 

@@ -379,6 +379,8 @@ class FrameworkUpdater:
         manager = None
         was_running = False
         switched = False
+        reserved = False
+        app = None
         state = {}
         old = self._current_sha()
         try:
@@ -397,10 +399,15 @@ class FrameworkUpdater:
             if conflicts:
                 raise RuntimeError('本地改动与目标提交冲突: ' + ', '.join(conflicts))
             app = get_app()
-            if app is None or app._stop_event is None or app._stop_event.is_set():
+            if app is None or not app.can_begin_update_handoff:
                 raise RuntimeError('应用未运行，无法进行受监护的重启')
             self._report('backing_up', '正在备份扩展 SQLite 数据库', 35)
             backup = await asyncio.to_thread(self.backup_databases)
+            # A stop or restart may have been accepted while the backup ran.
+            # Reserve the handoff before the first write that changes the deployment.
+            reserved = app.begin_update_handoff()
+            if not reserved:
+                raise RuntimeError('备份期间应用已请求关闭，已取消更新')
             # The supervisor source is copied BEFORE checkout and remains runnable
             # even if the target cannot import its own application or updater.
             guard = self.base_dir / backup / 'supervisor.py'
@@ -456,6 +463,8 @@ class FrameworkUpdater:
                     return dict(success=False, message=failure, backup_path=backup_path)
             elif state:
                 transition(self.base_dir, transaction, ('switching',), status='failed', message=message)
+            if reserved and app is not None:
+                app.cancel_update_handoff()
             if manager and was_running:
                 manager.start_watcher()
             self._report('failed', message)
@@ -510,17 +519,24 @@ class FrameworkUpdater:
         )
         ready = guard.with_suffix('.ready')
         deadline = time.monotonic() + 5
-        while process.poll() is None and time.monotonic() < deadline:
-            if ready.is_file() and ready.read_text(encoding='utf-8') == state['transaction']:
-                break
-            time.sleep(0.05)
-        else:
-            if process.poll() is None:
-                process.terminate()
-                process.wait(timeout=3)
+        handed_off = False
+        try:
+            while process.poll() is None and time.monotonic() < deadline:
+                if ready.is_file() and ready.read_text(encoding='utf-8') == state['transaction']:
+                    handed_off = app.complete_update_handoff()
+                    if not handed_off:
+                        raise RuntimeError('应用已请求关闭，已取消更新交接')
+                    return
+                time.sleep(0.05)
             raise RuntimeError('启动监护器未就绪，已拒绝重启')
-        app._restart_requested = False
-        app._stop_event.set()
+        finally:
+            if not handed_off and process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
 
     def schedule_startup_recovery(self, app):
         if not self._recovery_task or self._recovery_task.done():
@@ -558,9 +574,7 @@ class FrameworkUpdater:
         if state.get('status') == 'rolling_back' and state.get('target_process') and is_current_target(state['target_process']):
             # A rollback cannot change code under its own live target. Exit first;
             # the next startup will acquire the lock and finish recovery.
-            app._restart_requested = True
-            if app._stop_event:
-                app._stop_event.set()
+            app.request_restart()
             return False
         if os.environ.get(TRANSACTION_ENV) == transaction and state.get('status') == 'awaiting_ws':
             confirmed = await self._await_ws(app, transaction)
@@ -595,15 +609,11 @@ class FrameworkUpdater:
                 transition(self.base_dir, transaction, ('awaiting_ws',), status='rolling_back', message='WS 验证超时，退出后接管回滚', phase='stopping_target')
                 # This process adopted verification of the target. It must exit
                 # before another startup can stop its tree and change the code.
-                app._restart_requested = True
-                if app._stop_event:
-                    app._stop_event.set()
+                app.request_restart()
                 return False
             if self._current_sha() != head:
                 # The code on disk changed under this process: restart into it.
-                app._restart_requested = True
-                if app._stop_event:
-                    app._stop_event.set()
+                app.request_restart()
             return False
         finally:
             os.close(fd)
