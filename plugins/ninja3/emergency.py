@@ -683,6 +683,22 @@ class EmergencyMode:
         self._save(conn, scope, current)
         return current
 
+    async def review_exit(self, bot: str):
+        """Return the current global transition and progress if exit is blocked."""
+        def review(conn):
+            state = self._read(conn, bot)
+            view = self.public(state)
+            progress = None
+            if state and state['state'] in {'active', 'starting'} and (
+                state['phase'] in {'starting', 'running'} or self._has_running_tasks_in_conn(conn, bot, state)
+            ):
+                total = len(view['accounts'])
+                recorded = sum(item['status'] not in {'pending', 'running'} for item in view['accounts'])
+                progress = f'已记录 {recorded}/{total} 项处理结果'
+            return self.transition_state(view), progress
+
+        return await self.store.atomic(review)
+
     def _has_running_tasks_in_conn(self, conn: sqlite3.Connection, bot: str, state: Record) -> bool:
         for item in state.get('accounts', []):
             key = item.get('task')

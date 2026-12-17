@@ -164,7 +164,7 @@ class OwnerMenu:
     async def groups(self, event, snapshot, page):
         groups = snapshot['groups']
         if not groups and not event.group_id and self.ninja(event.appid):
-            await self.show(event, '', '主人菜单', [[('忍3', ('ninja_bot',))]])
+            await self.show(event, '', '主人菜单', [[('忍3管理', ('ninja_bot',)), ('授权管理', ('access',))]])
             return
         page = min(max(page, 0), max(0, (len(groups)-1)//4))
         rows = [[(await display_group(event.appid, g['group']), ('home', g['group']))] for g in groups[page*4:page*4+4]]
@@ -174,12 +174,12 @@ class OwnerMenu:
         if (page+1)*4 < len(groups):
             nav.append(('下一页', ('groups', page+1)))
         if not event.group_id and self.ninja(event.appid):
-            nav.append(('忍3', ('ninja_bot',)))
+            nav.extend([('忍3管理', ('ninja_bot',)), ('授权管理', ('access',))])
         nav.append(('返回', ('groups', 0)))
         await self.show(event, '', '主人菜单 · 请选择群', rows+[nav])
 
     async def home(self, event, group, snapshot):
-        rows = [[('忍3', ('ninja',)), ('授权', ('access',))], [('群状态', ('state',))]]
+        rows = [[('忍3管理', ('ninja',)), ('授权管理', ('access',))], [('群状态', ('state',))]]
         if self.updater() is not None:
             rows[-1].append(('更新', ('updates',)))
         if not event.group_id:
@@ -212,6 +212,10 @@ class OwnerMenu:
             return
         if action[0] == 'home':
             group = action[1] if len(action) > 1 else group
+        if not group and action[0] == 'ninja_settings' and len(action) > 1 and isinstance(action[1], str):
+            group = action[1]
+        if not group and action[0] in {'admins', 'admin_switches'} and len(action) == 3:
+            group, action = action[2], action[:2]
         if group and group not in {g['group'] for g in snapshot['groups']}:
             await self.unavailable(event, '卡片对应的群已不在当前群记录中')
             return
@@ -223,9 +227,15 @@ class OwnerMenu:
             await self.listing(event, group, session['stamp'][0], 0)
             return
         pending = set(self.confirmations.pending)
-        await self.dispatch(event, group, action, snapshot)
+        from plugins.ninja3.owner_commands import TargetStateChangedError
+
+        try:
+            await self.dispatch(event, group, action, snapshot)
+        except TargetStateChangedError:
+            await self.unavailable(event, '目标状态已变化，请重新选择')
+            return
         await self.remember_confirmations(event, group, action, pending)
-        if action[0] in {'member', 'enable', 'recover', 'rebuild', 'recover_all', 'check_update', 'update', 'update_progress', 'batch_confirm'} and not (set(self.confirmations.pending) - pending):
+        if action[0] in {'member', 'recover', 'rebuild', 'recover_all', 'check_update', 'update', 'update_progress', 'batch_confirm'} and not (set(self.confirmations.pending) - pending):
             await self.return_card(event, group)
 
     async def return_card(self, event, group):
@@ -243,12 +253,10 @@ class OwnerMenu:
     async def remember_confirmations(self, event, group, action, before):
         for token in set(self.confirmations.pending) - before:
             request = self.confirmations.pending[token]
-            reopen = action
-            if action[0] == 'select':
-                reopen = ('batch_review', request['snapshot'][2]['id'], event.raw_user_id)
+            request['menu_action'] = action
             await self.store.put(event.appid, 'confirmations', token, dict(
                 schema=1, bot=event.appid, owner=event.raw_user_id, channel=event.group_id,
-                group=group, action=reopen,
+                group=group, action=action,
             ))
 
     async def confirmation_click(self, event):
@@ -261,12 +269,25 @@ class OwnerMenu:
         if request and request['expires_at'] > self.clock():
             await self.confirmations.click(event, choice == 'ok', token)
             if token not in self.confirmations.pending:
-                await self.return_card(event, request.get('business_group') or '')
+                if request['emergency_action']:
+                    await self.ninja_home(event, request.get('business_group') or '')
+                elif request['label'] == '关闭本群':
+                    await self.ninja_group_settings(event, request['business_group'], ('ninja_settings',), {},
+                                                    picker_page=request['menu_action'][2] if len(request['menu_action']) > 2 else None)
+                else:
+                    await self.return_card(event, request.get('business_group') or '')
             return
         self.confirmations.pending.pop(token, None)
         saved = await self.store.get(event.appid, 'confirmations', token)
         if not saved or not self.valid(event, saved):
             await self.unavailable(event, '确认记录不可用或与当前主人、Bot、群不匹配')
+            return
+        if saved['action'][0] in {'emergency_review', 'emergency_exit', 'emergency_resume'}:
+            await self.reply(event, '确认已失效，请按当前状态重新操作')
+            await self.ninja_home(event, saved['group'])
+            return
+        if event.group_id and saved['action'][0] in {'select', 'batch_review'}:
+            await self.unavailable(event, '确认已失效，请重新选择批次')
             return
         if choice == 'no':
             await self.reply(event, '已取消；历史按钮不会执行操作')
@@ -320,9 +341,6 @@ class OwnerMenu:
     async def dispatch(self, event, group, action, snapshot):
         kind, bot = action[0], event.appid
         back = [('返回', ('home',))]
-        if event.group_id and kind in {'password_accounts', 'password_select', 'password_results', 'emergency_review', 'emergency_results', 'emergency_exit'}:
-            await self.reply(event, '请在主人私聊打开「主人菜单 → 忍3」，或到后台操作。')
-            return
         if kind == 'open':
             await self.open(event)
         elif kind == 'home':
@@ -346,8 +364,12 @@ class OwnerMenu:
             await self.recover(event, group, confirm=kind != 'rebuild')
         elif kind == 'access':
             rows = [[(label, ('list', key, 0))] for label, key in [('成员列表', 'members'), ('授权列表', 'grants'), ('拉黑列表', 'denies'), ('未授权查询通知', 'notices')]]
-            if group and self.ninja(bot):
-                rows.append([('管理员列表', ('admins', 0)), ('管理员权限', ('admin_switches',))])
+            if self.ninja(bot):
+                admin_list, admin_settings = ('admins', 0), ('admin_switches',)
+                if not group:
+                    admin_list = ('access_group', 'admins', 0)
+                    admin_settings = ('access_group', 'admin_switches', 0)
+                rows.append([('管理员列表', admin_list), ('管理员权限', admin_settings)])
             await self.show(event, group, '授权管理', rows + [back])
         elif kind in {'admins', 'admin_add', 'admin_role', 'admin_switches', 'admin_switch'}:
             await self.group_admins(event, group, action)
@@ -363,52 +385,68 @@ class OwnerMenu:
                 await ninja.owner_commands.execute(event, action[1], group, action[2], confirmations=self.confirmations)
         elif kind in {'ninja', 'ninja_bot'}:
             await self.ninja_home(event, group if kind == 'ninja' else '')
+        elif kind in {'ninja_settings', 'access_group'}:
+            picker_page = action[2] if kind == 'ninja_settings' and len(action) == 3 else None
+            await self.ninja_group_settings(event, group, action, snapshot, picker_page=picker_page)
+        elif kind == 'ninja_settings_picker':
+            await self.ninja_group_settings(event, '', ('ninja_settings', action[1]), snapshot)
+        elif kind == 'password_select':
+            await self.offer_password_change(event, group, *action[1:])
         elif kind == 'account_details':
             await self.open_account_details(event, group)
-        elif kind == 'ninja_settings':
-            self.require_ninja(bot)
-            rows = [[('账号列表', ('accounts', 0)), ('批量改密', ('select_accounts', 0))],
-                    [('批量进度与取消', ('batches', 0))]]
-            if group:
-                rows.append([('开放本群', ('enable', True)), ('关闭本群', ('enable', False))])
-            await self.show(event, group, '忍3 · 其他设置', rows + [[('返回', ('ninja',))]])
-        elif kind == 'password_select':
-            await self.offer_password_change(event, group, action[1])
         elif kind == 'sync_password':
-            await self.reply(event, 'Web 后台 → 忍者必须死3 → 选择机器人 → 账号 → 对应账号的「同步密码」。')
-        elif kind == 'emergency_review':
-            await self.offer_emergency_change(event, group, exiting=False)
-        elif kind == 'emergency_exit':
-            await self.offer_emergency_change(event, group, exiting=True)
+            ninja = self.require_ninja(bot)
+            entry = getattr(ninja, 'password_sync', None)
+            if entry:
+                await entry.open(event)
+            else:
+                await self.show(event, group, '请在后台「忍者必须死3」选择机器人和账号。',
+                                [[('返回', ('ninja',))]])
+        elif kind in {'emergency_review', 'emergency_exit', 'emergency_resume'}:
+            await self.offer_emergency_change(event, group, kind, action[1] if len(action) > 1 else None)
         elif kind == 'emergency_results':
             await self.emergency_results(event, group, action[1])
         elif kind == 'password_results':
             await self.password_results(event, group)
         elif kind == 'enable':
             ninja = self.require_ninja(bot)
+            if not group:
+                await self.ninja_group_settings(event, group, ('ninja_settings',), snapshot)
+                return
             if not action[1]:
                 await self.offer_close(event, group, ninja)
             else:
                 await ninja.manage_group(bot, 'save', {'group': group, 'enabled': True})
-                await self.reply(event, '已开放本群')
+                await self.ninja_group_settings(event, group, ('ninja_settings',), snapshot,
+                                                picker_page=action[2] if len(action) > 2 else None)
         elif kind in {'accounts', 'select_accounts', 'batches', 'rotation_accounts', 'password_accounts'}:
             await self.ninja_list(event, group, kind, action[1])
         elif kind == 'select':
             ninja = self.require_ninja(bot)
-            batch = await ninja.password_batches.select(bot, event.raw_user_id, None if action[1] is None else [action[1]])
-            key, actor = batch['id'], event.raw_user_id
-            if action[1] is None:
-                await self.review_batch(event, group, ninja, key, actor)
-            else:
-                await self.show(event, group, '已选择一个账号，确认后执行改密', [[('确认执行', ('batch_confirm', key, actor))], back])
+            version = action[2] if len(action) > 2 else None
+            targets = version if action[1] is None and event.group_id else (
+                [(action[1], version)] if action[1] is not None else [])
+            if event.group_id and not targets:
+                await self.unavailable(event, '账号范围已变化，请重新选择')
+                return
+            ids = [target[0] for target in targets] if targets else None
+            batch = await ninja.password_batches.select(
+                bot, event.raw_user_id, ids, guard=self.account_guard(event, ninja, targets))
+            await self.review_batch(event, group, ninja, batch['id'], event.raw_user_id, targets)
         elif kind == 'batch_review':
-            await self.review_batch(event, group, self.require_ninja(bot), action[1], action[2])
+            await self.review_batch(event, group, self.require_ninja(bot), action[1], action[2], action[3] if len(action) > 3 else ())
         elif kind == 'batch_confirm':
             await self.confirm_batch(event, self.require_ninja(bot), action[1], action[2])
         elif kind in {'batch_get', 'batch_cancel'}:
             ninja = self.require_ninja(bot)
+            existing = await ninja.password_batches.get(bot, action[1])
+            if event.group_id:
+                visible = {item['id'] for item in await self.group_accounts(ninja, bot, group)}
+                if any(item['account'] not in visible for item in existing['items']):
+                    await self.unavailable(event, '批次已不在本群范围')
+                    return
             batch = await (ninja.password_batches.cancel(bot, action[1]) if kind == 'batch_cancel' else ninja.password_batches.get(bot, action[1]))
-            await self.show(event, group, ninja.batch_summary(batch, detailed=not bool(event.group_id)) + '\n取消只停止未开始项', [[('刷新进度', ('batch_get', action[1])), ('取消未开始项', ('batch_cancel', action[1]))], back])
+            await self.show(event, group, ninja.batch_summary(batch, detailed=not bool(event.group_id)) + '\n取消只停止未开始项', [[('刷新进度', ('batch_get', action[1])), ('取消未开始项', ('batch_cancel', action[1]))], [('返回', ('batches', 0))]])
         elif kind == 'updates':
             await self.show(event, group, '更新（沿用更新器 CI、锁、备份与重启门禁）', [[('检查更新', ('check_update',)), ('更新到最新', ('update',)), ('更新进度', ('update_progress',))], back])
         elif kind in {'check_update', 'update', 'update_progress'}:
@@ -517,23 +555,94 @@ class OwnerMenu:
         await ninja.account_details.open(event, back=back)
 
     async def ninja_home(self, event, group):
-        from plugins.ninja3.service import PASSWORD_UNAVAILABLE
-
         ninja = self.ninja(event.appid)
         if not ninja:
             await self.unavailable(event, '忍3功能未启用')
             return
-        title = '忍3'
-        if not event.group_id and not ninja.password_change_ready(event.appid):
-            title += '\n' + PASSWORD_UNAVAILABLE
+        try:
+            record = await ninja.emergency.status(event.appid)
+        except (ValueError, RuntimeError, sqlite3.Error, OSError):
+            await self.show(event, group, '紧急模式状态暂不可读，请重试', [[('重试', ('ninja',))]])
+            return
+        active = record['state'] in {'active', 'starting'}
+        title = '忍3管理\n' + ('紧急模式 · 已开启，成员查询暂停' if active else '紧急模式 · 已关闭')
+        if active and record['phase'] == 'interrupted':
+            title += '\n处理已中断，可到改密记录继续'
+        transition = ninja.emergency.transition_state(record)
+        toggle = ('退出全局紧急模式', ('emergency_exit', transition)) if active else (
+            '开启全局紧急模式', ('emergency_review', transition))
         await self.show(event, group, title, [
-            [('换一个账号的密码', ('password_accounts', 0)), ('同步密码', ('sync_password',))],
-            [('自动改密', ('rotation_accounts', 0)), ('查看结果', ('password_results',))],
-            [('账号详情', ('account_details',)), ('紧急换密码', ('emergency_review',))],
-            [('其他设置', ('ninja_settings',)), ('返回', ('home',) if group else ('groups', 0))],
+            [('单账号改密', ('password_accounts', 0)), ('批量改密', ('select_accounts', 0))],
+            [('自动改密', ('rotation_accounts', 0)), ('同步密码', ('sync_password',))],
+            [('账号详情', ('account_details',)), ('改密记录', ('password_results',))],
+            [toggle],
+            [('群设置', ('ninja_settings',)), ('返回', ('home',) if group else ('groups', 0))],
         ])
 
-    async def offer_password_change(self, event, group, account):
+    async def ninja_group_settings(self, event, group, action, snapshot, *, picker_page=None):
+        ninja = self.require_ninja(event.appid)
+        kind = action[0]
+        if not group:
+            page = action[-1] if len(action) > 1 else 0
+            groups = snapshot['groups']
+            page = min(max(0, page), max(0, (len(groups) - 1) // 4))
+            rows = []
+            for row in groups[page * 4:page * 4 + 4]:
+                key = row['group']
+                target = ('ninja_settings', key, page) if kind == 'ninja_settings' else (action[1], 0, key)
+                rows.append([(await display_group(event.appid, key), target)])
+            nav = []
+            if page:
+                nav.append(('上一页', (*action[:-1], page - 1) if len(action) > 1 else (kind, page - 1)))
+            if (page + 1) * 4 < len(groups):
+                nav.append(('下一页', (*action[:-1], page + 1) if len(action) > 1 else (kind, page + 1)))
+            nav.append(('返回', ('ninja',) if kind == 'ninja_settings' else ('access',)))
+            await self.show(event, '', '请选择群' if groups else '当前没有可选群', rows + [nav])
+            return
+        bot = event.appid
+        target = await display_group(bot, group)
+        opened = await ninja.store.get(bot, 'groups', group)
+        state = await ninja.emergency.status(bot, group=group)
+        active = state['state'] in {'active', 'starting'}
+        title = f'{target} · 群设置\n本群查询：{"开放" if opened and opened["enabled"] else "关闭"}'
+        title += f'\n本群紧急模式 · {"已开启" if active else "已关闭"}'
+        back = ('ninja',) if picker_page is None else ('ninja_settings_picker', picker_page)
+        await self.show(event, group, title, [
+            [('开放本群', ('enable', True, picker_page)), ('关闭本群', ('enable', False, picker_page))],
+            [('返回', back)],
+        ])
+
+    @staticmethod
+    async def group_accounts(ninja, bot, group):
+        return [
+            item for item in await ninja.store.project(
+                bot, 'accounts', ('id', 'name', 'identity_version', 'scope_version', 'enabled', 'open_groups'))
+            if item.get('enabled') and group in item.get('open_groups', [])
+        ]
+
+    def account_guard(self, event, ninja, targets):
+        import json
+
+        from plugins.ninja3.owner_commands import TargetStateChangedError
+
+        def guard(connection):
+            if not self.active or not self.is_owner(event) or self.ninja(event.appid) is not ninja:
+                raise TargetStateChangedError
+            if event.group_id and (event.appid, event.group_id) in ninja.departed_groups:
+                raise TargetStateChangedError
+            for account, version in targets:
+                row = ninja.store._account_row(connection, event.appid, account,
+                                               fields=('identity_version', 'enabled', 'open_groups'))
+                if not row:
+                    raise TargetStateChangedError
+                current = json.loads(row)
+                if version != current.get('identity_version') or (event.group_id and (
+                    not current.get('enabled') or event.group_id not in current.get('open_groups', [])
+                )):
+                    raise TargetStateChangedError
+        return guard
+
+    async def offer_password_change(self, event, group, account, version=None):
         from plugins.ninja3.owner_commands import TargetStateChangedError
         from plugins.ninja3.password_tasks import TaskError
         from plugins.ninja3.service import PASSWORD_UNAVAILABLE
@@ -545,9 +654,14 @@ class OwnerMenu:
             return
         tasks = ninja.password_tasks
         actor = 'qq:' + event.user_id
-        task = await tasks.select(bot, account, actor)
+        targets = [(account, version)]
+        try:
+            task = await tasks.select(bot, account, actor, guard=self.account_guard(event, ninja, targets))
+        except TargetStateChangedError:
+            await self.unavailable(event, '账号范围已变化，请重新选择')
+            return
         if task['state'] != 'selected':
-            await self.reply(event, ninja.password_summary(task))
+            await self.reply(event, '已有改密请求，请查看改密记录。' if event.group_id else ninja.password_summary(task))
             return
 
         async def state():
@@ -559,16 +673,12 @@ class OwnerMenu:
             return current
 
         async def run(click, offered):
-            def guard(_connection):
-                if not self.active or not self.is_owner(click) or self.ninja(bot) is not ninja:
-                    raise TargetStateChangedError
-
             try:
-                result = await tasks.confirm(bot, offered['id'], actor, guard=guard)
+                result = await tasks.confirm(bot, offered['id'], actor, guard=self.account_guard(click, ninja, targets))
             except TaskError as error:
                 await self.reply(click, str(error) if ninja.password_change_ready(bot) else PASSWORD_UNAVAILABLE)
                 return
-            await self.reply(click, ninja.password_summary(result))
+            await self.reply(click, '改密请求已记录，请查看改密记录。' if click.group_id else ninja.password_summary(result))
 
         if not self.is_owner(event):
             await self.unavailable(event, '当前主人已变化，请重新打开主人菜单')
@@ -578,51 +688,69 @@ class OwnerMenu:
             business_group=group, fallback='可到后台「忍者必须死3」换密码',
         )
 
-    async def offer_emergency_change(self, event, group, *, exiting):
+    async def offer_emergency_change(self, event, group, kind, transition):
+        from plugins.ninja3.emergency import EmergencyError
         from plugins.ninja3.owner_commands import TargetStateChangedError
 
         bot = event.appid
         ninja = self.require_ninja(bot)
+        exiting = kind == 'emergency_exit'
+        resuming = kind == 'emergency_resume'
 
         async def state():
-            if self.ninja(bot) is not ninja:
+            if self.ninja(bot) is not ninja or (bot, group) in ninja.departed_groups:
                 raise TargetStateChangedError
-            if not exiting:
-                return await ninja.emergency.review_entry(bot)
-            record = await ninja.emergency.status(bot)
-            return ninja.emergency.transition_state(record), None
+            if group:
+                facts = self.module('group_state')
+                if not facts or group not in {row['group'] for row in (await facts.snapshot(bot))['groups']}:
+                    raise TargetStateChangedError
+            if exiting:
+                return await ninja.emergency.review_exit(bot)
+            return await ninja.emergency.review_entry(bot)
 
         initial = await state()
         (_, mode, phase), accounts = initial
         active = mode in {'active', 'starting'}
-        if (exiting and not active) or (not exiting and active and phase != 'interrupted'):
-            await self.password_results(event, group)
+        if (transition is None or tuple(transition) != initial[0]
+                or (exiting and not active) or (resuming and (not active or phase != 'interrupted'))
+                or (not exiting and not resuming and active)):
+            await self.reply(event, '紧急模式状态已变化，请按更新后的菜单操作')
+            await self.ninja_home(event, group)
+            return
+        if exiting and accounts is not None:
+            await self.show(event, group, f'本次紧急改密仍在进行或核验，暂时无法退出。\n{accounts}', [
+                [('改密记录', ('password_results',)), ('返回', ('ninja',))],
+            ])
             return
         if exiting:
-            prompt = '确认退出紧急模式？未解决改密的账号仍暂停，其他账号可恢复查询。'
-        elif phase == 'interrupted':
-            prompt = f'将继续为当前机器人还没处理的忍3账号换密码（{len(accounts)} 个），成员查询仍暂停。'
+            prompt = '确认退出全局紧急模式？未解决改密的账号仍暂停，其他账号可恢复查询。'
+            label = '退出'
+        elif resuming:
+            prompt = f'将继续处理当前机器人剩余的 {len(accounts)} 个忍3账号，成员查询仍暂停。'
+            label = '继续'
         else:
-            prompt = f'将为当前机器人的所有忍3账号换密码（{len(accounts)} 个），并暂停成员查询。'
+            prompt = f'将暂停成员查询，并处理当前机器人的全部 {len(accounts)} 个忍3账号。'
+            label = '开启'
         if not exiting and not ninja.password_change_ready(bot):
-            prompt += '\n改密暂不可用。开启后仍会暂停成员查询。'
+            prompt += '\n改密暂不可用，成员查询仍会暂停。'
 
         async def run(click, offered):
-            command = '忍3退出紧急模式' if exiting else '忍3紧急模式'
-            await ninja.emergency_command(
-                click, command, expected=offered[0], expected_accounts=offered[1],
-                allowed=lambda: self.active and self.is_owner(click) and self.ninja(bot) is ninja,
-            )
-
-        async def unchanged():
-            current = await state()
-            if current != initial:
-                raise TargetStateChangedError
-            return current
+            try:
+                message = await ninja._change_global_emergency(
+                    exiting, bot, offered[0], offered[1],
+                    lambda: (self.active and self.is_owner(click) and self.ninja(bot) is ninja
+                             and (bot, group) not in ninja.departed_groups),
+                )
+            except EmergencyError as error:
+                await self.reply(click, str(error))
+            else:
+                if not click.group_id:
+                    await self.reply(click, message)
 
         await self.confirmations.offer(
-            event, prompt, label='退出紧急模式' if exiting else '紧急换密码',
-            state=unchanged, run=run, business_group=group, fallback='请更新 QQ 后重试',
+            event, prompt, label=label + '全局紧急改密', confirm_label='确认' + label,
+            state=state, expected_snapshot=initial, run=run, business_group=group,
+            emergency_action=True, fallback='请更新 QQ 后重试',
         )
 
     async def password_results(self, event, group):
@@ -633,34 +761,45 @@ class OwnerMenu:
         tasks = [task for task in await ninja.password_tasks.list(bot)
                  if task['id'] not in emergency_tasks][-3:]
         names = {a['id']: a['name'] for a in await ninja.store.project(bot, 'accounts', ('id', 'name'))}
-        lines = ['最近结果']
+        lines = ['改密记录 · 最近结果']
         buttons = []
         if emergency['state'] in {'active', 'starting'}:
             lines.append('紧急模式已开启，成员查询暂停。')
-            buttons.append([('退出紧急模式', ('emergency_exit',))])
+            transition = ninja.emergency.transition_state(emergency)
+            buttons.append([('退出全局紧急模式', ('emergency_exit', transition))])
+            if emergency['phase'] == 'interrupted':
+                buttons.append([('继续改密', ('emergency_resume', transition))])
         if emergency['accounts']:
             lines.append(f'紧急换密码记录：{len(emergency["accounts"])} 个账号。')
             buttons.append([('逐个查看', ('emergency_results', 0))])
+        if event.group_id:
+            visible = {item['id'] for item in await self.group_accounts(ninja, bot, group)}
+            tasks = [task for task in tasks if task['account'] in visible]
         for task in reversed(tasks):
             name = names.get(task['account'])
             label = format_group(task['account'], name) + ' · ' if name else ''
             if task['state'] == 'selected':
                 lines.append(label + '没有改（尚未提交）。要换密码，请重新选择账号并确认。')
             else:
-                lines.append(label + ninja.password_summary(task).split('。', 1)[0])
+                summary = ('改密成功' if task['local'] == 'committed' else '改密尚未完成') if event.group_id else ninja.password_summary(task).split('。', 1)[0]
+                lines.append(label + summary)
         if not tasks:
             lines.append('还没有单账号改密结果。')
         lines.append('请到后台「忍者必须死3」查看详情和下一步。')
-        await self.show(event, group, '\n'.join(lines), buttons + [[('返回', ('ninja',))]])
+        buttons.append([('批量进度与取消', ('batches', 0)), ('返回', ('ninja',))])
+        await self.show(event, group, '\n'.join(lines), buttons)
 
     async def emergency_results(self, event, group, page):
         ninja = self.require_ninja(event.appid)
         record = await ninja.emergency.status(event.appid)
         items = record['accounts']
+        if event.group_id:
+            visible = {item['id'] for item in await self.group_accounts(ninja, event.appid, group)}
+            items = [item for item in items if item['account'] in visible]
         page = min(max(page, 0), max(0, (len(items) - 1) // 4))
-        lines = ['紧急换密码 · 逐个查看']
+        lines = ['紧急改密 · 逐个查看']
         for item in items[page * 4:(page + 1) * 4]:
-            label = ninja.emergency_item_label(item, record['phase'])
+            label = ('改密成功' if item.get('current_status', item['status']) == 'success' else '改密尚未完成') if event.group_id else ninja.emergency_item_label(item, record['phase'])
             lines.append(f'{format_group(item["account"], item["name"])} · {label}')
         lines.append('需要确认的账号请到后台查看详情，结果确定前先别再换密码。')
         nav = []
@@ -698,19 +837,32 @@ class OwnerMenu:
             label='关闭本群', state=state, run=run, business_group=group,
         )
 
-    async def confirm_batch(self, event, ninja, key, actor):
+    async def confirm_batch(self, event, ninja, key, actor, targets=()):
+        from plugins.ninja3.owner_commands import TargetStateChangedError
+        from plugins.ninja3.password_tasks import AccountChangedError
+
         if actor != event.raw_user_id or not self.is_owner(event) or self.ninja(event.appid) is not ninja:
             await self.unavailable(event, '批次记录与当前主人或忍3服务不匹配')
             return
-        batch = await ninja.password_batches.confirm(event.appid, key, actor)
+        if event.group_id and not targets:
+            await self.unavailable(event, '批次范围已变化，请重新选择')
+            return
+        try:
+            batch = await ninja.password_batches.confirm(
+                event.appid, key, actor, guard=self.account_guard(event, ninja, targets))
+        except AccountChangedError as error:
+            raise TargetStateChangedError from error
         await self.reply(event, ninja.batch_summary(batch, detailed=not bool(event.group_id)))
 
-    async def review_batch(self, event, group, ninja, key, actor):
+    async def review_batch(self, event, group, ninja, key, actor, targets=()):
         from plugins.ninja3.owner_commands import TargetStateChangedError
         bot = event.appid
         batch = await ninja.password_batches.get(bot, key)
         if actor != event.raw_user_id:
             await self.unavailable(event, '请由选择账号的当前主人操作此批次')
+            return
+        if event.group_id and {target[0] for target in targets} != {item['account'] for item in batch['items']}:
+            await self.unavailable(event, '批次范围已变化，请重新选择')
             return
         if batch['state'] != 'selected':
             await self.reply(event, ninja.batch_summary(batch, detailed=not bool(event.group_id)))
@@ -719,11 +871,11 @@ class OwnerMenu:
         async def state():
             if self.ninja(bot) is not ninja:
                 raise TargetStateChangedError
-            return (True, [{k: v for k, v in a.items() if k != 'login'} for a in await ninja.manage_account(bot, 'list')],
-                    await ninja.password_batches.get(bot, key))
+            await ninja.store.atomic(self.account_guard(event, ninja, targets))
+            return await ninja.password_batches.get(bot, key)
 
         async def run(click, offered):
-            await self.confirm_batch(click, ninja, key, actor)
+            await self.confirm_batch(click, ninja, key, actor, targets)
 
         await self.confirmations.offer(
             event, f'确认对当前批次中的 {len(batch["items"])} 个账号批量改密？',
@@ -878,14 +1030,20 @@ class OwnerMenu:
                 await self.store.delete(event.appid, 'cards', token)
         await self.reply(event, '已私聊发送' if result == 'sent' else f'共 {count} 人；' + ('私聊未确认送达，请私聊打开主人菜单' if result == 'unknown' else '私聊不可用，请私聊打开主人菜单'))
 
-    async def ninja_list(self, event, group, kind, page):
+    async def ninja_list(self, event, group, kind, page, *, send_check=None):
         ninja, bot = self.require_ninja(event.appid), event.appid
-        if kind in {'rotation_accounts', 'password_accounts'}:
-            items = await ninja.store.project(bot, 'accounts', ('id', 'name'))
+        if kind == 'batches' and event.group_id:
+            visible = {item['id'] for item in await self.group_accounts(ninja, bot, group)}
+            items = [batch for batch in await ninja.password_batches.list(bot)
+                     if all(item['account'] in visible for item in batch['items'])]
+        elif event.group_id:
+            items = await self.group_accounts(ninja, bot, group)
+        elif kind in {'rotation_accounts', 'password_accounts', 'select_accounts'}:
+            items = await ninja.store.project(bot, 'accounts', ('id', 'name', 'identity_version'))
         else:
             items = await (ninja.password_batches.list(bot) if kind == 'batches' else ninja.manage_account(bot, 'list'))
         page = min(max(page, 0), max(0, (len(items)-1)//4))
-        title = {'rotation_accounts': '自动改密 · 选账号', 'password_accounts': '换一个账号的密码 · 选账号'}.get(kind, '忍3')
+        title = {'rotation_accounts': '自动改密 · 选账号', 'password_accounts': '单账号改密 · 选账号'}.get(kind, '忍3')
         lines = [f'{title} · {len(items)} 项，第 {page+1} 页']
         rows = []
         if kind == 'select_accounts' and page == 0:
@@ -897,23 +1055,28 @@ class OwnerMenu:
                 rows.append([('查看进度', ('batch_get', item['id'])), ('取消未开始项', ('batch_cancel', item['id']))])
             elif kind in {'rotation_accounts', 'password_accounts'}:
                 lines.append(f'{index}. {format_group(item["id"], item["name"])}')
-                action = ('rotation_account', item['id'], page) if kind == 'rotation_accounts' else ('password_select', item['id'])
+                action = ('rotation_account', item['id'], page) if kind == 'rotation_accounts' else ('password_select', item['id'], item.get('identity_version'))
                 rows.append([(f'选择 {index}', action)])
             else:
                 # Use the management projection, then mask login before displaying it.
                 label = format_group(item['id'], item['name'])
                 masked = '…' + item.get('login', '')[-2:] if item.get('login') else '已脱敏'
                 lines.append(f'{label} · {masked}')
-                rows.append([('选择此账号' if kind == 'select_accounts' else '改密', ('select', item['id']))])
+                rows.append([('选择此账号' if kind == 'select_accounts' else '改密', ('select', item['id'], item.get('identity_version')))])
         nav = []
         if page:
             nav.append(('上一页', (kind, page-1)))
         if (page+1)*4 < len(items):
             nav.append(('下一页', (kind, page+1)))
-        if kind == 'select_accounts':
-            nav.append(('全部', ('select', None)))
-        nav.append(('返回', ('ninja',) if kind in {'rotation_accounts', 'password_accounts'} else ('ninja_settings',)))
-        await self.show(event, group, '\n'.join(lines), rows+[nav], tips=ROTATION_TIPS if kind == 'rotation_accounts' else None)
+        if kind == 'select_accounts' and items:
+            if event.group_id:
+                targets = [(item['id'], item.get('identity_version')) for item in items]
+                nav.append(('本群全部', ('select', None, targets)))
+            else:
+                nav.append(('全部', ('select', None)))
+        nav.append(('返回', ('password_results',) if kind == 'batches' else ('ninja',)))
+        await self.show(event, group, '\n'.join(lines), rows+[nav],
+                        tips=ROTATION_TIPS if kind == 'rotation_accounts' else None, send_check=send_check)
 
     async def rotation_account(self, event, group, action, session):
         from plugins.ninja3.password_rotation import DEFAULT_CRON, DEFAULT_TIMEZONE, CronRequiredError, schedule_error
@@ -930,12 +1093,12 @@ class OwnerMenu:
 
         notice = error = ''
         try:
-            result = await ninja.rotation.switches(bot, account, change if kind == 'rotation_set' else None, allowed=allowed)
+            result = await ninja.rotation.switches(bot, account, change if kind == 'rotation_set' else None, allowed=allowed, group=event.group_id)
             if kind == 'rotation_set':
                 notice = '设置已保存'
         except CronRequiredError as rejection:
             error = str(rejection)
-            result = await ninja.rotation.switches(bot, account, allowed=allowed)
+            result = await ninja.rotation.switches(bot, account, allowed=allowed, group=event.group_id)
         if result is None or not allowed():
             await self.unavailable(event, '账号不存在或菜单状态已变化，请重新选择账号', tips=ROTATION_TIPS)
             return

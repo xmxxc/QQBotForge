@@ -171,7 +171,8 @@ class PasswordBatches:
     # ---------- selection and confirmation ----------
 
     async def select(
-        self, bot: str, actor: str, accounts: builtins.list[str] | None, *, new_password: str | None = None, admin_group: str | None = None
+        self, bot: str, actor: str, accounts: builtins.list[str] | None, *,
+        new_password: str | None = None, admin_group: str | None = None, guard=None,
     ) -> Record:
         """``accounts=None`` means every account of this Bot now; the snapshot never grows later."""
         if self.closed:
@@ -185,6 +186,8 @@ class PasswordBatches:
         sealed = None if new_password is None else self.tasks.cipher.seal({'bot': bot, 'batch': key, 'new_password': new_password})
 
         def choose(conn: sqlite3.Connection) -> Record:
+            if guard is not None:
+                guard(conn)
             current = self._accounts(conn, bot)
             if accounts is None:
                 targets = list(current)
@@ -241,7 +244,7 @@ class PasswordBatches:
 
         return await self.view(bot, await self.store.atomic(choose))
 
-    async def confirm(self, bot: str, key: str, actor: str, *, admin_group=None, gate=None, item_gate=None) -> Record:
+    async def confirm(self, bot: str, key: str, actor: str, *, admin_group=None, gate=None, item_gate=None, guard=None) -> Record:
         if self.closed:
             raise TaskError('改密执行器已停止')
         runner = uuid4().hex
@@ -252,12 +255,14 @@ class PasswordBatches:
                 raise TaskError('请由选择账号的主人确认')
             if batch['state'] != 'selected':
                 return batch, False  # repeated confirmation: the same batch and its tasks
+            if guard is not None:
+                guard(conn)
             current = self._accounts(conn, bot)
             if batch['all_accounts'] and set(current) != {item['account'] for item in batch['items']}:
-                raise TaskError('账号范围在选择后变化，请重新选择并确认')
+                raise AccountChangedError('账号范围在选择后变化，请重新选择并确认')
             for item in batch['items']:
                 if item['account'] not in current or account_digest(current[item['account']]) != item['digest']:
-                    raise TaskError('账号在选择后变化，请重新选择并确认')
+                    raise AccountChangedError('账号在选择后变化，请重新选择并确认')
             if admin_group and (gate is None or item_gate is None or not gate()):
                 raise GuardRefusedError('本群批次缺少当前授权')
             batch.update(state='running', runner=runner)

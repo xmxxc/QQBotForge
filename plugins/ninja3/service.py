@@ -537,7 +537,7 @@ class Ninja3:
         summary = '，'.join(f'{label} {count}' for label, count in counts.items()) or '无账号'
         lines = [
             f'紧急换密码 · {summary}。',
-            '请在主人菜单的「查看结果」逐个查看，或到后台「忍者必须死3」查看「紧急改密记录」。',
+            '请在主人菜单的「改密记录」逐个查看，或到后台「忍者必须死3」查看「紧急改密记录」。',
         ]
         if any(item.get('status') == 'not_submitted' and item.get('reason') == INTENT_KEY_UNAVAILABLE for item in items):
             lines.append('有账号因改密暂不可用而尚未提交。请先按后台帮助恢复改密，再单独为该账号换密码。')
@@ -1240,13 +1240,17 @@ class Ninja3:
             and self.plugin_available(event.appid)
             and event.is_group
             and not event.is_channel
-            and (event.raw_user_id == menu['actor'] if menu.get('actor') else self.emergency.current(event.appid, event.group_id))
+            and (
+                (not menu.get('owner_management') or self.is_owner(event))
+                and event.raw_user_id == menu['actor']
+                if menu.get('actor') else self.emergency.current(event.appid, event.group_id)
+            )
             and menu['bot'] == event.appid
             and menu['group'] == event.group_id
             and menu['expires_at'] > self.clock()
         )
 
-    async def offer(self, event, title, items, current, *, scoped=False, row_sizes=None):
+    async def offer(self, event, title, items, current, *, scoped=False, row_sizes=None, owner_management=False):
         now = self.clock()
         self.menus = {key: value for key, value in self.menus.items() if value['expires_at'] > now}
         token = uuid4().hex
@@ -1255,7 +1259,8 @@ class Ninja3:
             'group': event.group_id,
             'expires_at': now + 300,
             'actions': [action for _, action in items],
-            'actor': event.raw_user_id if scoped else None,
+            'actor': event.raw_user_id if scoped or owner_management else None,
+            'owner_management': owner_management,
         }
 
         # Query selections are shared. Scoped management actions carry their own gate.
@@ -1288,6 +1293,7 @@ class Ninja3:
     async def menu(self, event):
         bot, group = event.appid, event.group_id
         revision = self.revision(bot)
+        owner = self.is_owner(event)
         try:
             acl = self.access()
             opened = await self.store.get(bot, 'groups', group)
@@ -1301,7 +1307,7 @@ class Ninja3:
                 return (
                     self.unchanged(bot, revision)
                     and self.plugin_available(bot)
-                    and self.emergency.current(bot, group)
+                    and (self.is_owner(event) if owner else self.emergency.current(bot, group))
                     and self.access_provider() is acl
                     and acl.active
                     and acl.generation == snapshot['generation']
@@ -1313,27 +1319,21 @@ class Ninja3:
                     and (emergency_allowed is None or emergency_allowed(event))
                 )
 
-            items = [('账号列表', {'kind': 'list'})]
-            owner = self.is_owner(event)
+            items = [('账号列表', {'kind': 'list'})] if self.emergency.current(bot, group) else []
             emergency_allowed = await self.group_emergency_gate(event)
             if owner:
-                items.append(('修改密码', {'manage': '修改密码'}))
+                items.append(('单账号改密', {'manage': '单账号改密'}))
             if emergency_allowed is not None:
                 state = await self.emergency.status(bot, group=group)
-                items.append(
-                    (
-                        '紧急模式',
-                        {
-                            'manage': '紧急模式',
-                            'allowed': emergency_allowed,
-                            'owner_only': owner,
-                            'expected': self.emergency.transition_state(state),
-                        },
-                    )
-                )
+                active = state['state'] in {'active', 'starting'}
+                label = ('退出本群紧急模式' if active else '开启本群紧急模式') if owner else '紧急模式'
+                items.append((label, {
+                    'manage': '紧急模式', 'allowed': emergency_allowed, 'owner_only': owner,
+                    'expected': self.emergency.transition_state(state), 'operation': 'exit' if owner and active else 'enter',
+                }))
             if owner:
                 items.append(('主人菜单', {'manage': '主人菜单'}))
-            await self.offer(event, '忍者必须死3 菜单', items, current)
+            await self.offer(event, '忍者必须死3 菜单', items, current, owner_management=owner)
             return True
         except (BusinessError, RuntimeError, ValueError, sqlite3.Error, OSError):
             return False
@@ -1378,42 +1378,52 @@ class Ninja3:
                 from core.application import get_app
 
                 app = get_app()
-                menu = app.module_manager.get('owner_menu') if app and app.module_manager else None
-                if menu:
-                    await menu.open(event)
+                owner_menu = app.module_manager.get('owner_menu') if app and app.module_manager else None
+                if owner_menu:
+                    await owner_menu.open(event)
                 else:
                     await self.reply(event, '主人菜单模块未启用')
                 return
-            # Validate current plugin/ACL group scope even for unimplemented actions.
-            if not await self.scope_open(event):
+            owner_management = action.get('owner_only', True)
+            if not await self.scope_open(event, owner_management=owner_management):
                 await self.reply(event, '本群未开放账号查询')
                 return
             # Capture a synchronous scope snapshot for the final send gate.  The
             # preliminary async check above only admits the action; a group close,
             # ACL scope edit, reload or blacklist change while Sender prepares must
-            # suppress even this placeholder prompt.
+            # suppress the confirmation prompt.
             revision = self.revision(event.appid)
             acl = self.access()
             snapshot = await acl.access_snapshot(event.appid, CONSUMER)
 
-            def gate():
-                return self.menu_current(event, menu) and self.is_owner(event) and self.scope_current(event, revision, acl, snapshot)
+            def gate(click):
+                return self.menu_current(click, menu) and self.scope_current(
+                    click, revision, acl, snapshot, owner_management=owner_management)
 
             if emergency_allowed is not None:
                 await self.group_emergency_action(
                     event,
-                    'enter',
+                    action.get('operation', 'enter'),
                     authorized=emergency_allowed,
                     expected=action['expected'],
-                    menu_gate=lambda click: self.menu_current(click, menu) and self.scope_current(click, revision, acl, snapshot),
+                    menu_gate=gate,
                 )
-            else:
-                await self.reply(event, action['manage'] + '尚未交付，当前不可用', gate=gate)
+            elif action['manage'] == '单账号改密':
+                from core.application import get_app
+
+                app = get_app()
+                owner_menu = app.module_manager.get('owner_menu') if app and app.module_manager else None
+                if owner_menu and gate(event):
+                    await owner_menu.ninja_list(
+                        event, event.group_id, 'password_accounts', 0, send_check=lambda: gate(event))
+                elif not owner_menu:
+                    await self.reply(event, '主人菜单模块未启用', gate=lambda: gate(event))
+
         else:
             # Resolve eligibility and credentials anew using the actual sender/clicker.
             await self.query(event, resource=action.get('resource'), page=action.get('page', 0), menu=menu)
 
-    async def scope_open(self, event):
+    async def scope_open(self, event, *, owner_management=False):
         try:
             revision = self.revision(event.appid)
             opened = await self.store.get(event.appid, 'groups', event.group_id)
@@ -1423,7 +1433,7 @@ class Ninja3:
                 self.plugin_available(event.appid)
                 and self.access_provider() is acl
                 and acl.active
-                and self.emergency.current(event.appid, event.group_id)
+                and (self.is_owner(event) if owner_management else self.emergency.current(event.appid, event.group_id))
                 and (event.appid, CONSUMER) not in acl.scope_pending
                 and self.unchanged(event.appid, revision)
                 and opened
@@ -1433,7 +1443,7 @@ class Ninja3:
         except (BusinessError, RuntimeError, ValueError, sqlite3.Error, OSError):
             return False
 
-    def scope_current(self, event, revision, acl, snapshot):
+    def scope_current(self, event, revision, acl, snapshot, *, owner_management=False):
         """Synchronous scope freshness check used after the final async read."""
         state = acl.scope_states.get((event.appid, CONSUMER))
         policy = snapshot['functions'].get(FUNCTION)
@@ -1442,7 +1452,7 @@ class Ninja3:
             and self.plugin_available(event.appid)
             and self.access_provider() is acl
             and acl.active
-            and self.emergency.current(event.appid, event.group_id)
+            and (self.is_owner(event) if owner_management else self.emergency.current(event.appid, event.group_id))
             and state is not None
             and acl.generation == snapshot['generation']
             and state['version'] == snapshot['version']
@@ -1497,7 +1507,7 @@ class Ninja3:
                 return True
         if content not in {'', '菜单', '账号列表'} or (not content and not event.is_at_self):
             return False
-        if not await self.scope_open(event):
+        if not await self.scope_open(event, owner_management=content != '账号列表' and self.is_owner(event)):
             return False
         if content == '账号列表':
             await self.query(event)

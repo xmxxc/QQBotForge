@@ -133,13 +133,13 @@ async def test_management_prompt_rechecks_menu_after_sender_preparation(ninja, w
     await host.say('菜单', user='owner-a')
     manage = keyboard(wire.sent[0])[1]
     wire.sent.clear()
-    wire.marker = '尚未交付'
+    wire.marker = '主人菜单模块未启用'
     await run(host, wire, 'expiry', None, clock, lambda: host.click(manage, user='owner-a', group='group-a'))
     assert len(wire.sent) == 1 and CHANGED in wire.texts()[0]
 
 
 async def test_management_prompt_rechecks_scope_after_sender_preparation(ninja, wire):
-    """Closing the plugin group while preparing a placeholder must block it."""
+    """Closing the plugin group during send preparation invalidates the shortcut."""
     host = ninja
     await host.setup()
     clock = [1000]
@@ -148,7 +148,7 @@ async def test_management_prompt_rechecks_scope_after_sender_preparation(ninja, 
     await host.say('菜单', user='owner-a')
     manage = keyboard(wire.sent[0])[1]
     wire.sent.clear()
-    wire.marker = '尚未交付'
+    wire.marker = '主人菜单模块未启用'
     await run(host, wire, 'close_group', None, clock, lambda: host.click(manage, user='owner-a', group='group-a'))
     assert len(wire.sent) == 1 and CHANGED in wire.texts()[0]
-    assert '尚未交付' not in wire.texts()[0]
+    assert '主人菜单模块未启用' not in wire.texts()[0]
