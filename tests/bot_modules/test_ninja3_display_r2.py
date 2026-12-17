@@ -51,7 +51,7 @@ async def test_pause_detail_uses_native_owner_identity(changing, union_mode, nat
 async def test_owner_entry_points_use_native_identity(changing, union_mode, native_id, union_id, owner, command):
     host = changing
     cfg.set_bot_setting('bot-a', 'identity.use_union_id_for_group', union_mode)
-    if command == '菜单':
+    if command in {'菜单', '忍3'}:
         cfg.set_bot_setting('bot-a', 'non_at_message.enabled', True)
         reply = await host.say(command, user=native_id, union_id=union_id, at_bot=False, event_type='GROUP_MESSAGE_CREATE')
     else:

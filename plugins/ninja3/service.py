@@ -1499,6 +1499,7 @@ class Ninja3:
                     menu_gate=lambda click: self.menu_current(click, menu), after=self.menu,
                 )
                 return
+            revision = self.revision(event.appid)
             opened = await self.store.get(event.appid, 'groups', event.group_id)
             if not opened or not opened['enabled'] or opened.get('scope_version') != action.get('scope'):
                 await self.reply(event, '本群开放范围已变化，请重新打开菜单')
@@ -1510,7 +1511,21 @@ class Ninja3:
                 elif owner_menu:
                     await owner_menu.ninja_list(event, event.group_id, 'password_accounts', 0, back=('shortcut',))
                 else:
-                    await self.reply(event, '主人菜单模块未启用')
+                    try:
+                        acl = self.access()
+                        snapshot = await acl.access_snapshot(event.appid, CONSUMER)
+                    except (BusinessError, RuntimeError, ValueError, sqlite3.Error, OSError):
+                        await self.reply(event, CHANGED)
+                        return
+
+                    def gate():
+                        return (
+                            self.menus.get(token) is menu
+                            and self.menu_current(event, menu)
+                            and self.scope_current(event, revision, acl, snapshot, owner_management=True)
+                        )
+
+                    await self.reply(event, '主人菜单模块未启用', gate=gate)
 
         else:
             # Resolve eligibility and credentials anew using the actual sender/clicker.
