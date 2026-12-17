@@ -955,12 +955,12 @@ async def test_emergency_menu_requires_new_confirmation_when_accounts_change(men
 
 @pytest.mark.parametrize('replaced_emergency', [False, True])
 async def test_emergency_results_and_confirmed_exit_stay_in_owner_private_chat(menu, changing, monkeypatch, replaced_emergency):
-    from test_ninja3_emergency import wait_emergency
+    from test_ninja3_emergency import confirm_global, wait_emergency
 
     h = menu
     await h.setup(name='另一个失败账号')
     monkeypatch.setattr(h.tasks.cipher, '_fernet', None)
-    await h.event('忍3紧急模式', user='owner-a')
+    await confirm_global(h, '忍3紧急模式')
     await wait_emergency(h)
 
     await h.say('主人菜单', user='owner-a')

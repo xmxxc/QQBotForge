@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from account_host import account_host as account_host  # noqa: F401
+from cryptography.fernet import Fernet
 from test_access_control import access_host as access_host  # noqa: F401
 from test_access_control import lifecycle_done, platform_member, request
 from test_ninja3 import SECRET, acl_request
@@ -500,6 +501,116 @@ async def test_account_plan_cannot_revive_after_same_cycle_fact_refresh(configur
     assert (await service.revalidate_plan(await service.plan(**args, ids=[h.primary['id']]), **args))()
     with pytest.raises(TargetStateChangedError):
         await service.revalidate_plan(old, **args)
+
+
+async def test_admin_emergency_dispatch_and_confirmed_exit_after_group_closes(configured):
+    h = configured
+    p = h.ninja()
+    await role(h)
+    await toggle(h, 'emergency', False)
+    assert await h.say('忍3本群紧急模式', user=FIRST) == []
+    await toggle(h, 'emergency', True)
+    assert await h.say('忍3本群紧急模式', user=MEMBER) == []
+
+    assert '将暂停本群成员查询' in str(await h.say('忍3本群紧急模式', user=FIRST))
+    start = button(h, '确认开启')
+    for user, group, bot in ((SECOND, GROUP, BOT), (FIRST, 'group-b', BOT), (FIRST, GROUP, 'bot-b')):
+        assert await click(h, start, user=user, group=group, bot=bot) == ['已失效']
+    assert p.emergency.current(BOT, GROUP)
+    assert '已开启' in str(await click(h, start, user=FIRST))
+    await asyncio.gather(*p.emergency.runners.values())
+    assert not p.emergency.active(BOT) and not p.emergency.current(BOT, GROUP)
+    assert p.emergency.current(BOT, 'group-b') and p.emergency.current('bot-b', GROUP)
+    assert '已开启' in str(await h.say('忍3本群紧急状态', user=FIRST))
+    assert await click(h, start, user=FIRST) == ['已失效']
+
+    assert (await h.ninja_api('POST', 'groups', {'group': GROUP, 'enabled': False}))[0] == 200
+    await h.say('忍3退出本群紧急模式', user=FIRST)
+    assert '已取消' in str(await click(h, button(h, '取消'), user=FIRST))
+    assert not p.emergency.current(BOT, GROUP)
+    await h.say('忍3退出本群紧急模式', user=FIRST)
+    assert '已退出' in str(await click(h, button(h, '确认退出'), user=FIRST))
+    assert p.emergency.current(BOT, GROUP)
+    assert not (await p.store.get(BOT, 'groups', GROUP))['enabled']
+
+
+async def test_admin_emergency_revocation_stops_pending_submit_and_allows_takeover(configured, tmp_path):
+    from plugins.ninja3.password_protocol import ChangeResult, ErrorCode, RemoteStatus, Stage
+
+    h = configured
+    p = h.ninja()
+    await role(h)
+    await role(h, SECOND)
+    key = tmp_path / 'emergency-intents.key'
+    key.write_bytes(Fernet.generate_key())
+    key.chmod(0o600)
+    p.password_tasks.cipher = type(p.password_tasks.cipher)(str(key))
+    ready, release = asyncio.Event(), asyncio.Event()
+    submissions = []
+
+    async def change(values, *, before_submit):
+        ready.set()
+        await release.wait()
+        await before_submit()
+        submissions.append(values.phone)
+        return ChangeResult(Stage.SUBMIT, RemoteStatus.REPORTED_SUCCESS, ErrorCode.NONE)
+
+    p.password_tasks.protocol = change
+    await h.say('忍3本群紧急模式', user=FIRST)
+    await click(h, button(h, '确认开启'), user=FIRST)
+    try:
+        await asyncio.wait_for(ready.wait(), timeout=5)
+        await role(h, grant=False)
+        await role(h)
+    finally:
+        release.set()
+        await asyncio.gather(*p.emergency.runners.values())
+    interrupted = await p.emergency.status(BOT, group=GROUP)
+    assert (interrupted['phase'], interrupted['error'], submissions) == ('interrupted', 'authority_lost', [])
+    assert not p.emergency.current(BOT, GROUP)
+
+    await h.say('忍3本群紧急模式', user=SECOND)
+    await click(h, button(h, '确认继续'), user=SECOND)
+    await asyncio.gather(*p.emergency.runners.values())
+    assert len(submissions) == 1
+    assert (await p.emergency.status(BOT, group=GROUP))['phase'] == 'complete'
+    assert not p.emergency.current(BOT, GROUP)
+
+
+@pytest.mark.parametrize('change', ['regrant', 'switch', 'same-cycle'])
+async def test_admin_emergency_cards_do_not_revive(configured, change):
+    h = configured
+    p = h.ninja()
+    await role(h)
+    await h.say('菜单', user=FIRST)
+    menu = button(h, '紧急模式')
+    await h.say('忍3本群紧急模式', user=FIRST)
+    old = button(h, '确认开启')
+
+    if change == 'regrant':
+        await role(h, grant=False)
+        await role(h)
+    elif change == 'switch':
+        await toggle(h, 'emergency', False)
+        await toggle(h, 'emergency', True)
+    else:
+        before = await h.state.fact(BOT, GROUP, FIRST)
+        await h.state.refresh(BOT, GROUP)
+        after = await h.state.fact(BOT, GROUP, FIRST)
+        assert after['member']['cycle'] == before['member']['cycle']
+        assert after['version'] != before['version']
+
+    assert (await admins(h).identity(BOT, GROUP, FIRST))['emergency']
+    assert await click(h, old, user=FIRST) == ['已失效']
+    count = len(h.sender.keyboards)
+    assert await click(h, menu, user=FIRST) == ['菜单已失效，请重新发送：菜单']
+    assert len(h.sender.keyboards) == count
+    assert p.emergency.current(BOT, GROUP)
+    await h.say('菜单', user=FIRST)
+    assert '将暂停本群成员查询' in str(await click(h, button(h, '紧急模式'), user=FIRST))
+    assert '已开启' in str(await click(h, button(h, '确认开启'), user=FIRST))
+    await asyncio.gather(*p.emergency.runners.values())
+    assert not p.emergency.current(BOT, GROUP)
 
 
 async def test_single_target_batch_keeps_both_switch_versions(configured):

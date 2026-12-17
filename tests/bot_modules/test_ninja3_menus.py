@@ -87,8 +87,9 @@ async def test_owner_menu_is_shared_but_management_rechecks_owner(ninja):
         await h.click(b['data'], user='owner-a', group='group-a')
         if b['text'] == '紧急模式':
             messages = h.texts()
-            assert any('私聊' in message and '主人菜单' in message for message in messages)
+            assert any('将暂停本群成员查询' in message and '2 个开放且启用的账号' in message for message in messages)
             assert all('账号A' not in message and '账号B' not in message for message in messages)
+            assert [button['text'] for button in buttons(h)] == ['确认开启', '取消']
             assert (await h.ninja_api('GET', 'emergency'))[1]['data']['state'] == 'inactive'
         elif b['text'] == '主人菜单':
             assert h.texts() == ['主人菜单模块未启用']

@@ -43,6 +43,9 @@ async def load():
         candidate.close()
         _ctx.log.error(UNAVAILABLE)
         raise
+    app = get_app()
+    if app and app.hook_manager:
+        candidate.group_lifecycle = app.hook_manager.group_lifecycle.subscribe(candidate.on_group_lifecycle, owner='ninja3')
     _instance = candidate
     if app := get_app():
         app.hook_manager.register('group_state_available', group_state_available, owner='ninja3')
@@ -74,8 +77,7 @@ async def unload():
 )
 async def owner_entry(event, _match):
     if event.event_type == 'GROUP_MESSAGE_CREATE' and not any(
-        isinstance(mention, dict) and mention.get('is_you') is True and mention.get('bot') is True
-        for mention in event.mentions
+        isinstance(mention, dict) and mention.get('is_you') is True and mention.get('bot') is True for mention in event.mentions
     ):
         return
     if _instance is not None:
@@ -83,7 +85,7 @@ async def owner_entry(event, _match):
 
 
 @handler(
-    r'^(?:忍3(?:批量(?:改密|确认|任务|取消)|改密|确认|重试|任务|取消|恢复|核验|放弃|紧急模式|退出紧急模式|紧急状态)(?:\s.*)?|账号列表|账号\s+\S.*|忍3)$',
+    r'^(?:忍3(?:批量(?:改密|确认|任务|取消)|改密|确认|重试|任务|取消|恢复|核验|放弃|紧急模式|退出紧急模式|紧急状态)(?:\s.*)?|忍3(?:本群紧急模式|退出本群紧急模式|本群紧急状态)|账号列表|账号\s+\S.*|忍3)$',
     name='忍者必须死3',
     priority=20,
     block=True,
@@ -94,7 +96,10 @@ async def entry(event, _match):
         await event.reply('忍者必须死3 未加载，请联系主人')
         return
     content = (event.content or '').strip()
-    if content.startswith(('忍3紧急模式', '忍3退出紧急模式', '忍3紧急状态')):
+    group_action = {'忍3本群紧急模式': 'enter', '忍3退出本群紧急模式': 'exit', '忍3本群紧急状态': 'status'}.get(content)
+    if group_action:
+        await _instance.group_emergency_action(event, group_action)
+    elif content.startswith(('忍3紧急模式', '忍3退出紧急模式', '忍3紧急状态')):
         await _instance.emergency_command(event)
     elif content.startswith(('忍3批量', '忍3改密', '忍3确认', '忍3重试', '忍3任务', '忍3取消', '忍3恢复', '忍3核验', '忍3放弃')):
         await _instance.password_command(event)
