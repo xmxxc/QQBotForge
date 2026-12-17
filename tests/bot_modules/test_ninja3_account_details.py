@@ -192,6 +192,6 @@ async def test_rebind_at_task_write_refreshes_original_account_list_page(changin
     monkeypatch.setattr(h.tasks, 'select', rebind_before_select)
     replies = await press(h, '确认')
     assert '目标状态已变化' in str(replies)
-    assert '账号详情 · 第 2 页' in str(replies)
+    assert sum('账号详情 · 第 2 页' in reply for reply in replies) == 1
     assert not await h.tasks.list('bot-a')
     assert not h.center.requests

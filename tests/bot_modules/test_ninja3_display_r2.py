@@ -51,15 +51,25 @@ async def test_pause_detail_uses_native_owner_identity(changing, union_mode, nat
 async def test_owner_entry_points_use_native_identity(changing, union_mode, native_id, union_id, owner, command):
     host = changing
     cfg.set_bot_setting('bot-a', 'identity.use_union_id_for_group', union_mode)
-    reply = await host.say(command, user=native_id, union_id=union_id, mentions=['MEMBERB'] if command == '授权' else [])
+    if command == '菜单':
+        cfg.set_bot_setting('bot-a', 'non_at_message.enabled', True)
+        reply = await host.say(command, user=native_id, union_id=union_id, at_bot=False, event_type='GROUP_MESSAGE_CREATE')
+    else:
+        reply = await host.say(command, user=native_id, union_id=union_id, mentions=['MEMBERB'] if command == '授权' else [])
     if command == '授权':
         assert reply == ['已授权 显示名（…BERB）在 未知群（…up-a） 查询忍3开放账号，长期有效'] if owner else reply == ['仅主人可以授权']
     elif command.startswith('忍3') and command.endswith('改密'):
         assert ('尚未选择账号' in str(reply)) == owner
         assert ('仅主人可以操作改密任务' in str(reply)) == (not owner)
     elif command == '菜单':
-        labels = [button['text'] for row in host.sender.keyboards[-1] for button in row]
-        assert ('紧急模式' in labels) == owner
+        buttons = {button['text']: button['data'] for row in host.sender.keyboards[-1] for button in row}
+        assert ('紧急模式' in buttons) == owner
+        assert '开启本群紧急模式' not in buttons
+        if owner:
+            await host.click(buttons['紧急模式'], user='MEMBERA', group='group-a')
+            assert host.texts() == ['仅主人可用']
+            await host.click(buttons['紧急模式'], user=native_id, group='group-a')
+            assert '将暂停本群成员查询' in str(host.texts())
     elif command == '忍3紧急状态':
         pushes = [message for message in host.sender.messages if message[0] == 'push' and '紧急模式：' in message[2]]
         assert bool(pushes) == owner

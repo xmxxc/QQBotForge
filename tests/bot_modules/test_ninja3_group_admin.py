@@ -513,7 +513,8 @@ async def test_account_plan_cannot_revive_after_same_cycle_fact_refresh(configur
 
 
 @pytest.mark.parametrize('exit_actor', [FIRST, OWNER])
-async def test_admin_emergency_dispatch_and_confirmed_exit_after_group_closes(configured, exit_actor):
+@pytest.mark.parametrize('close_group', [False, True])
+async def test_admin_emergency_dispatch_and_confirmed_exit_after_group_loses_scope(configured, exit_actor, close_group):
     h = configured
     p = h.ninja()
     await role(h)
@@ -534,14 +535,17 @@ async def test_admin_emergency_dispatch_and_confirmed_exit_after_group_closes(co
     assert '已开启' in str(await h.say('忍3本群紧急状态', user=FIRST))
     assert await click(h, start, user=FIRST) == ['已失效']
 
-    assert (await h.ninja_api('POST', 'groups', {'group': GROUP, 'enabled': False}))[0] == 200
+    if close_group:
+        assert (await h.ninja_api('POST', 'groups', {'group': GROUP, 'enabled': False}))[0] == 200
+    else:
+        assert (await h.ninja_api('PATCH', f'accounts/{h.primary["id"]}', {'open_groups': []}))[0] == 200
     await h.say('忍3退出本群紧急模式', user=exit_actor)
     assert '已取消' in str(await click(h, button(h, '取消'), user=exit_actor))
     assert not p.emergency.current(BOT, GROUP)
     await h.say('忍3退出本群紧急模式', user=exit_actor)
     assert '已退出' in str(await click(h, button(h, '确认退出'), user=exit_actor))
     assert p.emergency.current(BOT, GROUP)
-    assert not (await p.store.get(BOT, 'groups', GROUP))['enabled']
+    assert (await p.store.get(BOT, 'groups', GROUP))['enabled'] is (not close_group)
 
 
 async def test_admin_emergency_revocation_stops_pending_submit_and_allows_takeover(configured, tmp_path):
@@ -774,6 +778,10 @@ async def test_real_mentions_prioritize_owner_shortcut(menu, event_type):
     ):
         first, = await menu.say(command, user=OWNER, event_type=event_type)
         assert first.startswith(title)
+        if command == '菜单':
+            labels = {b['text'] for row in menu.sender.keyboards[-1] for b in row}
+            assert '开启本群紧急模式' in labels
+            assert '紧急模式' not in labels
     await menu.state.confirm_member(BOT, GROUP, FIRST, evidence='synthetic admin', member_role='admin')
     await menu.state.refresh(BOT, GROUP)
     assert not await menu.say('忍3', user=FIRST, event_type=event_type)

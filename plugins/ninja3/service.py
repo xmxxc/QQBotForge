@@ -710,9 +710,8 @@ class Ninja3:
             async def run(click, offered):
                 try:
                     message = await self._change_global_emergency(action == 'exit', bot, *offered, lambda: authorized(click))
-                except EmergencyAccountsChangedError:
-                    await refresh(click)
-                    return
+                except EmergencyAccountsChangedError as error:
+                    raise owner_commands.TargetStateChangedError from error
                 except EmergencyError as error:
                     message = str(error)
                     if action == 'exit':
@@ -906,9 +905,8 @@ class Ninja3:
                             allowed=lambda: authorized(click), require_accounts=require_accounts,
                         )
                         message = '本群紧急模式已开启，成员查询已暂停。发送“忍3本群紧急状态”查看处理进度。'
-                except EmergencyAccountsChangedError:
-                    await refresh(click)
-                    return
+                except EmergencyAccountsChangedError as error:
+                    raise owner_commands.TargetStateChangedError from error
                 except EmergencyError as error:
                     message = str(error)
                     if action == 'exit':

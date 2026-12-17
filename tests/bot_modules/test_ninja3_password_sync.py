@@ -208,13 +208,13 @@ async def test_detail_guard_rechecks_emergency_inside_save(menu, monkeypatch):
     await input_event(host, f'同步口令 {NEW}')
     confirmed = button(host, '确认同步')
     ninja = host.ninja()
-    original_save = ninja.store.sync_password
+    original_save = ninja.store._sync_password
 
     async def paused_at_save(*args, **kwargs):
         monkeypatch.setattr(ninja.emergency, 'current', lambda *_: False)
         return await original_save(*args, **kwargs)
 
-    monkeypatch.setattr(ninja.store, 'sync_password', paused_at_save)
+    monkeypatch.setattr(ninja.store, '_sync_password', paused_at_save)
     await host.click(confirmed, user=OWNER)
     assert host.texts()[-1] == '同步已失效，请重新选择账号'
     assert (await saved(host))['password'] == SECRET
