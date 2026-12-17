@@ -95,7 +95,7 @@ async def test_emergency_checks_confirmed_identity_when_handing_off_each_account
             finish_first.set()
             await asyncio.wait_for(second_selected.wait(), 5)
         old = await peer.get(BOT, 'accounts', 'second')
-        await peer.put(BOT, 'accounts', 'second', {**old, 'login': REBOUND_LOGIN}, base=old)
+        await peer._put_account(BOT, 'second', {**old, 'login': REBOUND_LOGIN}, base=old)
         rebound = await peer.get(BOT, 'accounts', 'second')
     finally:
         finish_first.set()
@@ -205,7 +205,7 @@ async def test_emergency_resume_reconfirms_legacy_items_and_keeps_existing_task(
     state, accounts = await mode.review_entry(BOT)
     assert state[-1] == 'interrupted' and not handoff.submissions
     old = await peer.get(BOT, 'accounts', 'second')
-    await peer.put(BOT, 'accounts', 'second', {**old, 'login': REBOUND_LOGIN}, base=old)
+    await peer._put_account(BOT, 'second', {**old, 'login': REBOUND_LOGIN}, base=old)
     with pytest.raises(EmergencyError, match='账号已变化'):
         await mode.enter(BOT, expected=state, expected_accounts=accounts)
     state, accounts = await mode.review_entry(BOT)

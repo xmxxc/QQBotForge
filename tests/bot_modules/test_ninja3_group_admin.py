@@ -444,6 +444,31 @@ async def test_account_scope_plans_and_independent_emergency(configured):
         await service.revalidate_plan(plan, item=h.primary['id'], **args)
 
 
+@pytest.mark.parametrize('field, temporary', [('enabled', False), ('open_groups', []), ('login', 'synthetic-other-login')])
+async def test_account_plan_cannot_revive_after_legacy_account_edit(configured, field, temporary):
+    from plugins.ninja3.owner_commands import TargetStateChangedError
+
+    h = configured
+    await role(h)
+    key = h.primary['id']
+    store = h.ninja().store
+    account = await store.get(BOT, 'accounts', key)
+    account.pop('scope_version')
+    await store.put(BOT, 'accounts', key, account)
+    service = admins(h)
+    args = dict(bot=BOT, group=GROUP, actor=FIRST, permission='single')
+    old = await service.plan(**args, ids=[key])
+    assert old.targets[0].scope_version is None
+
+    for value in (temporary, account[field]):
+        assert (await h.ninja_api('PATCH', 'accounts/' + key, {field: value}))[0] == 200
+
+    fresh = await service.plan(**args, ids=[key])
+    assert (await service.revalidate_plan(fresh, **args))()
+    with pytest.raises(TargetStateChangedError):
+        await service.revalidate_plan(old, **args)
+
+
 async def test_account_plan_cannot_revive_after_same_cycle_fact_refresh(configured):
     from plugins.ninja3.owner_commands import TargetStateChangedError
 

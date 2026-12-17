@@ -337,7 +337,7 @@ class Ninja3:
             was_enabled = old['enabled'] if old else None
             account.update(data)
             with self.writing(bot):
-                await self.store.put(bot, 'accounts', account['id'], account, base=old, expected_target=expected_target)
+                await self.store._put_account(bot, account['id'], account, base=old, expected_target=expected_target)
             log.info(f'[{bot}] 保存账号 {account["id"]} 启用={account["enabled"]} 开放群={len(account["open_groups"])}')
             # Only creation or an actual enablement change touches authorization; editing
             # other fields never lifts a restriction the owner set in the authorization page.
