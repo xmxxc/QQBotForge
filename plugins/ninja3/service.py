@@ -58,10 +58,10 @@ GRANT = {
 NOTICE_WINDOW = 600
 # Match fixed words before considering an exact account alias.
 ALIAS_RESERVED = re.compile(
-    r'/?(?:忍3(?:选择|批量(?:改密|确认|任务|取消)|改密|确认|重试|任务|取消|恢复|核验|放弃'
+    r'/?(?:忍3(?:选择|同步密码|同步操作|批量(?:改密|确认|任务|取消)|改密|确认|重试|任务|取消|恢复|核验|放弃'
     r'|(?:退出)?(?:本群)?紧急模式|(?:本群)?紧急状态)?'
     r'|菜单|账号列表|账号|管理员菜单|主人菜单|主人命令|账号详情|改密|修改密码|自动改密|同步密码|改密记录|授权管理|群状态|紧急模式|本群紧急模式|全局紧急模式|单账号改密'
-    r'|授权(?:管理员)?|撤销(?:管理员)?|拉黑|解除拉黑|确认在群|为什么)(?:\s|$)'
+    r'|授权(?:管理员|查密)?|撤销(?:管理员|查密)?|拉黑|解除拉黑|确认在群|为什么)(?:\s|$)'
 )
 ACCOUNT_FIELDS = {'name', 'login', 'password', 'description', 'url', 'enabled', 'open_groups'}
 GROUP_FIELDS = {'group', 'name', 'enabled', 'auto_grant'}
@@ -311,11 +311,13 @@ class Ninja3:
     def public(account):
         return {k: v for k, v in account.items() if k not in {'password', 'identity_version', 'scope_version', 'password_version'}}
 
-    async def sync_local_password(self, bot, key, password, *, expected_target, group=None, allowed=None):
+    async def sync_local_password(self, bot, key, password, *, expected_target, group=None, allowed=None, guard=None):
         """Caller holds the plugin lock and supplies its final authorization check."""
         text(password, '密码', required=True)
         with self.writing(bot):
-            return await self.store.sync_password(bot, key, password, expected_target=expected_target, group=group, allowed=allowed)
+            return await self.store.sync_password(
+                bot, key, password, expected_target=expected_target, group=group, allowed=allowed, guard=guard,
+            )
 
     async def validate_account(self, bot, data, key='', *, create=False):
         if not isinstance(data, dict) or set(data) - ACCOUNT_FIELDS:
@@ -1356,7 +1358,7 @@ class Ninja3:
             for size in row_sizes:
                 rows.append(buttons[offset : offset + size])
                 offset += size
-        if scoped:
+        if scoped or owner_management:
             for button in buttons:
                 button['list'] = [event.raw_user_id]
         markdown = cfg.get_bot_setting(event.appid, 'message.use_markdown', True)
@@ -1441,7 +1443,7 @@ class Ninja3:
                 await self.reply(event, '菜单已失效，请重新发送：账号列表')
             return
         action = menu['actions'][number - 1]
-        if menu.get('actor') and not menu.get('owner_management'):
+        if menu.get('actor'):
             if event.event_type == 'INTERACTION_CREATE':
                 raw = event.interaction_data or {}
                 if (
@@ -1456,11 +1458,10 @@ class Ninja3:
                     )
                 ):
                     return
-            await self.admin_menu.select(event, action)
-            return
-        if action.get('kind') == 'password_sync':
-            await self.password_sync.open(event, account_id=action.get('resource'))
-        elif 'manage' in action:
+            if not menu.get('owner_management'):
+                await self.admin_menu.select(event, action)
+                return
+        if 'manage' in action:
             emergency_allowed = action.get('allowed') if action['manage'] == '紧急模式' else None
             if emergency_allowed is not None and not emergency_allowed(event):
                 message = '仅主人可以管理' if action['owner_only'] and not self.is_owner(event) else '菜单已失效，请重新发送：菜单'
@@ -1482,13 +1483,13 @@ class Ninja3:
             opened = await self.store.get(event.appid, 'groups', event.group_id)
             if not opened or not opened['enabled'] or opened.get('scope_version') != action.get('scope'):
                 await self.reply(event, '本群开放范围已变化，请重新打开菜单')
-            elif owner_menu and self.menu_current(event, menu):
-                if action['manage'] == '单账号改密':
+            elif self.menu_current(event, menu):
+                if action['manage'] == '同步密码':
+                    await self.password_sync.open(event, back=self.menu)
+                elif owner_menu:
                     await owner_menu.ninja_list(event, event.group_id, 'password_accounts', 0, back=('shortcut',))
-                elif action['manage'] == '同步密码':
-                    await owner_menu.dispatch(event, event.group_id, ('sync_password',), {})
-            elif not owner_menu:
-                await self.reply(event, '主人菜单模块未启用')
+                else:
+                    await self.reply(event, '主人菜单模块未启用')
 
         else:
             # Resolve eligibility and credentials anew using the actual sender/clicker.
@@ -1552,8 +1553,9 @@ class Ninja3:
             self_mentioned
             and not event.is_at_other_bot
             and not event.is_at_all
-            and content in {'授权查密', '撤销查密'}
-            and await self.admin_menu.member_command(event, content == '授权查密')
+            and content in {'授权', '撤销', '授权查密', '撤销查密'}
+            and not self.is_owner(event)
+            and await self.admin_menu.member_command(event, content in {'授权', '授权查密'})
         ):
             return True
         # Exact commands only. Interceptors precede the framework non-@ admission gate.
@@ -1569,7 +1571,7 @@ class Ninja3:
         if match:
             await self.select(event, match[1], int(match[2]))
             return True
-        if self_mentioned and not event.is_at_other_bot and not event.is_at_other_user and not event.is_at_all:
+        if self_mentioned and len(event.mentions) == 1 and not (event.is_at_other_bot or event.is_at_other_user or event.is_at_all):
             if content in {'', '菜单', '忍3', '管理员菜单'}:
                 if self.is_owner(event):
                     owner_menu = self.owner_menu()
@@ -1604,7 +1606,9 @@ class Ninja3:
                 else:
                     await self.admin_menu.shortcut(event, command, alias)
                 return True
-        if content not in {'', '菜单', '账号列表'} or (not content and not event.is_at_self):
+        if content in {'', '菜单'} and (event.is_at_other_bot or event.is_at_other_user or event.is_at_all):
+            return False
+        if content not in {'', '菜单', '账号列表'} or (not content and not self_mentioned):
             return False
         if not await self.scope_open(event, owner_management=content != '账号列表' and self.is_owner(event)):
             return False

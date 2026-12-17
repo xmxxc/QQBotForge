@@ -3,14 +3,17 @@
 import asyncio
 import re
 import sqlite3
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from uuid import uuid4
 
 from core.base.config import cfg
+from core.message.event import Event
 from core.message.parsers.base import MessageUtils
 from core.message.sensitive import LEADING_TEXT_MENTION, NINJA3_SYNC_PREFIX
 
 from . import group_admin, service
+from .owner_commands import TargetStateChangedError
 from .storage import AccountLockedError
 
 TTL = 300
@@ -30,6 +33,9 @@ class Session:
     selected: tuple | None = None
     password: str | None = field(default=None, repr=False)
     timer: asyncio.TimerHandle | None = field(default=None, repr=False)
+    plan: group_admin.AccountPlan | None = None
+    guard: Callable[[sqlite3.Connection, Event], object] | None = None
+    back: Callable[[Event], Awaitable[object]] | None = None
 
 
 class PasswordSync:
@@ -114,14 +120,14 @@ class PasswordSync:
             **({'list': [event.raw_user_id]} if event.group_id else {}),
         }
 
-    async def card(self, event, session, prompt, actions):
+    async def card(self, event, session, prompt, actions, current):
         key = self.context(event)
         buttons = [self.button(event, session, label, action) for label, action in actions]
         rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
         token = session.token
 
         def gate():
-            return self.live(key, session) and session.token == token
+            return self.live(key, session) and session.token == token and current()
 
         if cfg.get_bot_setting(event.appid, 'message.use_markdown', True) and len(rows) <= 5:
             outcome = await self.plugin.reply(event, prompt, buttons=rows, gate=gate)
@@ -130,13 +136,16 @@ class PasswordSync:
         options = '\n'.join(f'{label}：忍3同步操作 {token} {action}' for label, action in actions)
         await self.plugin.reply(event, f'{prompt}\n{options}', msg_type=0, gate=gate)
 
-    async def open(self, event, *, account_id=None, name=None):
+    async def open(self, event, *, account_id=None, name=None, plan=None, guard=None, back=None):
         """Menu entry point. A trusted account ID or an exact name skips the directory."""
         key = self.context(event)
         bot, group, _ = key
         try:
             async with self.plugin.lock:
+                revision = self.plugin.revision(bot)
                 authority, allowed = await self.authority(event)
+                if plan is not None:
+                    account_id = plan.targets[0].id
                 targets = tuple(
                     (key, label, version, bool(groups - {group} if group else groups))
                     for key, label, enabled, version, groups in await self.plugin.store.sync_targets(bot)
@@ -146,42 +155,69 @@ class PasswordSync:
                     targets = tuple(row for row in targets if (row[0] == account_id if account_id is not None else row[1] == name))
                 if not targets or not allowed():
                     raise AccountLockedError
-                session = Session(self.plugin.clock() + TTL, authority, targets)
-                self.put(key, session)
+                session = Session(self.plugin.clock() + TTL, authority, targets, plan=plan, guard=guard, back=back)
                 if account_id is not None or name is not None:
                     session.selected = targets[0]
+                    await self.bind_plan(event, session)
+                    await self.check_target(event, session)
+                    plan_gate = await self.plan_gate(event, session)
+                    if not allowed() or (plan_gate is not None and not plan_gate()):
+                        raise AccountLockedError
+                self.put(key, session)
+            def current():
+                return allowed() and self.plugin.unchanged(bot, revision)
+
             if session.selected:
-                await self.prompt(event, session)
+                await self.prompt(event, session, current)
             else:
                 await self.card(event, session, '请选择要同步密码的账号', [
                     *((row[1], str(index)) for index, row in enumerate(targets, 1)), ('取消', 'no'),
-                ])
-        except (service.BusinessError, AccountLockedError):
+                ], current)
+        except (service.BusinessError, AccountLockedError, TargetStateChangedError):
             await self.plugin.reply(event, '当前无可同步的账号，请检查权限或重新选择')
         except (RuntimeError, sqlite3.Error, OSError, ValueError):
             await self.plugin.reply(event, '同步密码暂不可用，请稍后重新选择')
 
-    async def prompt(self, event, session):
+    async def prompt(self, event, session, current):
         warning = '\n接下来发送的密码，群里所有人都能看到。若不适合公开，请取消。' if event.group_id else ''
         shared = SHARED if session.selected[3] else ''
         mention = '@Bot ' if event.group_id else ''
         await self.card(
             event, session, f'账号：{session.selected[1]}{warning}{shared}\n五分钟内发送：{mention}同步口令 <当前密码>',
-            [('取消', 'no')],
+            [('取消', 'no')], current,
         )
+
+    async def bind_plan(self, event, session):
+        stamp = session.authority[0]
+        if isinstance(stamp, group_admin.Authority) and session.plan is None:
+            session.plan = await self.plugin.group_admin.plan(*self.context(event), 'sync', ids=(session.selected[0],))
+        if session.plan is not None and session.plan.authority != stamp:
+            raise TargetStateChangedError
+
+    async def plan_gate(self, event, session):
+        if session.plan is None:
+            return None
+        bot, group, actor = self.context(event)
+        return await self.plugin.group_admin.revalidate_plan(session.plan, bot=bot, group=group, actor=actor, permission='sync')
 
     async def checked(self, event, session):
         key = self.context(event)
         current, allowed = await self.authority(event)
-        if current != session.authority or not self.live(key, session) or not allowed():
+        plan_gate = await self.plan_gate(event, session)
+        if current != session.authority or not self.live(key, session) or not allowed() or (plan_gate is not None and not plan_gate()):
             raise AccountLockedError
-        return allowed
+        return allowed, plan_gate
 
-    async def target_current(self, bot, group, selected):
-        return any(
+    async def check_target(self, event, session):
+        bot, group, _ = self.context(event)
+        selected = session.selected
+        if session.guard is not None:
+            await self.plugin.store.atomic(lambda conn: session.guard(conn, event))
+        if not any(
             row[0] == selected[0] and row[3] == selected[2] and (not group or (row[2] and group in row[4]))
             for row in await self.plugin.store.sync_targets(bot)
-        )
+        ):
+            raise AccountLockedError
 
     async def input(self, event):
         key = self.context(event)
@@ -190,6 +226,8 @@ class PasswordSync:
         raw = getattr(event, 'raw_content', '') or event.content or ''
         raw = raw.lstrip()
         if event.group_id:
+            if event.is_at_other_bot or event.is_at_other_user or event.is_at_all:
+                return False
             if not (event.event_type == 'GROUP_AT_MESSAGE_CREATE' or event.is_at_self):
                 return False
             raw = MessageUtils._AT_PATTERN.sub('', raw, count=1).lstrip() if MessageUtils._AT_PATTERN.match(raw) else raw
@@ -201,8 +239,10 @@ class PasswordSync:
                 session = self.sessions.get(key)
                 if session is None or not session.selected:
                     raise AccountLockedError
-                allowed = await self.checked(event, session)
-                if not await self.target_current(*key[:2], session.selected) or not allowed() or not self.live(key, session):
+                revision = self.plugin.revision(event.appid)
+                allowed, plan_gate = await self.checked(event, session)
+                await self.check_target(event, session)
+                if not allowed() or (plan_gate is not None and not plan_gate()) or not self.live(key, session):
                     raise AccountLockedError
                 if not match or not match[1].strip():
                     message = '请发送：' + ('@Bot ' if event.group_id else '') + '同步口令 <当前密码>'
@@ -219,9 +259,10 @@ class PasswordSync:
             await self.card(
                 event, session, f'账号：{session.selected[1]}\n仅更新机器人保存的密码，未验证游戏密码{shared}',
                 [('确认同步', 'ok'), ('取消', 'no')],
+                lambda: allowed() and self.plugin.unchanged(event.appid, revision),
             )
             return True
-        except (service.BusinessError, AccountLockedError, RuntimeError, sqlite3.Error, OSError, ValueError):
+        except (service.BusinessError, AccountLockedError, TargetStateChangedError, RuntimeError, sqlite3.Error, OSError, ValueError):
             if session is not None:
                 self.drop(key, session)
             await self.plugin.reply(event, SELECTION_EXPIRED)
@@ -234,6 +275,7 @@ class PasswordSync:
             return
         session = self.sessions.get(key)
         selected = None
+        completed = False
         if not session or session.token != token:
             await self.plugin.reply(event, SELECTION_EXPIRED)
             return
@@ -244,29 +286,42 @@ class PasswordSync:
                 if action == 'no':
                     self.drop(key, session)
                     message = '已取消同步密码'
+                    completed = True
                 else:
-                    allowed = await self.checked(event, session)
+                    revision = self.plugin.revision(bot)
+                    allowed, plan_gate = await self.checked(event, session)
                     if action == 'ok' and session.selected and session.password is not None:
                         account, _, expected, _ = session.selected
                         password = session.password
                         self.drop(key, session)
                         await self.plugin.sync_local_password(
                             bot, account, password, expected_target=expected, group=group,
-                            allowed=lambda: self.plugin.clock() < session.expires and allowed(),
+                            allowed=lambda: (
+                                self.plugin.clock() < session.expires and allowed()
+                                and (plan_gate is None or plan_gate(during_write=True))
+                            ),
+                            guard=(lambda conn: session.guard(conn, event)) if session.guard is not None else None,
                         )
                         message = UPDATED
+                        completed = True
                     elif session.selected is None and action.isascii() and action.isdecimal() and len(action) <= 8 and 1 <= int(action) <= len(session.targets):
-                        selected = Session(self.plugin.clock() + TTL, session.authority, (), selected=session.targets[int(action) - 1])
-                        if not await self.target_current(bot, group, selected.selected) or not allowed() or not self.live(key, session):
+                        selected = Session(
+                            self.plugin.clock() + TTL, session.authority, (),
+                            selected=session.targets[int(action) - 1], guard=session.guard, back=session.back,
+                        )
+                        await self.bind_plan(event, selected)
+                        await self.check_target(event, selected)
+                        selection_gate = await self.plan_gate(event, selected)
+                        if not allowed() or (selection_gate is not None and not selection_gate()) or not self.live(key, session):
                             raise AccountLockedError
                         self.put(key, selected)
                         message = None
                     else:
                         raise AccountLockedError
             if selected:
-                await self.prompt(event, selected)
+                await self.prompt(event, selected, lambda: allowed() and self.plugin.unchanged(bot, revision))
                 return
-        except (service.BusinessError, AccountLockedError):
+        except (service.BusinessError, AccountLockedError, TargetStateChangedError):
             if session.token == token:
                 self.drop(key, session)
             message = SELECTION_EXPIRED
@@ -275,3 +330,5 @@ class PasswordSync:
                 self.drop(key, session)
             message = '无法确认是否已保存，请检查后再重新发起'
         await self.plugin.reply(event, message)
+        if completed and session.back is not None:
+            await session.back(event)

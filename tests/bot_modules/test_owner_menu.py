@@ -679,7 +679,7 @@ async def test_ninja_owner_button_opens_menu(menu):
     await h.say('菜单', user='owner-a')
     data = button(h, '主人菜单')
     await h.click(data, user='MEMBERA', group='group-a')
-    assert h.texts() == ['仅主人可用']
+    assert h.texts() == ['菜单已失效，请重新发送：账号列表']
     await h.click(data, user='owner-a', group='group-a')
     assert '主人菜单' in str(h.texts())
 
@@ -871,7 +871,7 @@ async def test_all_groups_recovery_and_bot_isolation(menu):
 async def test_missing_dependencies_are_explicit(menu, monkeypatch):
     h = menu
     await h.say('主人菜单', user='owner-a')
-    data = button(h, '授权')
+    data = button(h, '授权管理')
     original = h.menu().module
     monkeypatch.setattr(h.menu(), 'module', lambda name: None if name == 'access_control' else original(name))
     await h.click(data, user='owner-a', group='group-a')
@@ -968,15 +968,18 @@ async def test_ninja_home_unreadable_emergency_shows_only_retry(menu, monkeypatc
     assert_ninja_home(h, active=False)
 
 
-async def test_sync_password_menu_only_points_to_the_web(menu, changing):
+async def test_private_sync_password_menu_binds_owner_and_returns_home(menu, changing):
     h = menu
     await h.event('主人菜单', user='owner-a')
     await press(h, '忍3管理', group='')
     await h.click(button(h, '同步密码'), user='MEMBERA')
     assert h.texts() == ['仅主人可用']
-    assert await press(h, '同步密码', group='') == [
-        '请在后台「忍者必须死3」选择机器人和账号。'
-    ]
+    prompt, = await press(h, '同步密码', group='')
+    assert prompt == '请选择要同步密码的账号'
+    await press(h, '账号A', group='')
+    replies = await press(h, '取消', group='')
+    assert replies[0] == '已取消同步密码' and replies[1].startswith('忍3管理')
+    assert_ninja_home(h, active=False)
     assert await h.tasks.list('bot-a') == []
     assert not h.center.requests
 
@@ -1419,10 +1422,14 @@ async def test_owner_group_return_keeps_entrance_and_confirmation_parent(menu, c
     assert not h.center.requests
 
 
-@pytest.mark.parametrize('command', ['改密 账号A', '自动改密 账号A', '改密记录'])
+@pytest.mark.parametrize('command', ['改密 账号A', '自动改密 账号A', '改密记录', '同步密码 账号A'])
 async def test_group_cards_are_suppressed_if_scope_changes_while_sender_prepares(menu, changing, monkeypatch, command):
     h = menu
-    await h.select()
+    if command.startswith('同步密码'):
+        await h.state.confirm_member('bot-a', 'group-a', 'owner-a', evidence='synthetic verification')
+        await h.state.refresh('bot-a', 'group-a')
+    else:
+        await h.select()
     send = h.sender.reply
     blocked = []
 

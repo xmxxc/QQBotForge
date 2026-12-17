@@ -164,7 +164,7 @@ class ExtensionStore:
 
         return await self.atomic(read)
 
-    async def sync_password(self, bot, key, password, *, expected_target, group=None, allowed=None):
+    async def sync_password(self, bot, key, password, *, expected_target, group=None, allowed=None, guard=None):
         """Compare and update just the saved password and its delivery window."""
         def save(conn):
             row = self._account_row(conn, bot, key)
@@ -175,6 +175,8 @@ class ExtensionStore:
             if target != expected_target or (group and (not account['enabled'] or group not in groups)):
                 raise AccountLockedError('账号资料已变化，请重新选择')
             self._guard_account(conn, bot, key)
+            if guard is not None:
+                guard(conn)
             if allowed is not None and not allowed():
                 raise AccountLockedError('资格或会话已变化，请重新选择')
             if account['password'] != password:
@@ -213,11 +215,12 @@ class ExtensionStore:
                 self._clear_rotation_window(conn, bot, key)
             saved = dict(record)
             if versioned:
-                if not row or any(old.get(field) != record.get(field) for field in ('enabled', 'open_groups')):
+                # Renaming invalidates directory selections without changing the login identity.
+                if not row or any(old.get(field) != record.get(field) for field in ('enabled', 'open_groups', 'name')):
                     saved['scope_version'] = uuid4().hex
                 elif 'scope_version' in old:
                     saved['scope_version'] = old['scope_version']
-                if row and any(old.get(field) != record.get(field) for field in ('login', 'name')):
+                if row and old.get('login') != record.get('login'):
                     saved['identity_version'] = uuid4().hex
                 elif 'identity_version' in old:
                     saved['identity_version'] = old['identity_version']

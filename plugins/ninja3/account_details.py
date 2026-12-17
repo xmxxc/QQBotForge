@@ -42,8 +42,6 @@ class AccountDetails:
         self.plugin = plugin
         self.cards = {}
         self.confirmations = Confirmations(plugin, prefix='n3:detail', menu=True)
-        # #215 supplies an async handler(event, target, *, guard, back).
-        self.sync_password = None
 
     def allowed(self, event):
         bot = event.appid
@@ -98,7 +96,7 @@ class AccountDetails:
 
         return await self.plugin.store.atomic(read)
 
-    async def open(self, event, *, alias=None, back=None, sync=False):
+    async def open(self, event, *, alias=None, back=None):
         """Owner-menu entry. Scope comes from the actual QQ conversation."""
         if not self.allowed(event):
             await self.plugin.reply(event, '仅主人可在群聊或私聊查看账号详情')
@@ -112,10 +110,7 @@ class AccountDetails:
             for index, (name, target) in enumerate(accounts):
                 if name == alias:
                     location = DetailLocation(target, index // PAGE_SIZE)
-                    if sync:
-                        await self.start_sync(event, location, back)
-                    else:
-                        await self.detail(event, location, back)
+                    await self.detail(event, location, back)
                     return
             await self.plugin.reply(event, '当前聊天中找不到这个账号别名',
                                     gate=lambda: self.allowed(event) and self.plugin.unchanged(event.appid, revision))
@@ -439,8 +434,4 @@ class AccountDetails:
                 await self.changed(click, location, back)
 
         await self.plugin.store.atomic(lambda conn: guard(conn, event))
-        if self.sync_password is None:
-            await self.plugin.reply(event, 'QQ 同步暂不可用，可在后台同步此账号')
-            await return_to_detail(event)
-            return
-        await self.sync_password(event, target, guard=guard, back=return_to_detail)
+        await self.plugin.password_sync.open(event, account_id=target.key, guard=guard, back=return_to_detail)

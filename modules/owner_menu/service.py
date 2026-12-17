@@ -407,14 +407,8 @@ class OwnerMenu:
             await self.open_account_details(event, group, *action[1:])
         elif kind == 'sync_password':
             ninja = self.require_ninja(bot)
-            if len(action) > 1:
-                await ninja.account_details.open(event, alias=action[1], sync=True,
-                                                 back=lambda click: self.ninja_home(click, group))
-            elif entry := getattr(ninja, 'password_sync', None):
-                await entry.open(event)
-            else:
-                await self.show(event, group, '请在后台「忍者必须死3」选择机器人和账号。',
-                                [[('返回', ('ninja',))]])
+            home = action[1] if len(action) > 1 else ('ninja',)
+            await ninja.password_sync.open(event, back=self.ninja_return(ninja, group, home))
         elif kind in {'emergency_review', 'emergency_exit', 'emergency_resume'}:
             await self.offer_emergency_change(event, group, kind, action[1] if len(action) > 1 else None, *action[2:])
         elif kind == 'emergency_scope':
@@ -570,10 +564,12 @@ class OwnerMenu:
 
     async def ninja_shortcut(self, event, command, alias):
         bot, group = event.appid, event.group_id
+        if not self.active or not self.is_owner(event):
+            return
         ninja = self.require_ninja(bot)
         home = ('ninja', ('shortcut',))
         if command == '账号详情':
-            await ninja.account_details.open(event, alias=alias, back=lambda click: self.dispatch(click, group, home, {}))
+            await ninja.account_details.open(event, alias=alias, back=self.ninja_return(ninja, group, home))
         elif command in {'授权管理', '群状态'} and alias is None:
             facts = self.module('group_state')
             snapshot = await facts.snapshot(bot) if facts else None
@@ -602,7 +598,7 @@ class OwnerMenu:
                 kind = 'emergency_exit' if state['state'] in {'active', 'starting'} else 'emergency_review'
                 await self.offer_emergency_change(event, group, kind, ninja.emergency.transition_state(state), ('shortcut',))
         elif command == '同步密码':
-            await self.dispatch(event, group, ('sync_password', alias) if alias else ('sync_password',), {})
+            await ninja.password_sync.open(event, name=alias, back=self.ninja_return(ninja, group, home))
         elif command in {'改密', '单账号改密', '自动改密', '改密记录'}:
             kind = 'rotation_accounts' if command == '自动改密' else 'password_accounts'
             parent = (kind, 0, home)
@@ -620,14 +616,16 @@ class OwnerMenu:
             else:
                 await self.offer_password_change(event, group, target['id'], target['target'], parent)
 
-    async def open_account_details(self, event, group, home=('ninja',)):
-        ninja = self.require_ninja(event.appid)
-
+    def ninja_return(self, ninja, group, home):
         async def back(click):
-            if self.active and self.ninja(click.appid) is ninja:
+            if self.active and self.is_owner(click) and self.ninja(click.appid) is ninja:
                 await self.dispatch(click, group, home, {})
 
-        await ninja.account_details.open(event, back=back)
+        return back
+
+    async def open_account_details(self, event, group, home=('ninja',)):
+        ninja = self.require_ninja(event.appid)
+        await ninja.account_details.open(event, back=self.ninja_return(ninja, group, home))
 
     async def ninja_home(self, event, group, back=None):
         ninja = self.ninja(event.appid)
@@ -649,7 +647,7 @@ class OwnerMenu:
             '开启全局紧急模式', ('emergency_review', transition, back))
         await self.show(event, group, title, [
             [('单账号改密', ('password_accounts', 0, home)), ('批量改密', ('select_accounts', 0, home))],
-            [('自动改密', ('rotation_accounts', 0, home)), ('同步密码', ('sync_password',))],
+            [('自动改密', ('rotation_accounts', 0, home)), ('同步密码', ('sync_password', home))],
             [('账号详情', ('account_details', home)), ('改密记录', ('password_results', None, home))],
             [toggle],
             [('群设置', ('ninja_settings', None, None, home)), ('返回', back or (('home',) if group else ('groups', 0)))],

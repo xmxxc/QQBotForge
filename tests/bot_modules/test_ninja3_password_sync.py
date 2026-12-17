@@ -14,7 +14,8 @@ from test_ninja3 import SECRET
 from test_ninja3 import ninja as ninja  # noqa: F401
 from test_ninja3_group_admin import BOT, FIRST, GROUP, MEMBER, OWNER, role, toggle
 from test_ninja3_group_admin import configured as configured  # noqa: F401
-from test_owner_menu import button
+from test_owner_menu import assert_ninja_home, button
+from test_owner_menu import menu as menu  # noqa: F401
 
 from core.base.config import cfg
 from core.message.event import Event
@@ -29,8 +30,8 @@ ids = count()
 
 
 @pytest.fixture(autouse=True)
-def log_stub(configured):
-    log = configured.application.get_bot(BOT).log_service
+def log_stub(ninja):
+    log = ninja.application.get_bot(BOT).log_service
     log.remember_sensitive_references = Mock()
     log.wakeup_update = AsyncMock()
 
@@ -103,13 +104,128 @@ async def test_sync_from_qq(configured, monkeypatch, user, group, mention):
     verify.assert_not_awaited()
 
 
+@pytest.mark.parametrize('change', ['cancel', 'save', 'rebind', 'switch', 'stale_directory'])
+async def test_admin_menu_sync_uses_original_group_plan(configured, monkeypatch, change):
+    host = configured
+    game = AsyncMock()
+    monkeypatch.setattr(host.ninja().password_tasks, 'protocol', game)
+    await role(host)
+    first, = await host.say('', user=FIRST, event_type='GROUP_MESSAGE_CREATE')
+    assert first.startswith('忍3 · 管理员菜单')
+    await host.click(button(host, '同步密码'), user=FIRST, group=GROUP)
+    assert '请选择本群账号' in str(host.texts())
+    selection = button(host, '账号A')
+    if change == 'stale_directory':
+        assert (await host.ninja_api('PATCH', 'accounts/' + host.primary['id'], {'login': 'synthetic-rebound'}))[0] == 200
+    await host.click(selection, user=FIRST, group=GROUP)
+    if change == 'stale_directory':
+        assert '重新打开管理员菜单' in str(host.texts())
+        assert (await saved(host))['password'] == SECRET
+        return
+    assert '群里所有人都能看到' in str(host.texts())
+    await input_event(host, f'<@BOT> 同步口令 {NEW}', user=FIRST, group=GROUP, mentioned=True)
+    token = button(host, '取消' if change == 'cancel' else '确认同步')
+    assert (await saved(host))['password'] == SECRET
+    if change == 'rebind':
+        assert (await host.ninja_api('PATCH', 'accounts/' + host.primary['id'], {'login': 'synthetic-rebound'}))[0] == 200
+    elif change == 'switch':
+        await toggle(host, 'sync', False)
+        await toggle(host, 'sync', True)
+    host.texts()
+    await host.click(token, user=FIRST, group=GROUP)
+    replies = host.texts()
+    if change in {'cancel', 'save'}:
+        assert replies[0] == (UPDATED if change == 'save' else '已取消同步密码')
+        assert replies[1].startswith('忍3 · 管理员菜单')
+    else:
+        assert replies == ['同步已失效，请重新选择账号']
+    assert (await saved(host))['password'] == (NEW if change == 'save' else SECRET)
+    assert NEW not in str((replies, host.sender.keyboards))
+    game.assert_not_awaited()
+
+
+async def test_admin_named_shortcut_and_alias_share_group_authority(configured):
+    host = configured
+    await role(host)
+    assert await host.say('账号A', user=FIRST) == await host.say('没有此账号', user=FIRST)
+    await host.say('授权', user=OWNER, mentions=[FIRST])
+    assert await host.say('账号A', user=FIRST, event_type='GROUP_MESSAGE_CREATE') == ['名称：账号A', 'fake-login', SECRET]
+    await toggle(host, 'sync', False)
+    assert '未开放该管理权限' in str(await host.say('同步密码 账号A', user=FIRST))
+    await toggle(host, 'sync', True)
+    prompt, = await host.say('同步密码 账号A', user=FIRST, event_type='GROUP_MESSAGE_CREATE')
+    assert '群里所有人都能看到' in prompt
+    await input_event(host, f'同步口令 {NEW}', user=FIRST, group=GROUP, mentioned=True, event_type='GROUP_MESSAGE_CREATE')
+    confirmed = button(host, '确认同步')
+    assert '仅更新机器人保存的密码' in str(host.texts())
+    await host.click(confirmed, user=FIRST, group=GROUP)
+    receipt, menu = host.texts()
+    assert receipt == UPDATED and menu.startswith('忍3 · 管理员菜单')
+    assert (await saved(host))['password'] == NEW
+
+
+@pytest.mark.parametrize('entry', ['home', 'details', 'shortcut'])
+async def test_owner_sync_returns_to_scoped_page(menu, monkeypatch, entry):
+    host = menu
+    host.primary = await host.setup()
+    await host.state.confirm_member(BOT, GROUP, OWNER, evidence='synthetic owner verification')
+    await host.state.refresh(BOT, GROUP)
+    game = AsyncMock()
+    monkeypatch.setattr(host.ninja().password_tasks, 'protocol', game)
+    first, = await host.say('忍3', user=OWNER)
+    assert first.startswith('忍3管理')
+    assert_ninja_home(host, active=False)
+    if entry == 'details':
+        await host.click(button(host, '账号详情'), user=OWNER, group=GROUP)
+        await host.click(button(host, '账号A'), user=OWNER, group=GROUP)
+    if entry == 'shortcut':
+        prompt, = await host.say('同步密码 账号A', user=OWNER)
+    else:
+        await host.click(button(host, '同步密码'), user=OWNER, group=GROUP)
+        if entry == 'home':
+            await host.click(button(host, '账号A'), user=OWNER, group=GROUP)
+        prompt = host.texts()[-1]
+    assert '群里所有人都能看到' in prompt
+    await input_event(host, f'同步口令 {NEW}', group=GROUP)
+    await host.click(button(host, '取消' if entry == 'home' else '确认同步'), user=OWNER, group=GROUP)
+    replies = host.texts()
+    assert (await saved(host))['password'] == (SECRET if entry == 'home' else NEW)
+    assert replies[-1].startswith('账号A' if entry == 'details' else '忍3管理')
+    if entry != 'details':
+        assert_ninja_home(host, active=False)
+    else:
+        assert '最近改密' in replies[-1]
+    assert NEW not in str((replies, host.sender.keyboards))
+    game.assert_not_awaited()
+
+
+async def test_detail_guard_rechecks_emergency_inside_save(menu, monkeypatch):
+    host = menu
+    host.primary = await host.setup()
+    await host.event('账号详情 账号A', user=OWNER)
+    await host.click(button(host, '同步密码'), user=OWNER)
+    await input_event(host, f'同步口令 {NEW}')
+    confirmed = button(host, '确认同步')
+    ninja = host.ninja()
+    original_save = ninja.store.sync_password
+
+    async def paused_at_save(*args, **kwargs):
+        monkeypatch.setattr(ninja.emergency, 'current', lambda *_: False)
+        return await original_save(*args, **kwargs)
+
+    monkeypatch.setattr(ninja.store, 'sync_password', paused_at_save)
+    await host.click(confirmed, user=OWNER)
+    assert host.texts()[-1] == '同步已失效，请重新选择账号'
+    assert (await saved(host))['password'] == SECRET
+
+
 async def ready(host, *, user=OWNER, group='', password=NEW):
     await host.event('忍3同步密码 账号A', user=user, group=group)
     await input_event(host, f'同步口令 {password}', user=user, group=group)
     return button(host, '确认同步')
 
 
-@pytest.mark.parametrize('change', ['cancel', 'expiry', 'reload', 'reselect', 'switch', 'retire', 'rejoin', 'rebind', 'task'])
+@pytest.mark.parametrize('change', ['cancel', 'expiry', 'reload', 'reselect', 'switch', 'retire', 'rejoin', 'rebind', 'rename_back', 'task'])
 async def test_old_confirm_does_not_write(configured, change):
     host = configured
     user, group = (FIRST, GROUP) if change in {'switch', 'retire', 'rejoin'} else (OWNER, '')
@@ -148,6 +264,10 @@ async def test_old_confirm_does_not_write(configured, change):
         await role(host)
     elif change == 'rebind':
         assert (await host.ninja_api('PATCH', 'accounts/' + host.primary['id'], {'login': 'fake-rebound'}))[0] == 200
+    elif change == 'rename_back':
+        path = 'accounts/' + host.primary['id']
+        for name in ('临时别名', '账号A'):
+            assert (await host.ninja_api('PATCH', path, {'name': name}))[0] == 200
     else:
         store = host.ninja().store
         await store.atomic(lambda conn: conn.execute(

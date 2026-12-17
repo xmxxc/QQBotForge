@@ -31,8 +31,10 @@ async def test_alias_only_consumes_exact_authorized_self_mention(ninja, monkeypa
 
     await ninja.setup(name='账号列表')
     await ninja.setup(name='改密 白子')
+    await ninja.setup(name='授权查密')
     assert SECRET not in await say('账号列表')
     assert await say('改密 白子') == []
+    assert SECRET not in await say('授权查密')
     assert await say('账号 改密 白子') == ['名称：改密 白子', 'fake-login', SECRET]
 
 

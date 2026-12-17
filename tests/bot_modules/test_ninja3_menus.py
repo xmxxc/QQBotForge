@@ -71,15 +71,18 @@ async def test_acl_disabled_names_filtered(ninja):
     assert await h.say('账号列表', user='MEMBERA') == ['本群暂无开放账号']
 
 
-async def test_owner_menu_is_shared_but_management_rechecks_owner(ninja):
+async def test_owner_quick_menu_binds_management_to_the_owner(ninja):
     h = ninja
     await h.setup()
     await h.setup(name='账号B')
+    for who in ('owner-a', 'MEMBERA', 'MEMBERU'):
+        await h.state.confirm_member('bot-a', 'group-a', who, evidence='synthetic verification')
+    await h.state.refresh('bot-a', 'group-a')
     assert '忍者必须死3 菜单' in (await h.say('菜单', user='MEMBERU'))[0]
     assert not (await h.ninja_api('GET', 'notices'))[1]['data']
     await h.say('菜单', user='owner-a')
     management = buttons(h)[1:]
-    assert [b['text'] for b in management] == ['单账号改密', '开启本群紧急模式', '主人菜单']
+    assert [b['text'] for b in management] == ['单账号改密', '开启本群紧急模式', '账号详情', '同步密码', '主人菜单']
     for b in management:
         h.texts()
         await h.click(b['data'], user='MEMBERA', group='group-a')
@@ -91,6 +94,10 @@ async def test_owner_menu_is_shared_but_management_rechecks_owner(ninja):
             assert all('账号A' not in message and '账号B' not in message for message in messages)
             assert [button['text'] for button in buttons(h)] == ['确认开启', '取消']
             assert (await h.ninja_api('GET', 'emergency'))[1]['data']['state'] == 'inactive'
+        elif b['text'] == '账号详情':
+            assert '账号详情' in str(h.texts())
+        elif b['text'] == '同步密码':
+            assert h.texts() == ['请选择要同步密码的账号']
         else:
             assert h.texts() == ['主人菜单模块未启用']
 

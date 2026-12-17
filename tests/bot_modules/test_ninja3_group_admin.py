@@ -670,7 +670,7 @@ async def test_owner_switch_page_and_list_revoke(menu, channel, monkeypatch):
         await h.say('主人菜单', user=OWNER)
     else:
         await private_group(h)
-    await click(h, button(h, '授权'), group=channel)
+    await click(h, button(h, '授权管理'), group=channel)
     await click(h, button(h, '管理员权限'), group=channel)
     assert [len(row) for row in h.sender.keyboards[-1]] == [2, 2, 1, 1]
     close = button(h, '关闭单账号改密')
@@ -710,7 +710,7 @@ async def test_owner_candidate_cards_stay_private_and_require_fresh_facts(menu, 
 
     monkeypatch.setattr(h.sender, 'send_to_user', send)
     await h.say('主人菜单', user=OWNER)
-    await click(h, button(h, '授权'))
+    await click(h, button(h, '授权管理'))
     show_list = button(h, '管理员列表')
     before = len(h.sender.keyboards)
     assert await click(h, show_list) == ['共 0 人；私聊不可用，请私聊打开主人菜单']
@@ -805,7 +805,7 @@ async def test_fixed_shortcuts_win_for_admin_with_query_permission(configured, e
         assert SECRET not in str(answer)
         assert (await h.say('账号 ' + command, user=FIRST, event_type=event_type))[-1] == SECRET
     await toggle(h, 'single', False)
-    assert '状态已变化' in str(await h.say('改密 账号A', user=FIRST, event_type=event_type))
+    assert '未开放该管理权限' in str(await h.say('改密 账号A', user=FIRST, event_type=event_type))
 
 
 async def test_admin_member_action_from_full_group_message(configured):

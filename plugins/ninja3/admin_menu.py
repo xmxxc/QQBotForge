@@ -99,7 +99,9 @@ class AdminMenu:
                 await plugin.reply(event, '本群没有可管理的匹配账号', gate=gate)
                 return
             await self.account_action(event, stamp, (target.id,), target=target)
-        except (service.BusinessError, TargetStateChangedError, TaskError, sqlite3.Error, OSError, RuntimeError, ValueError):
+        except service.BusinessError as error:
+            await plugin.reply(event, str(error))
+        except (TargetStateChangedError, TaskError, sqlite3.Error, OSError, RuntimeError, ValueError):
             await plugin.reply(event, '本群管理权限或状态已变化，请重新打开管理员菜单')
 
     async def select(self, event, action):
@@ -136,6 +138,8 @@ class AdminMenu:
                     await plugin.offer(event, f'请发送「@机器人 {command} @目标成员」', [('返回', (stamp, 'home', None))], gate, scoped=True)
             elif step in {'start', 'directory'}:
                 await self.directory(event, stamp, gate, (0, ()) if step == 'start' else value)
+            elif step == 'scoped_account':
+                await self.account_action(event, stamp, (value.id,), target=value)
             else:
                 await self.account_action(event, stamp, value)
         except (TaskError, service.BusinessError) as error:
@@ -160,7 +164,7 @@ class AdminMenu:
                 ids = tuple(key for key in selected if key != target.id) if target.id in selected else (*selected, target.id)
                 items.append((('取消 ' if target.id in selected else '选择 ') + target.name, (stamp, 'directory', (page, ids))))
             else:
-                items.append((target.name, (stamp, 'account', (target.id,))))
+                items.append((target.name, (stamp, 'scoped_account', target)))
         if page:
             items.append(('上一页', (stamp, 'directory', (page - 1, selected))))
         if start + 5 < len(targets):
@@ -177,18 +181,9 @@ class AdminMenu:
         if plan.authority != stamp or (target is not None and plan.targets != (target,)):
             raise TargetStateChangedError
         if stamp.permission == 'sync':
-            await self.sync(event, plan)
+            await self.plugin.password_sync.open(event, plan=plan, back=self.open)
             return
         await self.rotate(event, plan)
-
-    async def sync(self, event, plan):
-        # #215 revalidates this fixed plan at input and save, then calls after on completion or cancellation.
-        start = getattr(self.plugin, 'start_admin_password_sync', None)
-        if start is None:
-            await self.plugin.reply(event, '同步密码暂不可用')
-            await self.open(event)
-            return
-        await start(event, plan, after=self.open)
 
     async def member_command(self, event, granting):
         try:

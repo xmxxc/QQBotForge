@@ -162,6 +162,7 @@ async def alias_route(event):
         or event.is_at_other_user
         or event.is_at_all
         or len(event.mentions) != 1
+        or not any(isinstance(mention, dict) and mention.get('bot') is True for mention in event.mentions)
         or not _instance.plugin_available(event.appid)
     ):
         return False

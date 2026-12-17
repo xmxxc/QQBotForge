@@ -316,10 +316,15 @@ class GroupAdmins:
         if current != stamp or not plugin.unchanged(bot, revision):
             raise owner_commands.TargetStateChangedError
 
-        def current_gate():
+        def current_gate(*, during_write=False):
             module = plugin.access_provider()
+            # The sync transaction owns the one write that advances this revision.
+            fresh = (
+                plugin.active and plugin.revision(bot) == revision + 1 and plugin.writes.get(bot) == 1
+                if during_write else plugin.unchanged(bot, revision)
+            )
             return (
-                plugin.unchanged(bot, revision)
+                fresh
                 and plugin.plugin_available(bot)
                 and module is not None
                 and module.active
@@ -425,8 +430,8 @@ class GroupAdmins:
                 raise owner_commands.TargetStateChangedError
             single = await self.revalidate(plan.single_authority, bot=bot, group=group, actor=actor, permission='single')
 
-        def gate():
-            return primary() and (single is None or single())
+        def gate(*, during_write=False):
+            return primary(during_write=during_write) and (single is None or single())
 
         expected = plan.targets
         if item is not None:

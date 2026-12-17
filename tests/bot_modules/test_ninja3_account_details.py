@@ -22,7 +22,7 @@ async def test_menu_and_command_scope_pagination_and_return(menu):
         await h.setup(name=f'别名{index}')
     await h.setup(group='group-b', name='其他群账号')
     await h.say('主人菜单', user='owner-a')
-    await press(h, '忍3')
+    await press(h, '忍3管理')
     await press(h, '账号详情')
     await press(h, '下一页')
     title, = await press(h, '别名4')
@@ -62,14 +62,8 @@ async def test_old_selection_cannot_follow_rebound_removed_or_disabled_account(n
 async def test_single_account_rotation_records_and_sync_handoff(ninja):
     h = ninja
     account = await h.setup()
-    seen = []
-
-    async def sync(event, target, *, guard, back):
-        seen.append(target.key)
-        await h.ninja().store.atomic(lambda conn: guard(conn, event))
-        await back(event)
-
-    h.ninja().account_details.sync_password = sync
+    await h.state.confirm_member('bot-a', 'group-a', 'owner-a', evidence='synthetic owner verification')
+    await h.state.refresh('bot-a', 'group-a')
     await h.say('账号详情 账号A', user='owner-a')
     labels = [[b['text'] for b in row] for row in h.sender.keyboards[-1]]
     assert labels == [['单账号改密', '同步密码'], ['自动改密', '改密记录'], ['返回']]
@@ -79,8 +73,8 @@ async def test_single_account_rotation_records_and_sync_handoff(ninja):
     await press(h, '开启查密后延时改密')
     assert (await h.ninja().rotation.settings('bot-a', account['id']))['after_query_enabled']
     await press(h, '返回')
-    assert '最近改密' in (await press(h, '同步密码'))[0]
-    assert seen == [account['id']]
+    assert '同步口令' in (await press(h, '同步密码'))[0]
+    assert '最近改密' in (await press(h, '取消'))[-1]
 
 
 async def test_password_confirm_is_scoped_to_original_account(changing):
