@@ -172,7 +172,7 @@ $('sync-password-form').onsubmit=async event=>{
       headers:{'X-Ninja3-Account-Target':selection.accountTarget},signal:AbortSignal.timeout(15000)
     });
     if(saved?.id!==selection.id)throw Error();
-    message='已同步密码。';
+    message='已更新机器人保存的密码，未验证游戏密码';
     void refreshRotation(()=>selection.bot===$('bot').value);
   }catch(error){
     if(!error.rejected)message='无法确认是否已保存。请确认游戏里的当前密码，再决定是否重新同步。';

@@ -134,6 +134,61 @@ class ExtensionStore:
             (bot, ROTATION_COLLECTION, account),
         )
 
+    def _sync_target(self, conn, bot, account):
+        groups = []
+        for group in sorted(set(account['open_groups'])):
+            row = conn.execute(
+                'SELECT payload FROM extension_records WHERE bot=? AND collection=? AND id=?',
+                (bot, 'groups', group),
+            ).fetchone()
+            record = json.loads(row[0]) if row else {}
+            groups.append((group, record.get('enabled'), record.get('scope_version')))
+        version = (
+            account_sync_target(account), account['enabled'], account.get('scope_version'),
+            account.get('password_version'), groups,
+        )
+        token = sha256(json.dumps(version).encode()).hexdigest()
+        return token, frozenset(group for group, enabled, _ in groups if enabled)
+
+    async def sync_targets(self, bot):
+        """Read one consistent local directory without exposing stored credentials."""
+        def read(conn):
+            projection = self._projection(('id', 'name', 'enabled', 'open_groups', 'identity_version', 'scope_version', 'password_version'))
+            rows = conn.execute(
+                f'SELECT {projection} FROM extension_records WHERE bot=? AND collection=? ORDER BY rowid', (bot, 'accounts'),
+            )
+            return tuple(
+                (account['id'], account['name'], account['enabled'], *self._sync_target(conn, bot, account))
+                for raw, in rows for account in (json.loads(raw),)
+            )
+
+        return await self.atomic(read)
+
+    async def sync_password(self, bot, key, password, *, expected_target, group=None, allowed=None):
+        """Compare and update just the saved password and its delivery window."""
+        def save(conn):
+            row = self._account_row(conn, bot, key)
+            if not row:
+                raise AccountLockedError('账号资料已变化，请重新选择')
+            account = json.loads(row)
+            target, groups = self._sync_target(conn, bot, account)
+            if target != expected_target or (group and (not account['enabled'] or group not in groups)):
+                raise AccountLockedError('账号资料已变化，请重新选择')
+            self._guard_account(conn, bot, key)
+            if allowed is not None and not allowed():
+                raise AccountLockedError('资格或会话已变化，请重新选择')
+            if account['password'] != password:
+                account['password'] = password
+                self._clear_rotation_window(conn, bot, key)
+            account['password_version'] = uuid4().hex
+            conn.execute(
+                'UPDATE extension_records SET payload=? WHERE bot=? AND collection=? AND id=?',
+                (json.dumps(account, ensure_ascii=False), bot, 'accounts', key),
+            )
+            return account
+
+        return await self.atomic(save)
+
     async def put(self, bot, collection, key, record, base=None, *, expected_target=None):
         if collection == 'accounts':
             return await self._put_account(bot, key, record, base=base, expected_target=expected_target, versioned=False)
@@ -162,10 +217,14 @@ class ExtensionStore:
                     saved['scope_version'] = uuid4().hex
                 elif 'scope_version' in old:
                     saved['scope_version'] = old['scope_version']
-                if row and old.get('login') != record.get('login'):
+                if row and any(old.get(field) != record.get(field) for field in ('login', 'name')):
                     saved['identity_version'] = uuid4().hex
                 elif 'identity_version' in old:
                     saved['identity_version'] = old['identity_version']
+            if row and old.get('password') != record.get('password'):
+                saved['password_version'] = uuid4().hex
+            elif 'password_version' in old:
+                saved['password_version'] = old['password_version']
             conn.execute(
                 'INSERT INTO extension_records VALUES (?,?,?,?) ON CONFLICT(bot,collection,id) DO UPDATE SET payload=excluded.payload',
                 (bot, 'accounts', key, json.dumps(saved, ensure_ascii=False)),

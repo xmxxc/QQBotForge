@@ -5,10 +5,12 @@ from pathlib import Path
 from aiohttp import web
 
 from core.application import get_app
+from core.message.sensitive import NINJA3_SYNC_OPERATION
 from core.plugin import context
 from core.plugin.decorators import handler, interceptor, on_load, on_unload
 from core.plugin.web_pages import register_page, register_route, unregister_page, unregister_route
 
+from .password_sync import CALLBACK
 from .service import PREFIX, UNAVAILABLE, Ninja3
 
 __plugin_meta__ = {'name': '忍者必须死3', 'description': '主人维护账号，授权成员在开放群内查询', 'version': '1.0.0'}
@@ -33,6 +35,12 @@ async def group_state_available(source):
         _instance.group_admin.bind(source)
 
 
+async def sync_input(event, _sender):
+    if _instance is None:
+        return False
+    return await _instance.password_sync.input(event)
+
+
 @on_load
 async def load():
     global _instance
@@ -49,6 +57,7 @@ async def load():
     _instance = candidate
     if app := get_app():
         app.hook_manager.register('group_state_available', group_state_available, owner='ninja3')
+        app.hook_manager.register_sensitive_input_handler(NINJA3_SYNC_OPERATION, sync_input, _token=candidate)
     candidate.rotation.start()
 
 
@@ -59,6 +68,8 @@ async def unload():
     unregister_route('*', PREFIX + '*')
     if app := get_app():
         app.hook_manager.unregister('group_state_available', group_state_available)
+        if _instance is not None:
+            app.hook_manager._unregister_sensitive_handlers(_instance)
     if _instance is not None:
         await _instance.rotation.shutdown()
         await _instance.emergency.shutdown()
@@ -112,6 +123,27 @@ async def entry(event, _match):
         await _instance.owner_status(event)
     else:
         await _instance.query(event, content.split(maxsplit=1)[1].strip())
+
+
+@handler(
+    r'^(?:忍3同步密码(?:\s+\S.*)?|忍3同步操作 [0-9a-f]{32} (?:ok|no|[1-9][0-9]*))$',
+    name='忍3同步密码',
+    priority=20,
+    block=True,
+    event_types=['GROUP_AT_MESSAGE_CREATE', 'GROUP_MESSAGE_CREATE', 'C2C_MESSAGE_CREATE'],
+)
+async def sync_entry(event, _match):
+    if _instance is None:
+        return
+    if event.is_group and not (event.event_type == 'GROUP_AT_MESSAGE_CREATE' or event.is_at_self):
+        return
+    command = event.content.strip().split(maxsplit=1)
+    if command[0] == '忍3同步密码':
+        await _instance.password_sync.open(event, name=command[1] if len(command) == 2 else None)
+    else:
+        match = CALLBACK.fullmatch('n3:sync:' + command[1].replace(' ', ':', 1))
+        if match:
+            await _instance.password_sync.action(event, *match.groups())
 
 
 @interceptor(priority=200)

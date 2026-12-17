@@ -234,6 +234,8 @@ class GroupAdmins:
             return bool(authority) and (actor is None or authority.actor == actor) and (permission is None or authority.permission == permission)
 
         self.confirmations.invalidate(matches)
+        if permission in (None, 'sync'):
+            self.plugin.password_sync.invalidate(bot=bot, group=group, actor=actor, admin_only=True)
 
     async def identity(self, bot, group, actor):
         """Return the common switches for a current admin, even when all are off."""

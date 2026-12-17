@@ -887,6 +887,7 @@ class PasswordTasks:
                 raise TaskError('账号凭据变化，等待本地恢复')
             # Keep enablement/scope and future emergency/pause flags untouched.
             account['password'] = intent['new_password']
+            account['password_version'] = uuid4().hex
             self.store._clear_rotation_window(conn, bot, task['account'])
             conn.execute(
                 'UPDATE extension_records SET payload=? WHERE bot=? AND collection=? AND id=?',

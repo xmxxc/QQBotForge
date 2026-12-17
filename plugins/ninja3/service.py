@@ -24,7 +24,7 @@ from core.base.logger import PLUGIN, get_logger
 from core.display import display_group, display_member, format_group, format_member
 from core.plugin._blacklist import get_blacklist_map
 
-from . import admin_menu, group_admin, owner_commands
+from . import admin_menu, group_admin, owner_commands, password_sync
 from .account_details import AccountDetails
 from .emergency import (
     ACCOUNT_CHANGED,
@@ -38,7 +38,7 @@ from .emergency import (
 from .password_batches import OUTCOMES, PasswordBatches
 from .password_rotation import DELIVERY_LEASE, PasswordRotation
 from .password_tasks import IntentKeyUnavailableError, PasswordTasks, TaskError
-from .storage import AccountLockedError, ExtensionStore, account_sync_target
+from .storage import AccountLockedError, ExtensionStore
 
 log = get_logger(PLUGIN, '忍者必须死3')
 PREFIX = '/api/ext/ninja3/'
@@ -155,6 +155,7 @@ class Ninja3:
         self.owner_commands = owner_commands.OwnerCommands(self)
         self.group_admin = group_admin.GroupAdmins(self)
         self.admin_menu = admin_menu.AdminMenu(self)
+        self.password_sync = password_sync.PasswordSync(self)
         self.password_tasks = PasswordTasks(self.store, notify=self.password_receipt, on_change=self._task_changed, clock=clock)
         self.password_batches = PasswordBatches(self.store, self.password_tasks, notify=self.password_batch_receipt, clock=clock)
         self.emergency = EmergencyMode(self.store, self.password_tasks, notify=self.emergency_receipt, clock=clock)
@@ -185,6 +186,7 @@ class Ninja3:
 
     def close(self):
         self.active = False
+        self.password_sync.invalidate()
         self.group_admin.close()
         if self.group_lifecycle is not None:
             self.group_lifecycle.cancel()
@@ -299,11 +301,14 @@ class Ninja3:
     # ---------- owner management (HTTP) ----------
 
     @staticmethod
-    def public(account, *, include_sync_target=False):
-        row = {k: v for k, v in account.items() if k not in {'password', 'identity_version', 'scope_version'}}
-        if include_sync_target:
-            row['sync_target'] = account_sync_target(account)
-        return row
+    def public(account):
+        return {k: v for k, v in account.items() if k not in {'password', 'identity_version', 'scope_version', 'password_version'}}
+
+    async def sync_local_password(self, bot, key, password, *, expected_target, group=None, allowed=None):
+        """Caller holds the plugin lock and supplies its final authorization check."""
+        text(password, '密码', required=True)
+        with self.writing(bot):
+            return await self.store.sync_password(bot, key, password, expected_target=expected_target, group=group, allowed=allowed)
 
     async def validate_account(self, bot, data, key='', *, create=False):
         if not isinstance(data, dict) or set(data) - ACCOUNT_FIELDS:
@@ -338,10 +343,20 @@ class Ninja3:
             raise BusinessError('忍者必须死3 未加载', 503)
         async with self.lock:
             if operation == 'list':
-                return [self.public(a, include_sync_target=include_sync_target) for a in await self.store.all(bot, 'accounts')]
+                accounts = [self.public(a) for a in await self.store.all(bot, 'accounts')]
+                if include_sync_target:
+                    targets = {key: version for key, _, _, version, _ in await self.store.sync_targets(bot)}
+                    for account in accounts:
+                        account['sync_target'] = targets.get(account['id'])
+                return accounts
             old = await self.store.get(bot, 'accounts', key) if key else None
             if operation in {'update', 'delete'} and not old:
                 raise BusinessError('账号不存在', 404)
+            if operation == 'update' and expected_target is not None:
+                if not isinstance(data, dict) or data.keys() != {'password'}:
+                    raise BusinessError('同步密码只能更新密码')
+                updated = await self.sync_local_password(bot, key, data['password'], expected_target=expected_target)
+                return {**self.public(updated), 'acl_sync': {'status': 'not_needed'}}
             if operation == 'delete':
                 with self.writing(bot):
                     await self.store.delete(bot, 'accounts', key)
@@ -355,7 +370,7 @@ class Ninja3:
             was_enabled = old['enabled'] if old else None
             account.update(data)
             with self.writing(bot):
-                await self.store._put_account(bot, account['id'], account, base=old, expected_target=expected_target)
+                await self.store._put_account(bot, account['id'], account, base=old)
             log.info(f'[{bot}] 保存账号 {account["id"]} 启用={account["enabled"]} 开放群={len(account["open_groups"])}')
             # Only creation or an actual enablement change touches authorization; editing
             # other fields never lifts a restriction the owner set in the authorization page.
@@ -730,10 +745,12 @@ class Ninja3:
         if event.event_type == 'GROUP_DEL_ROBOT':
             self.group_departures[group] = uuid4().hex
             self.departed_groups.add(group)
+            self.password_sync.invalidate(bot=event.appid, group=event.group_openid)
         elif event.event_type == 'GROUP_ADD_ROBOT':
             self.departed_groups.discard(group)
         elif event.event_type == 'GROUP_MEMBER_REMOVE':
             self.member_departures[(*group, event.member_openid)] = uuid4().hex
+            self.password_sync.invalidate(bot=event.appid, group=event.group_openid, actor=event.member_openid)
 
     @staticmethod
     def group_emergency_summary(state):
@@ -1190,7 +1207,7 @@ class Ninja3:
         state = 'unknown'
         try:
             async with asyncio.timeout(DELIVERY_LEASE - 30 if token else None):
-                state = await self.reply(event, password, msg_type=0, gate=gate)
+                state = await self.reply(event, password, msg_type=0, gate=gate, sensitive=True)
         except TimeoutError:
             pass
         finally:
@@ -1331,6 +1348,12 @@ class Ninja3:
                     'manage': '紧急模式', 'allowed': emergency_allowed, 'owner_only': owner,
                     'expected': self.emergency.transition_state(state), 'operation': 'exit' if owner and active else 'enter',
                 }))
+            try:
+                await self.password_sync.authority(event)
+            except BusinessError:
+                pass
+            else:
+                items.append(('同步密码', {'kind': 'password_sync'}))
             if owner:
                 items.append(('主人菜单', {'manage': '主人菜单'}))
             await self.offer(event, '忍者必须死3 菜单', items, current, owner_management=owner)
@@ -1348,7 +1371,7 @@ class Ninja3:
                 await self.reply(event, '菜单已失效，请重新发送：账号列表')
             return
         action = menu['actions'][number - 1]
-        if menu.get('actor'):
+        if menu.get('actor') and not menu.get('owner_management'):
             if event.event_type == 'INTERACTION_CREATE':
                 raw = event.interaction_data or {}
                 if (
@@ -1365,7 +1388,9 @@ class Ninja3:
                     return
             await self.admin_menu.select(event, action)
             return
-        if 'manage' in action:
+        if action.get('kind') == 'password_sync':
+            await self.password_sync.open(event, account_id=action.get('resource'))
+        elif 'manage' in action:
             emergency_allowed = action.get('allowed') if action['manage'] == '紧急模式' else None
             if emergency_allowed is not None and not emergency_allowed(event):
                 message = '仅主人可以管理' if action['owner_only'] and not self.is_owner(event) else '菜单已失效，请重新发送：菜单'
@@ -1562,6 +1587,15 @@ class Ninja3:
             and event.raw_user_id not in get_blacklist_map(event.appid, 'user')
             and event.group_id not in get_blacklist_map(event.appid, 'group')
         ):
+            return
+        sync = password_sync.CALLBACK.fullmatch(event.content or '')
+        if sync:
+            actor_field = 'group_member_openid' if group_scene else 'user_openid'
+            if (
+                raw.get('application_id') == event.appid and raw.get(actor_field) == event.raw_user_id
+                and (not group_scene or (raw.get('chat_type') == 1 and raw.get('group_openid') == event.group_id))
+            ):
+                await self.password_sync.action(event, *sync.groups())
             return
         confirm = re.fullmatch(r'n3:(ok|no):([0-9a-f]{32})', event.content or '')
         if confirm:

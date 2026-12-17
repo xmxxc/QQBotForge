@@ -9,6 +9,11 @@ from core.base.sensitive import REDACTED_MESSAGE
 from core.message.parsers.base import MessageUtils
 from core.message.reference import element_reference_ids, explicit_reference_ids, reference_elements, scene_reference_ids
 
+# Reserved by the personal distribution even when its Ninja3 plugin is unloaded.
+NINJA3_SYNC_OPERATION = 'ninja3.sync'
+NINJA3_SYNC_PREFIX = '同步口令'
+LEADING_TEXT_MENTION = re.compile(r'^@[^\s]+\s+')
+
 _OPERATION = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}')
 
 
@@ -75,9 +80,13 @@ def _has_pending_sensitive_echo(log_service, event, text):
 
 
 def _match_input(content, rules):
-    if not isinstance(content, str) or not isinstance(rules, dict):
+    if not isinstance(content, str):
         return ''
     text = MessageUtils.sanitize_content(content)
+    if LEADING_TEXT_MENTION.sub('', text, count=1).startswith(NINJA3_SYNC_PREFIX):
+        return NINJA3_SYNC_OPERATION
+    if not isinstance(rules, dict):
+        return ''
     matches = [
         (len(prefix.strip()), operation)
         for operation, prefix in rules.items()
