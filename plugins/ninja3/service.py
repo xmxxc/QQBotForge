@@ -1553,9 +1553,9 @@ class Ninja3:
             self_mentioned
             and not event.is_at_other_bot
             and not event.is_at_all
-            and content in {'授权', '撤销', '授权查密', '撤销查密'}
+            and content in {'授权查密', '撤销查密'}
             and not self.is_owner(event)
-            and await self.admin_menu.member_command(event, content in {'授权', '授权查密'})
+            and await self.admin_menu.member_command(event, content == '授权查密')
         ):
             return True
         # Exact commands only. Interceptors precede the framework non-@ admission gate.

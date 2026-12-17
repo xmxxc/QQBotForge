@@ -147,7 +147,8 @@ async def test_admin_menu_sync_uses_original_group_plan(configured, monkeypatch,
 async def test_admin_named_shortcut_and_alias_share_group_authority(configured):
     host = configured
     await role(host)
-    assert await host.say('账号A', user=FIRST) == await host.say('没有此账号', user=FIRST)
+    assert await host.say('账号A', user=FIRST) == ['你暂无查询权限，已记录给主人']
+    assert not await host.say('没有此账号', user=FIRST)
     await host.say('授权', user=OWNER, mentions=[FIRST])
     assert await host.say('账号A', user=FIRST, event_type='GROUP_MESSAGE_CREATE') == ['名称：账号A', 'fake-login', SECRET]
     await toggle(host, 'sync', False)

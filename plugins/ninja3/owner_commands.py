@@ -138,7 +138,7 @@ class Confirmations:
                 self.pending.pop(token, None)
                 return
             if outcome != 'failed':
-                return  # sent or unknown: the buttons may be live, never duplicate.
+                return token  # sent or unknown: the buttons may be live, never duplicate.
         self.pending.pop(token, None)
         await plugin.reply(event, f'按钮暂不可用，本次{label}未执行；{fallback}', **send_options)
 

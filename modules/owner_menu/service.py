@@ -259,10 +259,10 @@ class OwnerMenu:
     async def remember_confirmations(self, event, group, action, before):
         for token in set(self.confirmations.pending) - before:
             request = self.confirmations.pending[token]
-            request['menu_action'] = action
+            replay_action = request.setdefault('menu_action', action)
             await self.store.put(event.appid, 'confirmations', token, dict(
                 schema=1, bot=event.appid, owner=event.raw_user_id, channel=event.group_id,
-                group=group, action=action,
+                group=group, action=replay_action,
             ))
 
     async def confirmation_click(self, event):
@@ -293,7 +293,7 @@ class OwnerMenu:
             await self.reply(event, '确认已失效，请按当前状态重新操作')
             await self.ninja_home(event, saved['group'], *saved['action'][2:])
             return
-        if event.group_id and saved['action'][0] in {'select', 'batch_review', 'password_select'}:
+        if saved['action'][0] == 'select' or event.group_id and saved['action'][0] in {'batch_review', 'password_select'}:
             await self.unavailable(event, '确认已失效，请重新选择批次')
             return
         if choice == 'no':
@@ -1040,10 +1040,12 @@ class OwnerMenu:
         async def run(click, offered):
             await self.confirm_batch(click, ninja, key, actor, targets)
 
-        await self.confirmations.offer(
+        token = await self.confirmations.offer(
             event, f'确认对当前批次中的 {len(batch["items"])} 个账号批量改密？',
             label='批量改密全部', state=state, run=run, business_group=group, delivery_gate=deliverable,
         )
+        if token in self.confirmations.pending:
+            self.confirmations.pending[token]['menu_action'] = ('batch_review', key, actor, targets)
 
     async def update(self, updater, event):
         try:

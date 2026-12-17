@@ -138,9 +138,9 @@ async def test_history_grant_reloads_current_acl_and_serializes_repeats(menu):
     assert len(current) == 1 and current[0]['id'] != original[0]['id']
 
 
-async def test_historical_account_removed_has_explicit_fallback(menu):
-    h = menu
-    await members(h, 0)
+async def test_historical_account_removed_has_explicit_fallback(menu, changing):
+    h = changing
+    await h.state.refresh('bot-a', 'group-a')
     account = (await h.ninja_api())[1]['data'][0]
     await private_group(h)
     await press(h, '忍3管理', group='')

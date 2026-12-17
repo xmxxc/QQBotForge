@@ -679,7 +679,7 @@ async def test_ninja_owner_button_opens_menu(menu):
     await h.say('菜单', user='owner-a')
     data = button(h, '主人菜单')
     await h.click(data, user='MEMBERA', group='group-a')
-    assert h.texts() == ['菜单已失效，请重新发送：账号列表']
+    assert h.texts() == ['仅主人可用']
     await h.click(data, user='owner-a', group='group-a')
     assert '主人菜单' in str(h.texts())
 

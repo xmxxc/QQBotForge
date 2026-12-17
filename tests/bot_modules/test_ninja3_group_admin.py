@@ -808,14 +808,15 @@ async def test_fixed_shortcuts_win_for_admin_with_query_permission(configured, e
     assert '未开放该管理权限' in str(await h.say('改密 账号A', user=FIRST, event_type=event_type))
 
 
-async def test_admin_member_action_from_full_group_message(configured):
+@pytest.mark.parametrize('command', ['授权', '授权查密'])
+async def test_admin_member_action_from_full_group_message(configured, command):
     h = configured
     await role(h)
     await toggle(h, 'member_query', True)
     await h.say('', user=FIRST)
     await click(h, button(h, '成员查密授权'), user=FIRST)
     assert '目标成员' in str(await click(h, button(h, '授权查密'), user=FIRST))
-    reply = await h.say('授权查密', user=FIRST, mentions=[MEMBER], event_type='GROUP_MESSAGE_CREATE')
+    reply = await h.say(command, user=FIRST, mentions=[MEMBER], event_type='GROUP_MESSAGE_CREATE')
     assert '确认授权查密' in str(reply)
     answer = await click(h, button(h, '确认'), user=FIRST)
     assert '已授权' in str(answer)
