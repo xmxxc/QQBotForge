@@ -33,6 +33,14 @@ statistics:
 auto_update:
   enabled: false
 
+# 进程崩溃自动恢复 (issue #207)
+# 受管监督进程作为服务主进程，跟踪并拉起 main.py。应用级停机/交接契约落地前默认关闭。
+supervision:
+  enabled: false                            # 默认关闭；受管服务启用前需先停止原实例
+  retry_delay: 5                            # 确认失败后等待的秒数，再尝试启动
+  window: 60                                # 滚动窗口秒数
+  max_starts: 5                             # 窗口内最大启动次数（含首次），超过后停止自动重试并标记失败
+
 logging:
   dir: "log"                                 # 日志根目录(相对框架目录)
   insert_interval: 2                         # 批量写入间隔(秒), 0=立即写入
