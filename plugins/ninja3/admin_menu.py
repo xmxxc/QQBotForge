@@ -73,20 +73,34 @@ class AdminMenu:
         except (service.BusinessError, TargetStateChangedError, sqlite3.Error, OSError, RuntimeError, ValueError):
             return False
 
-    async def query_alias(self, event, content):
+    async def shortcut(self, event, command, alias):
+        plugin = self.plugin
         bot, group, actor = self.context(event).values()
         try:
             if await self.admins.identity(bot, group, actor) is None:
-                return False
-            if not any(
-                row['enabled'] and group in row['open_groups'] and row['name'] == content
-                for row in await self.plugin.store.project(bot, 'accounts', service.DIRECTORY)
-            ):
-                return False
-        except (sqlite3.Error, OSError, RuntimeError, ValueError):
-            return False
-        await self.plugin.query(event, content)
-        return True
+                return
+            if command in {'紧急模式', '本群紧急模式'} and alias is None:
+                state = await plugin.emergency.status(bot, group=group)
+                action = 'exit' if state['state'] in {'starting', 'active'} else 'enter'
+                await plugin.group_emergency_action(
+                    event, action, expected=plugin.emergency.transition_state(state), after=self.open)
+                return
+            permission = {'改密': 'single', '单账号改密': 'single', '同步密码': 'sync'}.get(command)
+            if permission is None:
+                await plugin.reply(event, '请使用本群管理员菜单中已开放的功能')
+                return
+            stamp = await self.admins.authorize(bot, group, actor, permission)
+            gate = await self.gate(event, stamp)
+            if alias is None:
+                await self.directory(event, stamp, gate, (0, ()))
+                return
+            target = next((target for target in await self.admins.directory(stamp) if target.name == alias), None)
+            if target is None:
+                await plugin.reply(event, '本群没有可管理的匹配账号', gate=gate)
+                return
+            await self.account_action(event, stamp, (target.id,), target=target)
+        except (service.BusinessError, TargetStateChangedError, TaskError, sqlite3.Error, OSError, RuntimeError, ValueError):
+            await plugin.reply(event, '本群管理权限或状态已变化，请重新打开管理员菜单')
 
     async def select(self, event, action):
         stamp, step, value = action
@@ -98,7 +112,7 @@ class AdminMenu:
             if step == 'home':
                 await self.open(event)
             elif step == 'receipt':
-                await self.receipt(event, stamp, *value)
+                await self.receipt(event, *value)
             elif stamp.permission == 'emergency':
                 expected, active, _ = value
                 await plugin.group_emergency_action(event, 'exit' if active else 'enter', expected=expected, menu_gate=lambda _: gate(), after=self.open)
@@ -158,9 +172,9 @@ class AdminMenu:
         items.append(('返回', (stamp, 'home', None)))
         await self.plugin.offer(event, title, items, gate, scoped=True)
 
-    async def account_action(self, event, stamp, ids):
+    async def account_action(self, event, stamp, ids, *, target=None):
         plan = await self.admins.plan(**self.context(event), permission=stamp.permission, ids=ids)
-        if plan.authority != stamp:
+        if plan.authority != stamp or (target is not None and plan.targets != (target,)):
             raise TargetStateChangedError
         if stamp.permission == 'sync':
             await self.sync(event, plan)
@@ -199,25 +213,31 @@ class AdminMenu:
         if not plugin.password_change_ready(bot):
             await plugin.reply(event, '随机改密暂不可用，请联系主人')
             return
+        async def validate(item=None):
+            try:
+                return await self.admins.revalidate_plan(plan, bot=bot, group=group, actor=actor, permission=stamp.permission, item=item)
+            except service.BusinessError as error:
+                raise TargetStateChangedError from error
+
+        gate = await validate()
+
+        def selection_guard(_conn):
+            if not gate():
+                raise TargetStateChangedError
+
         ids = [target.id for target in plan.targets]
         if batch:
-            job = await plugin.password_batches.select(bot, actor, ids, admin_group=group)
+            job = await plugin.password_batches.select(bot, actor, ids, admin_group=group, guard=selection_guard)
         else:
-            job = await plugin.password_tasks.select(bot, ids[0], actor, admin_group=group)
+            job = await plugin.password_tasks.select(bot, ids[0], actor, admin_group=group, guard=selection_guard)
             if job['state'] != 'selected':
-                await plugin.reply(event, '该账号已有未结束的改密任务')
+                await plugin.reply(event, '该账号已有未结束的改密任务', gate=gate)
                 return
         label = authority.PERMISSIONS[stamp.permission]
         names = '、'.join(target.name for target in plan.targets)
         prompt = f'确认随机改密（{len(ids)} 个账号）？\n{names}'
         if plan.shared_count:
             prompt += f'\n此操作会影响其他群使用的同一账号（{plan.shared_count} 个）。'
-
-        async def validate(item=None):
-            try:
-                return await self.admins.revalidate_plan(plan, bot=bot, group=group, actor=actor, permission=stamp.permission, item=item)
-            except service.BusinessError as error:
-                raise TargetStateChangedError from error
 
         async def state():
             await validate()
@@ -250,12 +270,10 @@ class AdminMenu:
                     )
                     if started['id'] != job['id']:
                         await plugin.reply(click, '该账号已有未结束的改密任务')
-                        await self.open(click)
                         return
-                await self.receipt(click, stamp, started['id'], names)
-            except TaskError as error:
-                await plugin.reply(click, str(error))
-                await self.open(click)
+                await self.receipt(click, plan, started['id'])
+            except TaskError:
+                await plugin.reply(click, '改密暂未完成，请重新打开管理员菜单')
 
         gate = await validate()
         await self.admins.confirmations.offer(
@@ -271,22 +289,28 @@ class AdminMenu:
             after=self.open,
         )
 
-    async def receipt(self, event, stamp, key, names):
+    async def receipt(self, event, plan, key):
         plugin = self.plugin
+        stamp = plan.authority
         batch = stamp.permission == 'batch'
+        try:
+            gate = await self.admins.revalidate_plan(plan, **self.context(event), permission=stamp.permission)
+        except (service.BusinessError, TargetStateChangedError):
+            await plugin.reply(event, '本群管理权限或账号范围已变化，请重新打开管理员菜单')
+            return
+        names = {target.id: target.name for target in plan.targets}
         if batch:
             record = await plugin.password_batches.get(stamp.bot, key)
             status = {'running': '进行中', 'finished': '已结束', 'interrupted': '已中断', 'cancelled': '已取消'}
             message = '本次批量改密' + status.get(record['state'], '未开始')
-            message += '\n' + '\n'.join(f'{item["name"]}：{service.OUTCOMES[item["outcome"]]}' for item in record['items'])
+            message += '\n' + '\n'.join(f'{names[item["account"]]}：{service.OUTCOMES[item["outcome"]]}' for item in record['items'])
             pending = record['state'] == 'running'
         else:
             record = await plugin.password_tasks.get(stamp.bot, key)
             pending = record['state'] in {'prepared', 'preparing', 'submitting', 'verifying'}
-            message = f'{names} · ' + (
+            message = f'{names[record["account"]]} · ' + (
                 '正在改密' if pending else '权限或范围已变化，未提交改密' if record['error'] == 'admin_scope_changed' else plugin.password_summary(record)
             )
-        gate = await self.gate(event, stamp)
         if (record.get('admin_group'), record['actor']) != (stamp.group, stamp.actor):
             raise TargetStateChangedError
         if pending:
@@ -294,7 +318,7 @@ class AdminMenu:
                 event,
                 message,
                 [
-                    ('查看进度', (stamp, 'receipt', (key, names))),
+                    ('查看进度', (stamp, 'receipt', (plan, key))),
                     ('返回', (stamp, 'home', None)),
                 ],
                 gate,

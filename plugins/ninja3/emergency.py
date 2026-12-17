@@ -751,6 +751,13 @@ class EmergencyMode:
     async def status(self, bot: str, *, group=None) -> Record:
         return dict(await self.store.atomic(lambda conn: self._status_view(conn, bot, self._read(conn, _scope(bot, group)))))
 
+    async def confirmed_status(self, bot: str, *, group=None) -> Record:
+        """Distinguish a saved state from a write whose outcome is uncertain."""
+        record = await self.status(bot, group=group)
+        if self.closed or _scope(bot, group) in self._fail_closed:
+            raise EmergencyError('紧急模式状态暂不可读，请重试')
+        return record
+
     async def shutdown(self) -> None:
         self.closed = True
         if self._handoffs:

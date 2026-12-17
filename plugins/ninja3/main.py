@@ -1,6 +1,5 @@
 """忍者必须死3 plugin: extension routes, owner page and QQ entry points."""
 
-import re
 from pathlib import Path
 
 from aiohttp import web
@@ -11,18 +10,18 @@ from core.plugin import context
 from core.plugin.decorators import handler, interceptor, on_load, on_unload
 from core.plugin.web_pages import register_page, register_route, unregister_page, unregister_route
 
+from . import service
 from .password_sync import CALLBACK
-from .service import PREFIX, UNAVAILABLE, Ninja3
 
 __plugin_meta__ = {'name': '忍者必须死3', 'description': '主人维护账号，授权成员在开放群内查询', 'version': '1.0.0'}
 _ctx = context.ctx
 _instance = None
 
 
-@register_route('*', PREFIX + '*', auth=True)
+@register_route('*', service.PREFIX + '*', auth=True)
 async def web_entry(request):
     if _instance is None:
-        return web.json_response({'success': False, 'error': UNAVAILABLE}, status=503)
+        return web.json_response({'success': False, 'error': service.UNAVAILABLE}, status=503)
     response = await _instance.http(request)
     response.headers['Cache-Control'] = 'no-store'
     return response
@@ -45,12 +44,12 @@ async def sync_input(event, _sender):
 @on_load
 async def load():
     global _instance
-    candidate = Ninja3(_ctx.get_data_path('ninja3.db'))
+    candidate = service.Ninja3(_ctx.get_data_path('ninja3.db'))
     try:
         await candidate.initialize()
     except Exception:
         candidate.close()
-        _ctx.log.error(UNAVAILABLE)
+        _ctx.log.error(service.UNAVAILABLE)
         raise
     app = get_app()
     if app and app.hook_manager:
@@ -66,7 +65,7 @@ async def load():
 async def unload():
     global _instance
     unregister_page('ninja3')
-    unregister_route('*', PREFIX + '*')
+    unregister_route('*', service.PREFIX + '*')
     if app := get_app():
         app.hook_manager.unregister('group_state_available', group_state_available)
         if _instance is not None:
@@ -152,15 +151,6 @@ async def menu_route(event):
     return await _instance.route(event) if _instance is not None else False
 
 
-# Reserve Ninja3 command words, including shortcuts pending separate integration.
-_ALIAS_RESERVED = re.compile(
-    r'/?(?:忍3(?:选择|批量(?:改密|确认|任务|取消)|改密|确认|重试|任务|取消|恢复|核验|放弃'
-    r'|(?:退出)?(?:本群)?紧急模式|(?:本群)?紧急状态)?'
-    r'|菜单|账号列表|账号|管理员菜单|主人菜单|账号详情|改密|修改密码|自动改密|同步密码|改密记录|授权管理|群状态|紧急模式'
-    r'|授权(?:管理员)?|撤销(?:管理员)?|拉黑|解除拉黑|确认在群|为什么)(?:\s|$)'
-)
-
-
 @interceptor(fallback=True)
 async def alias_route(event):
     if (
@@ -176,7 +166,7 @@ async def alias_route(event):
     ):
         return False
     name = (event.content or '').strip()
-    if not name or _ALIAS_RESERVED.match(name):
+    if not name or service.ALIAS_RESERVED.match(name):
         return False
     return await _instance.query(event, name, alias=True)
 

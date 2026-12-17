@@ -138,7 +138,7 @@ async def test_rotation_keyboard_client_compatibility_on_the_wire(menu, monkeypa
     wire = []
     sender = MessageSender(SimpleNamespace(appid='bot-a'))
 
-    async def capture(self, endpoint, event, payload, content, auto_delete_time, *, send_check=None):
+    async def capture(self, endpoint, event, payload, content, auto_delete_time, *, send_check=None, sensitive=False):
         assert send_check()
         wire.append((endpoint, payload))
         return {'id': 'fixture-reply'}
@@ -1358,3 +1358,158 @@ async def test_group_card_confirmation_covers_every_known_group(menu):
     reply = await press(h, '全部确认在群并恢复', group='')
     assert '恢复已完成' in str(reply), reply
     assert (await h.state.fact('bot-a', 'group-b', 'member-b'))['member']['source'] == 'owner_confirmed'
+
+
+@pytest.mark.parametrize('stage', ['list', 'confirmation', 'submit'])
+@pytest.mark.parametrize('change', ['close', 'remove'])
+async def test_owner_group_password_scope_is_checked_before_write(menu, changing, monkeypatch, stage, change):
+    from plugins.ninja3.password_protocol import ChangeResult, RemoteStatus, Stage
+
+    h = menu
+    await h.setup(group='group-b', name='乙群独有')
+    path = f'accounts/{h.account["id"]}'
+    assert (await h.ninja_api('PATCH', path, {'open_groups': ['group-a', 'group-b']}))[0] == 200
+    writes = []
+
+    async def change_scope():
+        if change == 'close':
+            assert (await h.ninja_api('POST', 'groups', {'group': 'group-a', 'enabled': False}))[0] == 200
+        else:
+            assert (await h.ninja_api('PATCH', path, {'open_groups': ['group-b']}))[0] == 200
+
+    async def protocol(_values, *, before_submit):
+        await change_scope()
+        await before_submit()
+        writes.append(True)
+        return ChangeResult(RemoteStatus.REPORTED_SUCCESS, Stage.CHANGE)
+
+    monkeypatch.setattr(h.tasks, 'protocol', protocol)
+    await h.say('', user='owner-a')
+    text = str(await press(h, '单账号改密'))
+    assert '账号A' in text and '乙群独有' not in text
+    if stage == 'list':
+        await change_scope()
+        assert '范围已变化' in str(await press(h, '选择 1'))
+        assert not await h.tasks.list('bot-a')
+        return
+    assert '单账号改密' in str(await press(h, '选择 1'))
+    confirm = button(h, '确认')
+    if stage == 'confirmation':
+        await change_scope()
+    for _ in range(2):
+        await h.click(confirm, user='owner-a', group='group-a')
+        assert '乙群独有' not in str(h.texts())
+    await h.finished()
+    assert not writes and not h.center.requests
+    task, = await h.tasks.list('bot-a')
+    assert task['state'] == ('selected' if stage == 'confirmation' else 'released')
+
+
+async def test_owner_group_return_keeps_entrance_and_confirmation_parent(menu, changing):
+    h = menu
+    await h.say('', user='owner-a')
+    await press(h, '单账号改密')
+    await press(h, '选择 1')
+    assert '单账号改密 · 选账号' in str(await press(h, '取消'))
+    assert '忍者必须死3 菜单' in str(await press(h, '返回'))
+    await h.say('忍3', user='owner-a')
+    await press(h, '单账号改密')
+    assert '忍3管理' in str(await press(h, '返回'))
+    assert '忍者必须死3 菜单' in str(await press(h, '返回'))
+    assert not h.center.requests
+
+
+@pytest.mark.parametrize('command', ['改密 账号A', '自动改密 账号A', '改密记录'])
+async def test_group_cards_are_suppressed_if_scope_changes_while_sender_prepares(menu, changing, monkeypatch, command):
+    h = menu
+    await h.select()
+    send = h.sender.reply
+    blocked = []
+
+    async def delayed(event, content=None, **kwargs):
+        if '账号A' in content:
+            assert kwargs['send_check']()
+            path = f'accounts/{h.account["id"]}'
+            assert (await h.ninja_api('PATCH', path, {'open_groups': []}))[0] == 200
+            assert not kwargs['send_check']()
+            blocked.append(content)
+            return False, {'code': 'send_check_failed'}, {}
+        return await send(event, content, **kwargs)
+
+    monkeypatch.setattr(h.sender, 'reply', delayed)
+    assert '账号A' not in str(await h.say(command, user='owner-a'))
+    assert len(blocked) == 1 and not h.center.requests
+
+
+async def test_owner_home_reports_uncertain_emergency_entry(menu, changing, monkeypatch):
+    import sqlite3
+
+    h = menu
+    emergency = h.ninja().emergency
+    save = emergency._save
+
+    def fail_initial_write(conn, scope, record):
+        if record['phase'] == 'starting':
+            raise sqlite3.OperationalError('synthetic write failure')
+        return save(conn, scope, record)
+
+    monkeypatch.setattr(emergency, '_save', fail_initial_write)
+    await h.say('忍3', user='owner-a')
+    await press(h, '开启全局紧急模式')
+    reply = str(await press(h, '确认开启'))
+    assert '状态暂不可读' in reply and '已关闭' not in reply
+    assert [b['text'] for row in h.sender.keyboards[-1] for b in row] == ['重试']
+    assert not await h.say('账号 账号A', user='MEMBERA')
+    assert not h.center.requests
+
+
+async def test_emergency_confirmation_snapshot_race_refreshes_once(menu, changing, monkeypatch):
+    h = menu
+    emergency = h.ninja().emergency
+    review = emergency.review_entry
+    calls = 0
+
+    async def racing_review(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        transition, accounts = await review(*args, **kwargs)
+        if calls == 2:
+            return ('synthetic-replacement', 'active', 'running'), accounts
+        return transition, accounts
+
+    monkeypatch.setattr(emergency, 'review_entry', racing_review)
+    await h.say('忍3', user='owner-a')
+    replies = await press(h, '开启全局紧急模式')
+    assert len([reply for reply in replies if reply.startswith('忍3管理')]) == 1
+    assert any('状态已变化' in reply for reply in replies)
+    assert not h.menu().confirmations.pending and not h.center.requests
+
+
+async def test_stale_group_emergency_button_refreshes_owner_shortcut(menu, changing):
+    from test_ninja3_emergency import wait_emergency
+
+    h = menu
+    await h.say('', user='owner-a')
+    stale = button(h, '开启本群紧急模式')
+    await press(h, '开启本群紧急模式')
+    await press(h, '确认开启')
+    await wait_emergency(h)
+    await h.click(stale, user='owner-a', group='group-a')
+    replies = h.texts()
+    assert any('本群紧急模式已变化' in reply for reply in replies)
+    assert sum(reply.startswith('忍者必须死3 菜单') for reply in replies) == 1
+    assert button(h, '退出本群紧急模式')
+    assert h.center.changes == 1
+
+
+async def test_group_records_filter_to_current_group_before_limiting(menu, changing):
+    h = menu
+    await h.select()
+    for index in range(4):
+        target = await h.setup(group='group-b', name=f'乙群独有{index}')
+        await h.select(target['id'])
+    replies = str(await h.say('改密记录 账号A', user='owner-a'))
+    assert '账号A' in replies and '尚未提交' in replies and '乙群独有' not in replies
+    replies = str(await h.say('改密记录', user='owner-a'))
+    assert '账号A' in replies and '乙群独有' not in replies
+    assert not h.center.requests

@@ -32,7 +32,7 @@ async def test_alias_only_consumes_exact_authorized_self_mention(ninja, monkeypa
     await ninja.setup(name='账号列表')
     await ninja.setup(name='改密 白子')
     assert SECRET not in await say('账号列表')
-    assert await say('改密 白子') == ['原有路由']
+    assert await say('改密 白子') == []
     assert await say('账号 改密 白子') == ['名称：改密 白子', 'fake-login', SECRET]
 
 
@@ -42,8 +42,14 @@ async def test_alias_hides_unavailable_accounts(ninja):
     allowed = await ninja.setup(name='可查询账号')
     account = await ninja.setup(name='停用账号')
     assert (await ninja.ninja_api('PATCH', 'accounts/' + account['id'], {'enabled': False}))[0] == 200
-    assert await ninja.say('白子', user='MEMBERB') == await ninja.say('不存在', user='MEMBERB')
-    assert (await ninja.ninja_api('GET', 'notices'))[1]['data'] == []
+    for _ in range(2):
+        refusal, = await ninja.say('白子', user='MEMBERB')
+        assert '暂无查询权限' in refusal and '白子' not in refusal
+    unknown = await ninja.say('不存在', user='MEMBERB')
+    for name in ('别群账号', '停用账号'):
+        assert await ninja.say(name, user='MEMBERB') == unknown
+    notices = (await ninja.ninja_api('GET', 'notices'))[1]['data']
+    assert len(notices) == 1 and notices[0]['count'] == 2
 
     await grant(ninja)
     await ninja.access.manage_access('bot-a', 'ninja3', 'revoke', function='query', group='group-a', member='MEMBERA')
@@ -52,12 +58,13 @@ async def test_alias_hides_unavailable_accounts(ninja):
     )
     assert (await ninja.say('可查询账号', user='MEMBERA'))[-1] == SECRET
     unknown = await ninja.say('不存在', user='MEMBERA')
-    for name in ('白子', '别群账号', '停用账号'):
+    assert '暂无查询权限' in str(await ninja.say('白子', user='MEMBERA'))
+    for name in ('别群账号', '停用账号'):
         assert await ninja.say(name, user='MEMBERA') == unknown
-    assert (await ninja.ninja_api('GET', 'notices'))[1]['data'] == []
+    assert len((await ninja.ninja_api('GET', 'notices'))[1]['data']) == 2
 
     await ninja.access.manage_access('bot-a', 'ninja3', 'deny', function='query', group='group-a', member='MEMBERA')
-    assert await ninja.say('可查询账号', user='MEMBERA') == await ninja.say('不存在', user='MEMBERA')
+    assert await ninja.say('可查询账号', user='MEMBERA') == ['你暂无查询权限']
     assert await ninja.say('账号 可查询账号', user='MEMBERA') == ['你暂无查询权限']
 
 

@@ -98,7 +98,7 @@ class AccountDetails:
 
         return await self.plugin.store.atomic(read)
 
-    async def open(self, event, *, alias=None, back=None):
+    async def open(self, event, *, alias=None, back=None, sync=False):
         """Owner-menu entry. Scope comes from the actual QQ conversation."""
         if not self.allowed(event):
             await self.plugin.reply(event, '仅主人可在群聊或私聊查看账号详情')
@@ -111,7 +111,11 @@ class AccountDetails:
             accounts = await self.directory(event)
             for index, (name, target) in enumerate(accounts):
                 if name == alias:
-                    await self.detail(event, DetailLocation(target, index // PAGE_SIZE), back)
+                    location = DetailLocation(target, index // PAGE_SIZE)
+                    if sync:
+                        await self.start_sync(event, location, back)
+                    else:
+                        await self.detail(event, location, back)
                     return
             await self.plugin.reply(event, '当前聊天中找不到这个账号别名',
                                     gate=lambda: self.allowed(event) and self.plugin.unchanged(event.appid, revision))

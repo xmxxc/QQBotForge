@@ -244,7 +244,7 @@ class PasswordBatches:
 
         return await self.view(bot, await self.store.atomic(choose))
 
-    async def confirm(self, bot: str, key: str, actor: str, *, admin_group=None, gate=None, item_gate=None, guard=None) -> Record:
+    async def confirm(self, bot: str, key: str, actor: str, *, admin_group=None, gate=None, item_gate=None, guard=None, account_guard=None) -> Record:
         if self.closed:
             raise TaskError('改密执行器已停止')
         runner = uuid4().hex
@@ -271,7 +271,7 @@ class PasswordBatches:
 
         batch, claimed = await self.store.atomic(claim)
         if claimed:
-            task = asyncio.create_task(self._run(bot, key, runner, item_gate=item_gate))
+            task = asyncio.create_task(self._run(bot, key, runner, item_gate=item_gate, account_guard=account_guard))
             self.runners[(bot, key)] = task
             task.add_done_callback(lambda done: self.runners.pop((bot, key), None) if self.runners.get((bot, key)) is done else None)
         return await self.view(bot, batch)
@@ -297,7 +297,7 @@ class PasswordBatches:
             raise GuardRefusedError('批次已取消或中断')
         return batch
 
-    async def _run(self, bot: str, key: str, runner: str, *, item_gate=None) -> None:
+    async def _run(self, bot: str, key: str, runner: str, *, item_gate=None, account_guard=None) -> None:
         try:
             batch = await self.store.atomic(lambda conn: self._read(conn, bot, key))
             new_password = None
@@ -320,7 +320,7 @@ class PasswordBatches:
                 except (ValueError, RuntimeError, sqlite3.Error, OSError):
                     await self._stop(bot, key, runner, 'interrupted')
                     break
-                await self._dispatch(bot, key, runner, index, item, batch['actor'], new_password, admin_group=batch.get('admin_group'), gate=gate)
+                await self._dispatch(bot, key, runner, index, item, batch['actor'], new_password, admin_group=batch.get('admin_group'), gate=gate, account_guard=account_guard)
             else:
                 await self._stop(bot, key, runner, 'finished')
         except GuardRefusedError:
@@ -349,10 +349,24 @@ class PasswordBatches:
         await self.store.atomic(stop)
 
     async def _dispatch(
-        self, bot: str, key: str, runner: str, index: int, item: Record, actor: str, new_password: str | None, *, admin_group=None, gate=None
+        self, bot: str, key: str, runner: str, index: int, item: Record, actor: str, new_password: str | None, *, admin_group=None, gate=None, account_guard=None
     ) -> None:
+        def account_current(conn):
+            if account_guard is not None:
+                account_guard(conn, item['account'])
+
+        def may_start(conn, _submitting):
+            try:
+                account_current(conn)
+            except GuardRefusedError:
+                return False
+            return gate is None or gate()
+
         try:
-            child = await self.tasks.select(bot, item['account'], actor, admin_group=admin_group)
+            child = await self.tasks.select(bot, item['account'], actor, admin_group=admin_group,
+                                            guard=account_current if account_guard is not None else None)
+        except GuardRefusedError:
+            raise
         except TaskError:
             await self._update(bot, key, runner, index, status='changed')
             return
@@ -375,6 +389,7 @@ class PasswordBatches:
             # dispatched the child; a replaying batch is an existing-task link.
             nonlocal claimed_by_batch
             batch = self._running(conn, bot, key, runner)
+            account_current(conn)
             if admin_group and (gate is None or not gate()):
                 raise GuardRefusedError('本群批次授权已变化')
             active = conn.execute(
@@ -396,7 +411,8 @@ class PasswordBatches:
                 expect_digest=item['digest'],
                 guard=still_running,
                 admin_group=admin_group,
-                start_guard=(lambda _conn, _submitting: gate()) if gate else None,
+                start_guard=may_start if gate is not None or account_guard is not None else None,
+                guard_account_scope=account_guard is not None,
             )
         except GuardRefusedError:
             raise
@@ -448,8 +464,10 @@ class PasswordBatches:
 
     # ---------- cancellation and shutdown ----------
 
-    async def cancel(self, bot: str, key: str) -> Record:
+    async def cancel(self, bot: str, key: str, *, guard=None) -> Record:
         def mark(conn: sqlite3.Connection) -> Record:
+            if guard is not None:
+                guard(conn)
             batch = self._read(conn, bot, key)
             if batch['state'] in {'selected', 'running'}:
                 self._unstarted(batch).update(state='cancelled', cancel_requested=True, sealed_password=None)

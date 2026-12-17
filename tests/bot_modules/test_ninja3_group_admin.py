@@ -745,7 +745,7 @@ async def test_dedicated_admin_menu_matches_every_switch_combination(configured)
     await role(h)
     for command in ('', '管理员菜单', '菜单', '忍3'):
         assert '忍3 · 管理员菜单' in (await h.say(command, user=FIRST))[0]
-    assert '忍者必须死3 菜单' in str(await h.say('', user=FIRST, group='group-b'))
+    assert '管理员菜单' not in str(await h.say('', user=FIRST, group='group-b'))
     assert '管理员菜单' not in str(await h.say('', user=FIRST, at_bot=False))
     labels = PERMISSIONS | {'emergency': '开启本群紧急模式'}
     for flags in product((False, True), repeat=len(PERMISSIONS)):
@@ -764,11 +764,48 @@ async def test_dedicated_admin_menu_matches_every_switch_combination(configured)
             assert '本群暂未开放管理功能' in reply
 
 
-async def test_real_mentions_prioritize_owner_shortcut(menu):
+@pytest.mark.parametrize('event_type', ['GROUP_AT_MESSAGE_CREATE', 'GROUP_MESSAGE_CREATE'])
+async def test_real_mentions_prioritize_owner_shortcut(menu, event_type):
+    from test_ninja3 import grant
+
     await menu.setup()
-    for command in ('', '管理员菜单', '菜单', '忍3'):
-        first, *_ = await menu.say(command, user=OWNER)
-        assert first.startswith('主人菜单')
+    for command, title in (
+        ('', '忍者必须死3 菜单'), ('菜单', '忍者必须死3 菜单'),
+        ('忍3', '忍3管理'), ('管理员菜单', '未知群（…up-a） · 群设置'), ('主人菜单', '主人菜单'),
+    ):
+        first, = await menu.say(command, user=OWNER, event_type=event_type)
+        assert first.startswith(title)
+    await menu.state.confirm_member(BOT, GROUP, FIRST, evidence='synthetic admin', member_role='admin')
+    await menu.state.refresh(BOT, GROUP)
+    assert not await menu.say('忍3', user=FIRST, event_type=event_type)
+    await grant(menu, FIRST)
+    for command in ('', '菜单', '忍3'):
+        first, = await menu.say(command, user=FIRST, event_type=event_type)
+        assert first.startswith('忍者必须死3 菜单')
+        assert [[b['text'] for b in row] for row in menu.sender.keyboards[-1]] == [['账号列表']]
+    assert not await menu.say('管理员菜单', user=FIRST, event_type=event_type)
+    await role(menu)
+    for command in ('', '菜单', '忍3', '管理员菜单'):
+        first, = await menu.say(command, user=FIRST, event_type=event_type)
+        assert first.startswith('忍3 · 管理员菜单')
+
+
+@pytest.mark.parametrize('event_type', ['GROUP_AT_MESSAGE_CREATE', 'GROUP_MESSAGE_CREATE'])
+async def test_fixed_shortcuts_win_for_admin_with_query_permission(configured, event_type):
+    from test_ninja3 import grant
+
+    h = configured
+    await role(h)
+    await grant(h, FIRST)
+    await h.setup(name='账号详情 账号A')
+    await h.setup(name='改密 账号A')
+    await h.setup(name='同步密码 账号A')
+    for command in ('账号详情 账号A', '改密 账号A', '同步密码 账号A'):
+        answer = await h.say(command, user=FIRST, event_type=event_type)
+        assert SECRET not in str(answer)
+        assert (await h.say('账号 ' + command, user=FIRST, event_type=event_type))[-1] == SECRET
+    await toggle(h, 'single', False)
+    assert '状态已变化' in str(await h.say('改密 账号A', user=FIRST, event_type=event_type))
 
 
 async def test_admin_member_action_from_full_group_message(configured):
