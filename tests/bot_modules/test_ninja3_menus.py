@@ -78,7 +78,7 @@ async def test_owner_quick_menu_binds_management_to_the_owner(ninja):
     for who in ('owner-a', 'MEMBERA', 'MEMBERU'):
         await h.state.confirm_member('bot-a', 'group-a', who, evidence='synthetic verification')
     await h.state.refresh('bot-a', 'group-a')
-    assert '忍者必须死3 菜单' in (await h.say('菜单', user='MEMBERU'))[0]
+    assert not await h.say('菜单', user='MEMBERU')
     assert not (await h.ninja_api('GET', 'notices'))[1]['data']
     await h.say('菜单', user='owner-a')
     management = buttons(h)[1:]
@@ -86,7 +86,7 @@ async def test_owner_quick_menu_binds_management_to_the_owner(ninja):
     for b in management:
         h.texts()
         await h.click(b['data'], user='MEMBERA', group='group-a')
-        assert h.texts() == ['菜单已失效，请重新发送：账号列表']
+        assert h.texts() == ['仅主人可用']
         await h.click(b['data'], user='owner-a', group='group-a')
         if b['text'] == '开启本群紧急模式':
             messages = h.texts()

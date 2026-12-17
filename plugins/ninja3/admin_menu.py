@@ -78,31 +78,32 @@ class AdminMenu:
         bot, group, actor = self.context(event).values()
         try:
             if await self.admins.identity(bot, group, actor) is None:
-                return
+                return False
             if command in {'紧急模式', '本群紧急模式'} and alias is None:
                 state = await plugin.emergency.status(bot, group=group)
                 action = 'exit' if state['state'] in {'starting', 'active'} else 'enter'
                 await plugin.group_emergency_action(
                     event, action, expected=plugin.emergency.transition_state(state), after=self.open)
-                return
+                return True
             permission = {'改密': 'single', '单账号改密': 'single', '同步密码': 'sync'}.get(command)
             if permission is None:
                 await plugin.reply(event, '请使用本群管理员菜单中已开放的功能')
-                return
+                return True
             stamp = await self.admins.authorize(bot, group, actor, permission)
             gate = await self.gate(event, stamp)
             if alias is None:
                 await self.directory(event, stamp, gate, (0, ()))
-                return
+                return True
             target = next((target for target in await self.admins.directory(stamp) if target.name == alias), None)
             if target is None:
                 await plugin.reply(event, '本群没有可管理的匹配账号', gate=gate)
-                return
+                return True
             await self.account_action(event, stamp, (target.id,), target=target)
         except service.BusinessError as error:
             await plugin.reply(event, str(error))
         except (TargetStateChangedError, TaskError, sqlite3.Error, OSError, RuntimeError, ValueError):
             await plugin.reply(event, '本群管理权限或状态已变化，请重新打开管理员菜单')
+        return True
 
     async def select(self, event, action):
         stamp, step, value = action

@@ -1409,6 +1409,7 @@ class Ninja3:
                                 'expected': self.emergency.transition_state(state), 'operation': 'exit' if active else 'enter',
                             }))
                 if opened:
+                    items.append(('账号详情', {'manage': '账号详情', 'scope': opened.get('scope_version')}))
                     items.append(('同步密码', {'manage': '同步密码', 'scope': opened.get('scope_version')}))
                 items.append(('主人菜单', {'manage': '主人菜单'}))
             else:
@@ -1433,7 +1434,8 @@ class Ninja3:
     async def select(self, event, token, number):
         menu = self.menus.get(token)
         if menu and menu.get('owner_management') and not self.is_owner(event):
-            await self.reply(event, '仅主人可用')
+            if self.emergency.current(event.appid, event.group_id):
+                await self.reply(event, '仅主人可用')
             return
         if not (menu and self.menu_current(event, menu) and 1 <= number <= len(menu['actions'])):
             if event.is_group and self.emergency.active(event.appid):
@@ -1471,8 +1473,11 @@ class Ninja3:
                 await self.reply(event, '仅主人可用' if action['manage'] == '主人菜单' else '仅主人可以管理')
                 return
             owner_menu = self.owner_menu()
-            if action['manage'] == '主人菜单' and owner_menu:
-                await owner_menu.open(event)
+            if action['manage'] == '主人菜单':
+                if owner_menu:
+                    await owner_menu.open(event)
+                else:
+                    await self.reply(event, '主人菜单模块未启用')
                 return
             if emergency_allowed is not None:
                 await self.group_emergency_action(
@@ -1486,6 +1491,8 @@ class Ninja3:
             elif self.menu_current(event, menu):
                 if action['manage'] == '同步密码':
                     await self.password_sync.open(event, back=self.menu)
+                elif action['manage'] == '账号详情':
+                    await self.account_details.open(event, back=self.menu)
                 elif owner_menu:
                     await owner_menu.ninja_list(event, event.group_id, 'password_accounts', 0, back=('shortcut',))
                 else:
@@ -1587,8 +1594,7 @@ class Ninja3:
                 elif await self.admin_menu.open(event):
                     return True
                 elif content != '管理员菜单':
-                    await self.menu(event)
-                    return True
+                    return await self.menu(event) or content == '忍3'
                 return content in {'忍3', '管理员菜单'}
             parts = content.split(maxsplit=1)
             command = parts[0] if parts else ''
@@ -1604,7 +1610,9 @@ class Ninja3:
                     elif command == '账号详情':
                         await self.account_details.open(event, alias=alias)
                 else:
-                    await self.admin_menu.shortcut(event, command, alias)
+                    handled = await self.admin_menu.shortcut(event, command, alias)
+                    if command == '账号详情' and not handled:
+                        return False
                 return True
         if content in {'', '菜单'} and (event.is_at_other_bot or event.is_at_other_user or event.is_at_all):
             return False

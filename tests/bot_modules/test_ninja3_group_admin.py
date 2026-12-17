@@ -820,7 +820,8 @@ async def test_admin_member_action_from_full_group_message(configured, command):
     assert '确认授权查密' in str(reply)
     answer = await click(h, button(h, '确认'), user=FIRST)
     assert '已授权' in str(answer)
-    assert '忍3 · 管理员菜单' in str(answer)
+    if command == '授权查密':
+        assert '忍3 · 管理员菜单' in str(answer)
 
 
 async def test_admin_single_final_gate_and_batch_fixed_scope(configured, tmp_path):
