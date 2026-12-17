@@ -141,6 +141,8 @@ class PasswordBatches:
             counts[outcome] = counts.get(outcome, 0) + 1
             items.append({'account': item['account'], 'name': item['name'], 'task': item.get('task'), 'outcome': outcome})
         result.update(items=items, counts=counts)
+        if batch.get('admin_group'):
+            result.update(admin_group=batch['admin_group'], actor=batch['actor'])
         return result
 
     async def list(self, bot: str) -> list[Record]:
@@ -154,6 +156,7 @@ class PasswordBatches:
 
     async def batch_for_task(self, bot: str, task: str) -> str | None:
         """Find the batch that dispatched this task, without loading sealed inputs."""
+
         def read(conn: sqlite3.Connection) -> str | None:
             row = conn.execute(
                 "SELECT b.id FROM ninja3_password_batches b, json_each(b.payload, '$.items') item "
@@ -167,12 +170,16 @@ class PasswordBatches:
 
     # ---------- selection and confirmation ----------
 
-    async def select(self, bot: str, actor: str, accounts: builtins.list[str] | None, *, new_password: str | None = None) -> Record:
+    async def select(
+        self, bot: str, actor: str, accounts: builtins.list[str] | None, *, new_password: str | None = None, admin_group: str | None = None
+    ) -> Record:
         """``accounts=None`` means every account of this Bot now; the snapshot never grows later."""
         if self.closed:
             raise TaskError('改密执行器已停止')
         if new_password is not None and (problem := password_format_error(new_password)):
             raise TaskError(problem)
+        if admin_group and (not accounts or new_password is not None):
+            raise GuardRefusedError('本群批次需要固定账号并使用随机密码')
         key = uuid4().hex
         # Sealed with the task key before the transaction; the value is never stored in clear.
         sealed = None if new_password is None else self.tasks.cipher.seal({'bot': bot, 'batch': key, 'new_password': new_password})
@@ -208,7 +215,11 @@ class PasswordBatches:
                     (bot, actor),
                 ):
                     existing = json.loads(raw)
-                    if existing['all_accounts'] == (accounts is None) and [[i['account'], i['digest']] for i in existing['items']] == scope:
+                    if (
+                        existing.get('admin_group') == admin_group
+                        and existing['all_accounts'] == (accounts is None)
+                        and [[i['account'], i['digest']] for i in existing['items']] == scope
+                    ):
                         return dict(existing)
             batch = dict(
                 id=key,
@@ -223,19 +234,21 @@ class PasswordBatches:
                 created_at=self.clock(),
                 cancel_requested=False,
             )
+            if admin_group:
+                batch['admin_group'] = admin_group
             self._save(conn, bot, batch)
             return batch
 
         return await self.view(bot, await self.store.atomic(choose))
 
-    async def confirm(self, bot: str, key: str, actor: str) -> Record:
+    async def confirm(self, bot: str, key: str, actor: str, *, admin_group=None, gate=None, item_gate=None) -> Record:
         if self.closed:
             raise TaskError('改密执行器已停止')
         runner = uuid4().hex
 
         def claim(conn: sqlite3.Connection) -> tuple[Record, bool]:
             batch = self._read(conn, bot, key)
-            if batch['actor'] != actor:
+            if batch['actor'] != actor or batch.get('admin_group') != admin_group:
                 raise TaskError('请由选择账号的主人确认')
             if batch['state'] != 'selected':
                 return batch, False  # repeated confirmation: the same batch and its tasks
@@ -245,13 +258,15 @@ class PasswordBatches:
             for item in batch['items']:
                 if item['account'] not in current or account_digest(current[item['account']]) != item['digest']:
                     raise TaskError('账号在选择后变化，请重新选择并确认')
+            if admin_group and (gate is None or item_gate is None or not gate()):
+                raise GuardRefusedError('本群批次缺少当前授权')
             batch.update(state='running', runner=runner)
             self._save(conn, bot, batch)
             return batch, True
 
         batch, claimed = await self.store.atomic(claim)
         if claimed:
-            task = asyncio.create_task(self._run(bot, key, runner))
+            task = asyncio.create_task(self._run(bot, key, runner, item_gate=item_gate))
             self.runners[(bot, key)] = task
             task.add_done_callback(lambda done: self.runners.pop((bot, key), None) if self.runners.get((bot, key)) is done else None)
         return await self.view(bot, batch)
@@ -277,7 +292,7 @@ class PasswordBatches:
             raise GuardRefusedError('批次已取消或中断')
         return batch
 
-    async def _run(self, bot: str, key: str, runner: str) -> None:
+    async def _run(self, bot: str, key: str, runner: str, *, item_gate=None) -> None:
         try:
             batch = await self.store.atomic(lambda conn: self._read(conn, bot, key))
             new_password = None
@@ -295,8 +310,16 @@ class PasswordBatches:
                 if item['status'] != 'pending':
                     continue
                 await self._update(bot, key, runner)  # cancel/interrupt checkpoint before each account
-                await self._dispatch(bot, key, runner, index, item, batch['actor'], new_password)
-            await self._stop(bot, key, runner, 'finished')
+                try:
+                    gate = await item_gate(item['account']) if item_gate is not None else None
+                except (ValueError, RuntimeError, sqlite3.Error, OSError):
+                    await self._stop(bot, key, runner, 'interrupted')
+                    break
+                await self._dispatch(bot, key, runner, index, item, batch['actor'], new_password, admin_group=batch.get('admin_group'), gate=gate)
+            else:
+                await self._stop(bot, key, runner, 'finished')
+        except GuardRefusedError:
+            await self._stop(bot, key, runner, 'interrupted')
         except TaskError:
             pass
         except Exception:
@@ -320,9 +343,11 @@ class PasswordBatches:
 
         await self.store.atomic(stop)
 
-    async def _dispatch(self, bot: str, key: str, runner: str, index: int, item: Record, actor: str, new_password: str | None) -> None:
+    async def _dispatch(
+        self, bot: str, key: str, runner: str, index: int, item: Record, actor: str, new_password: str | None, *, admin_group=None, gate=None
+    ) -> None:
         try:
-            child = await self.tasks.select(bot, item['account'], actor)
+            child = await self.tasks.select(bot, item['account'], actor, admin_group=admin_group)
         except TaskError:
             await self._update(bot, key, runner, index, status='changed')
             return
@@ -345,6 +370,8 @@ class PasswordBatches:
             # dispatched the child; a replaying batch is an existing-task link.
             nonlocal claimed_by_batch
             batch = self._running(conn, bot, key, runner)
+            if admin_group and (gate is None or not gate()):
+                raise GuardRefusedError('本群批次授权已变化')
             active = conn.execute(
                 'SELECT 1 FROM ninja3_password_tasks WHERE bot=? AND account=? AND active=1',
                 (bot, child['account']),
@@ -356,7 +383,16 @@ class PasswordBatches:
             claimed_by_batch = True
 
         try:
-            started = await self.tasks.confirm(bot, child['id'], actor, new_password=new_password, expect_digest=item['digest'], guard=still_running)
+            started = await self.tasks.confirm(
+                bot,
+                child['id'],
+                actor,
+                new_password=new_password,
+                expect_digest=item['digest'],
+                guard=still_running,
+                admin_group=admin_group,
+                start_guard=(lambda _conn, _submitting: gate()) if gate else None,
+            )
         except GuardRefusedError:
             raise
         except TaskError as error:

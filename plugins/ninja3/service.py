@@ -24,7 +24,7 @@ from core.base.logger import PLUGIN, get_logger
 from core.display import display_group, display_member, format_group, format_member
 from core.plugin._blacklist import get_blacklist_map
 
-from . import group_admin, owner_commands
+from . import admin_menu, group_admin, owner_commands
 from .emergency import (
     ACCOUNT_CHANGED,
     ACCOUNT_REMOVED,
@@ -153,6 +153,7 @@ class Ninja3:
         self.group_confirmations = owner_commands.Confirmations(self, prefix='n3:group')
         self.owner_commands = owner_commands.OwnerCommands(self)
         self.group_admin = group_admin.GroupAdmins(self)
+        self.admin_menu = admin_menu.AdminMenu(self)
         self.password_tasks = PasswordTasks(self.store, notify=self.password_receipt, on_change=self._task_changed, clock=clock)
         self.password_batches = PasswordBatches(self.store, self.password_tasks, notify=self.password_batch_receipt, clock=clock)
         self.emergency = EmergencyMode(self.store, self.password_tasks, notify=self.emergency_receipt, clock=clock)
@@ -784,7 +785,7 @@ class Ninja3:
 
         return authorized if authorized(event) else None
 
-    async def group_emergency_action(self, event, action, *, menu_gate=None, authorized=None, expected=None):
+    async def group_emergency_action(self, event, action, *, menu_gate=None, authorized=None, expected=None, after=None):
         """Use the same authorization at the card, confirmation and submission boundaries."""
         bot, group = event.appid, event.group_id
         if action not in {'enter', 'exit', 'status'}:
@@ -876,8 +877,12 @@ class Ninja3:
                     await self.reply(click, '账号范围或共享情况已变化，请重新确认。', gate=gate)
                     if gate():
                         await self.group_emergency_action(
-                            click, action, menu_gate=menu_gate if delivery_gate is not None else None,
-                            authorized=authorized, expected=transition,
+                            click,
+                            action,
+                            menu_gate=menu_gate if delivery_gate is not None else None,
+                            authorized=authorized,
+                            expected=transition,
+                            after=after,
                         )
                 else:
                     await self.reply(click, '本群紧急模式已变化，请重新操作', gate=gate)
@@ -897,6 +902,7 @@ class Ninja3:
                 on_changed=refresh,
                 fallback='请在本群更新 QQ 后重试',
                 expected_snapshot=initial,
+                after=after,
                 delivery_gate=(lambda: menu_gate(event)) if menu_gate is not None else None,
             )
         except (EmergencyError, sqlite3.Error, OSError, RuntimeError, ValueError):
@@ -1056,8 +1062,7 @@ class Ninja3:
         if paused is None:
             return []
         accounts = [
-            a for a in await self.store.project(bot, 'accounts', DIRECTORY)
-            if a['enabled'] and group in (a['open_groups'] or []) and a['id'] not in paused
+            a for a in await self.store.project(bot, 'accounts', DIRECTORY) if a['enabled'] and group in (a['open_groups'] or []) and a['id'] not in paused
         ]
         available = []
         for account in accounts:
@@ -1233,13 +1238,13 @@ class Ninja3:
             and self.plugin_available(event.appid)
             and event.is_group
             and not event.is_channel
-            and self.emergency.current(event.appid, event.group_id)
+            and (event.raw_user_id == menu['actor'] if menu.get('actor') else self.emergency.current(event.appid, event.group_id))
             and menu['bot'] == event.appid
             and menu['group'] == event.group_id
             and menu['expires_at'] > self.clock()
         )
 
-    async def offer(self, event, title, items, current):
+    async def offer(self, event, title, items, current, *, scoped=False, row_sizes=None):
         now = self.clock()
         self.menus = {key: value for key, value in self.menus.items() if value['expires_at'] > now}
         token = uuid4().hex
@@ -1248,6 +1253,7 @@ class Ninja3:
             'group': event.group_id,
             'expires_at': now + 300,
             'actions': [action for _, action in items],
+            'actor': event.raw_user_id if scoped else None,
         }
 
         # Query selections are shared. Scoped management actions carry their own gate.
@@ -1257,6 +1263,15 @@ class Ninja3:
         content = title + '\n' + '\n'.join(f'{i}. {label}' for i, (label, _) in enumerate(items, 1))
         buttons = [{'text': label[:20], 'type': 1, 'data': f'n3:{token}:{i}', 'tips': f'发送：忍3选择 {token} {i}'} for i, (label, _) in enumerate(items, 1)]
         rows = [buttons[i : i + 2] for i in range(0, len(buttons), 2)]
+        if row_sizes is not None:
+            rows = []
+            offset = 0
+            for size in row_sizes:
+                rows.append(buttons[offset : offset + size])
+                offset += size
+        if scoped:
+            for button in buttons:
+                button['list'] = [event.raw_user_id]
         markdown = cfg.get_bot_setting(event.appid, 'message.use_markdown', True)
         if markdown:
             state = await self.reply(event, content, buttons=rows, gate=check)
@@ -1303,9 +1318,17 @@ class Ninja3:
                 items.append(('修改密码', {'manage': '修改密码'}))
             if emergency_allowed is not None:
                 state = await self.emergency.status(bot, group=group)
-                items.append(('紧急模式', {
-                    'manage': '紧急模式', 'allowed': emergency_allowed, 'owner_only': owner, 'expected': self.emergency.transition_state(state),
-                }))
+                items.append(
+                    (
+                        '紧急模式',
+                        {
+                            'manage': '紧急模式',
+                            'allowed': emergency_allowed,
+                            'owner_only': owner,
+                            'expected': self.emergency.transition_state(state),
+                        },
+                    )
+                )
             if owner:
                 items.append(('主人菜单', {'manage': '主人菜单'}))
             await self.offer(event, '忍者必须死3 菜单', items, current)
@@ -1323,6 +1346,23 @@ class Ninja3:
                 await self.reply(event, '菜单已失效，请重新发送：账号列表')
             return
         action = menu['actions'][number - 1]
+        if menu.get('actor'):
+            if event.event_type == 'INTERACTION_CREATE':
+                raw = event.interaction_data or {}
+                if (
+                    raw.get('type') not in {11, 12}
+                    or raw.get('scene') != 'group'
+                    or (raw.get('application_id'), raw.get('group_openid'), raw.get('group_member_openid'), raw.get('chat_type'))
+                    != (
+                        event.appid,
+                        event.group_id,
+                        event.raw_user_id,
+                        1,
+                    )
+                ):
+                    return
+            await self.admin_menu.select(event, action)
+            return
         if 'manage' in action:
             emergency_allowed = action.get('allowed') if action['manage'] == '紧急模式' else None
             if emergency_allowed is not None and not emergency_allowed(event):
@@ -1415,6 +1455,17 @@ class Ninja3:
         if not self.plugin_available(event.appid) or not event.is_group or event.is_channel:
             return False
         content = (event.content or '').strip()
+        if event.event_type not in {'GROUP_MESSAGE_CREATE', 'GROUP_AT_MESSAGE_CREATE'}:
+            return False
+        self_mentioned = any(isinstance(mention, dict) and mention.get('bot') is True and mention.get('is_you') is True for mention in event.mentions)
+        if (
+            self_mentioned
+            and not event.is_at_other_bot
+            and not event.is_at_all
+            and content in {'授权查密', '撤销查密'}
+            and await self.admin_menu.member_command(event, content == '授权查密')
+        ):
+            return True
         # Exact commands only. Interceptors precede the framework non-@ admission gate.
         if event.event_type == 'GROUP_MESSAGE_CREATE':
             if event.is_at_other_bot or event.is_at_other_user:
@@ -1424,12 +1475,24 @@ class Ninja3:
                 or event.group_id in (cfg.get_bot_setting(event.appid, 'non_at_message.group_whitelist', []) or [])
             ):
                 return False
-        elif event.event_type != 'GROUP_AT_MESSAGE_CREATE':
-            return False
         match = re.fullmatch(r'忍3选择 ([0-9a-f]{32}) ([1-9][0-9]?)', content)
         if match:
             await self.select(event, match[1], int(match[2]))
             return True
+        if self_mentioned and not event.is_at_other_bot and not event.is_at_other_user and not event.is_at_all:
+            if content in {'', '菜单', '忍3', '管理员菜单'}:
+                if self.is_owner(event):
+                    from core.application import get_app
+
+                    app = get_app()
+                    owner_menu = app.module_manager.get('owner_menu') if app and app.module_manager else None
+                    if owner_menu:
+                        await owner_menu.open(event)
+                        return True
+                elif await self.admin_menu.open(event):
+                    return True
+            elif content and not content.startswith(('忍3', '账号 ')) and content != '账号列表' and await self.admin_menu.query_alias(event, content):
+                return True
         if content not in {'', '菜单', '账号列表'} or (not content and not event.is_at_self):
             return False
         if not await self.scope_open(event):
@@ -1449,9 +1512,11 @@ class Ninja3:
                 and raw.get('scene') == ('group' if event.group_id else 'c2c')
                 and raw.get('chat_type') == (1 if event.group_id else 2)
                 and raw.get('application_id') == event.appid
-                and event.raw_user_id and event.raw_user_id == raw.get('group_member_openid' if event.group_id else 'user_openid')
+                and event.raw_user_id
+                and event.raw_user_id == raw.get('group_member_openid' if event.group_id else 'user_openid')
                 and (not event.group_id or event.group_id == raw.get('group_openid'))
-                and not event.channel_id and not event.is_channel
+                and not event.channel_id
+                and not event.is_channel
             ):
                 await self.group_admin.confirmations.click(event, admin_confirm[1] == 'ok', admin_confirm[2])
             return

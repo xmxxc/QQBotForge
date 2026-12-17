@@ -84,6 +84,7 @@ class Confirmations:
         on_changed=None,
         expected_snapshot=_UNSET,
         delivery_gate=None,
+        after=None,
     ):
         """``state`` returns a comparable snapshot; ``run`` receives the click and snapshot."""
         plugin = self.plugin
@@ -112,6 +113,7 @@ class Confirmations:
             'emergency_action': emergency_action,
             'allowed': allowed,
             'on_changed': on_changed,
+            'after': after,
         }
         # The group allowlist is a UI restriction. Every click is authenticated below.
         permission = {'list': [event.raw_user_id]} if event.group_id else {}
@@ -121,6 +123,7 @@ class Confirmations:
                 {'text': '取消', 'type': 1, 'data': f'{self.prefix}:no:{token}', **permission},
             ]
         ]
+
         def can_deliver():
             return (allowed is None or allowed(event)) and (delivery_gate is None or delivery_gate())
 
@@ -157,6 +160,8 @@ class Confirmations:
         label = request['label']
         if not accepted:
             await plugin.reply(event, f'已取消{label}')
+            if request['after'] is not None:
+                await request['after'](event)
             return
         if not self.menu and not request['emergency_action'] and plugin.emergency.active(event.appid):
             await plugin.owner_private(event.appid, '紧急模式已开启，成员查询与授权操作暂停')
@@ -176,6 +181,8 @@ class Confirmations:
             await request['on_changed'](event)
         elif changed:
             await plugin.reply(event, self.changed(label))
+        elif request['after'] is not None:
+            await request['after'](event)
 
 
 class TargetStateChangedError(Exception):
