@@ -206,14 +206,8 @@ class _DispatchMixin:
                     _non_at_debug_ts[appid] = time.time()
                     log.debug(f'[{appid}] 收到全量群消息但 non_at_message 未启用 (group={gid})')
 
-        # 拦截器
-        for ic in self._all_interceptors:
-            try:
-                r: bool | None = await ic['func'](event) if ic['is_coro'] else await asyncio.get_running_loop().run_in_executor(None, ic['func'], event)
-                if r is True:
-                    return True
-            except Exception as e:
-                report_error(PLUGIN, ic.get('_plugin', '?'), e)
+        if await self._intercept(event):
+            return True
 
         # 模块处理器: 已通过黑名单、维护、非@权限与拦截器, 先于插件处理器; 返回 None 表示已处理
         if not skip_at_other and (not is_non_at or non_at_ok):
@@ -240,6 +234,9 @@ class _DispatchMixin:
         ):
             return True
 
+        if not skip_at_other and (not is_non_at or non_at_ok) and await self._intercept(event, fallback=True):
+            return True
+
         if self._match_handlers(
             handlers, handler_content, event, appid, is_non_at, non_at_ok,
             scene, user_id, et, content, skip_at_other, fallback_stage=True,
@@ -252,6 +249,18 @@ class _DispatchMixin:
             excluded: list[str] = _get(appid, 'message.default_response_excluded_regex', []) or []
             if not any(re.search(p, content) for p in excluded if p):
                 spawn(event.reply(template_name='default', template_vars={'user_id': user_id}))
+        return False
+
+    async def _intercept(self, event: Event, *, fallback: bool = False) -> bool:
+        for ic in self._all_interceptors:
+            if ic.get('fallback', False) != fallback:
+                continue
+            try:
+                r: bool | None = await ic['func'](event) if ic['is_coro'] else await asyncio.get_running_loop().run_in_executor(None, ic['func'], event)
+                if r is True:
+                    return True
+            except Exception as e:
+                report_error(PLUGIN, ic.get('_plugin', '?'), e)
         return False
 
     def _match_handlers(

@@ -472,6 +472,8 @@ async def business_status(event, match):
     await event.reply('业务正常')
 ~~~
 
+`@interceptor(fallback=True)` 在模块消息 Hook 和普通处理器均未处理消息后运行，先于兜底处理器和默认回复。它接收通过群消息接收检查的消息。返回 `True` 时结束分发，返回 `False` 时继续原有兜底路由。
+
 `fallback=True` 适合 AI 对话等兜底处理器。框架会先让普通处理器匹配原文，再匹配自动加上或移除 `/` 的兼容文本；均未命中时才进入兜底阶段：
 
 ~~~python
