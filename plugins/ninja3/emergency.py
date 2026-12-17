@@ -46,11 +46,16 @@ INTENT_KEY_UNAVAILABLE = 'intent_key_unavailable'
 ACCOUNT_CHANGED = 'account_changed'
 ACCOUNT_REMOVED = 'account_removed'
 ACCOUNT_SCOPE_CHANGED = 'account_scope_changed'
+NO_GROUP_ENTRY_ACCOUNTS = '本群暂无开放账号，无法开启或继续本群紧急模式'
 _LIVE_RUNNERS: set[tuple[int, str]] = set()
 
 
 class EmergencyError(ValueError):
     """Safe, owner-facing emergency mode errors."""
+
+
+class EmergencyNoAccountsError(EmergencyError):
+    """A delegated entry requires at least one open and enabled account."""
 
 
 class EmergencyAccountsChangedError(EmergencyError):
@@ -277,25 +282,27 @@ class EmergencyMode:
             if group in json.loads(groups)
         ]
 
-    def _entry_snapshot(self, conn, bot, group, existing):
+    def _entry_snapshot(self, conn, bot, group, existing, *, require_accounts=False):
         if group is None:
             rows = self._account_rows(conn, bot)
             return rows, self._entry_accounts(rows, existing)
         rows = self._group_rows(conn, bot, group)
+        if require_accounts and not rows:
+            raise EmergencyNoAccountsError(NO_GROUP_ENTRY_ACCOUNTS)
         if existing and existing['state'] == 'active':
             pending = {item['account']: item for item in existing['accounts'] if item['status'] in {'running', 'pending'}}
             rows = [row for row in rows if row[0] in pending and row[2] == pending[row[0]]['identity_version']]
         return rows, frozenset((key, version, shared) for key, _, version, shared in rows)
 
-    async def review_entry(self, bot, *, group=None):
+    async def review_entry(self, bot, *, group=None, require_accounts=False):
         def snapshot(conn):
             existing = self._read(conn, _scope(bot, group))
-            _, accounts = self._entry_snapshot(conn, bot, group, existing)
+            _, accounts = self._entry_snapshot(conn, bot, group, existing, require_accounts=require_accounts)
             return self.transition_state(self.public(existing)), accounts
 
         return await self.store.atomic(snapshot)
 
-    async def enter(self, bot: str, *, group=None, expected=None, expected_accounts=None, allowed=None) -> Record:
+    async def enter(self, bot: str, *, group=None, expected=None, expected_accounts=None, allowed=None, require_accounts=False) -> Record:
         scope = _scope(bot, group)
         if group is not None and (expected is None or expected_accounts is None or allowed is None):
             raise EmergencyError('请先确认本群紧急模式操作')
@@ -305,9 +312,9 @@ class EmergencyMode:
                 raise EmergencyError('紧急改密执行器已停止')
             existing = self._read(conn, scope)
             self._check_transition(existing, expected, allowed)
-            rows, accounts = self._entry_snapshot(conn, bot, group, existing)
             if group is not None and group not in self._open_groups(conn, bot):
                 raise EmergencyError('本群查询已关闭，无法开启或继续本群紧急模式')
+            rows, accounts = self._entry_snapshot(conn, bot, group, existing, require_accounts=require_accounts)
             if expected_accounts is not None and accounts != expected_accounts:
                 raise EmergencyAccountsChangedError('要换密码的账号已变化，请重新打开主人菜单确认')
             if existing and existing.get('state') in {'active', 'starting'}:

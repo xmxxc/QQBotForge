@@ -511,6 +511,10 @@ class GroupAdmins:
             event, f'确认{label}：{where} · {who}？', label=label, state=state, run=run, business_group=group, fallback='请重新打开主人菜单或发送命令'
         )
 
+    async def require_query_scope(self, bot, group):
+        if not await self._targets(bot, group):
+            raise service.BusinessError('本群暂无开放账号', 409)
+
     async def query_state(self, event, member, granting):
         plugin = self.plugin
         bot, group, actor = event.appid, event.group_id, event.raw_user_id
@@ -520,6 +524,7 @@ class GroupAdmins:
             raise owner_commands.TargetStateChangedError
         revision = plugin.revision(bot)
         stamp, _, _, actor_fact = await self._authority(bot, group, actor, 'member_query')
+        await self.require_query_scope(bot, group)
         record = await self.record(bot, group)
         acl = plugin.access()
         source, _, members = await self.verified(bot, group)
@@ -531,8 +536,7 @@ class GroupAdmins:
         if granting:
             if decision['reason'] in {'denied', 'framework_denied'}:
                 raise service.BusinessError('该成员存在拒绝规则', 403)
-            registered = await plugin.store.get(bot, 'groups', group)
-            if not registered or not registered['enabled'] or decision['reason'] == 'scope_disabled':
+            if decision['reason'] == 'scope_disabled':
                 raise service.BusinessError('本群未开放忍3查询', 403)
         if not plugin.unchanged(bot, revision) or not source.fact_current(actor_fact):
             raise owner_commands.TargetStateChangedError
@@ -544,24 +548,17 @@ class GroupAdmins:
             'target_version': (record['members'].get(member) or {}).get('version'),
         }
 
-    async def offer_query(self, event, member, granting, *, after=None, require_accounts=False):
+    async def offer_query(self, event, member, granting, *, after=None):
         plugin = self.plugin
         bot, group, actor = event.appid, event.group_id, event.raw_user_id
-
-        async def scoped_state():
-            result = await self.query_state(event, member, granting)
-            if require_accounts and not await self._targets(bot, group):
-                raise service.BusinessError('本群暂无开放账号', 409)
-            return result
-
-        initial = await scoped_state()
+        initial = await self.query_state(event, member, granting)
         where, who = await display_group(bot, group), await service.member_label(bot, member)
         label = '授权查密' if granting else '撤销查密'
         effect = '涵盖当前及以后对本群开放的忍3账号，查询成功后的账密在群内公开可见。' if granting else '撤销该成员的本群忍3查询来源。'
 
         async def state():
             try:
-                current = await scoped_state()
+                current = await self.query_state(event, member, granting)
             except service.BusinessError as error:
                 raise owner_commands.TargetStateChangedError from error
             if current != initial:
@@ -587,6 +584,10 @@ class GroupAdmins:
                     actor_fact=offered['actor_fact'],
                     target_fact=offered['fact'],
                 ) as commit:
+                    try:
+                        await self.require_query_scope(bot, group)
+                    except service.BusinessError as error:
+                        raise owner_commands.TargetStateChangedError from error
                     if not (gate() and plugin.access_provider() is acl and member not in owner_ids(bot) and plugin.emergency.current(bot, group)):
                         raise owner_commands.TargetStateChangedError
                     result = await commit()

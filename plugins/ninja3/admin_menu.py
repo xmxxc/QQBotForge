@@ -120,6 +120,9 @@ class AdminMenu:
                 expected, active, _ = value
                 await plugin.group_emergency_action(event, 'exit' if active else 'enter', expected=expected, menu_gate=lambda _: gate(), after=self.open)
             elif stamp.permission == 'member_query':
+                await self.admins.require_query_scope(stamp.bot, stamp.group)
+                if not gate():
+                    raise TargetStateChangedError
                 if not plugin.emergency.current(stamp.bot, stamp.group) or step == 'start' and value[2]:
                     await plugin.reply(event, '成员查密授权已暂停', gate=gate)
                 elif step == 'start':
@@ -194,7 +197,7 @@ class AdminMenu:
             if target is None:
                 await self.plugin.reply(event, '请在本群 @ 一位普通成员')
             else:
-                await self.admins.offer_query(event, target, granting, after=self.open, require_accounts=True)
+                await self.admins.offer_query(event, target, granting, after=self.open)
         except service.BusinessError as error:
             await self.plugin.reply(event, str(error))
         except (TargetStateChangedError, sqlite3.Error, OSError, RuntimeError, ValueError):

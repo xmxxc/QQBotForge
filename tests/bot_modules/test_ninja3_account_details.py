@@ -171,3 +171,27 @@ async def test_emergency_invalidates_open_confirmation(changing, monkeypatch):
     detail, = await h.say('账号详情 账号A', user='owner-a')
     assert '紧急模式暂停' in detail
     assert {'单账号改密', '同步密码'}.isdisjoint(b['text'] for row in h.sender.keyboards[-1] for b in row)
+
+
+async def test_rebind_at_task_write_refreshes_original_account_list_page(changing, monkeypatch):
+    h = changing
+    for index in range(6):
+        await h.setup(name=f'写入竞态{index}')
+    await h.say('账号详情', user='owner-a')
+    await press(h, '下一页')
+    await press(h, '写入竞态4')
+    await press(h, '单账号改密')
+    account = next(account for account in (await h.ninja_api())[1]['data'] if account['name'] == '写入竞态4')
+    original_select = h.tasks.select
+
+    async def rebind_before_select(*args, **kwargs):
+        status, _ = await h.ninja_api('PATCH', f'accounts/{account["id"]}', {'login': 'synthetic-rebind'})
+        assert status == 200
+        return await original_select(*args, **kwargs)
+
+    monkeypatch.setattr(h.tasks, 'select', rebind_before_select)
+    replies = await press(h, '确认')
+    assert '目标状态已变化' in str(replies)
+    assert '账号详情 · 第 2 页' in str(replies)
+    assert not await h.tasks.list('bot-a')
+    assert not h.center.requests

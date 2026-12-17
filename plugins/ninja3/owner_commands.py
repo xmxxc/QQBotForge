@@ -175,8 +175,7 @@ class Confirmations:
             if not changed:
                 await request['run'](event, request['snapshot'])
         except TargetStateChangedError:
-            await plugin.reply(event, self.changed(label))
-            return
+            changed = True
         except (ValueError, RuntimeError, sqlite3.Error, OSError) as error:
             log.error(f'[{event.appid}] {label}确认失败: {type(error).__name__}')
             await plugin.reply(event, f'{label}未完成：授权或群状态暂不可用，请检查后台')

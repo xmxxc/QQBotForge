@@ -383,7 +383,7 @@ class AccountDetails:
                 task = await tasks.select(bot, target.key, actor, guard=guard)
                 if task['state'] == 'selected':
                     await tasks.confirm(bot, task['id'], actor, guard=guard, start_guard=start_guard, guard_account_scope=True)
-            except (TargetStateChangedError, TaskError):
+            except TaskError:
                 await changed(click)
                 return
             await self.detail(click, location, back)

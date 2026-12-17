@@ -256,6 +256,8 @@ class PasswordSync:
                 await self.plugin.reply(event, message)
                 return False
             shared = SHARED if session.selected[3] else ''
+            if shared and session.plan is not None:
+                shared = '\n影响 1 个共享账号。' + shared
             await self.card(
                 event, session, f'账号：{session.selected[1]}\n仅更新机器人保存的密码，未验证游戏密码{shared}',
                 [('确认同步', 'ok'), ('取消', 'no')],

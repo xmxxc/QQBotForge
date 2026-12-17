@@ -31,9 +31,11 @@ from .emergency import (
     ACCOUNT_REMOVED,
     ACCOUNT_SCOPE_CHANGED,
     INTENT_KEY_UNAVAILABLE,
+    NO_GROUP_ENTRY_ACCOUNTS,
     EmergencyAccountsChangedError,
     EmergencyError,
     EmergencyMode,
+    EmergencyNoAccountsError,
 )
 from .password_batches import OUTCOMES, PasswordBatches
 from .password_rotation import DELIVERY_LEASE, PasswordRotation
@@ -828,6 +830,7 @@ class Ninja3:
         def deliverable(click):
             return authorized(click) and self.unchanged(bot, revision) and (menu_gate is None or menu_gate(click))
 
+        require_accounts = not self.is_owner(event)
         try:
             state = await self.emergency.status(bot, group=group)
             transition = self.emergency.transition_state(state)
@@ -843,7 +846,10 @@ class Ninja3:
 
             async def snapshot():
                 if action == 'enter':
-                    return await self.emergency.review_entry(bot, group=group)
+                    try:
+                        return await self.emergency.review_entry(bot, group=group, require_accounts=require_accounts)
+                    except EmergencyNoAccountsError:
+                        return None
                 current = await self.emergency.status(bot, group=group)
                 return self.emergency.transition_state(current), None
 
@@ -853,6 +859,9 @@ class Ninja3:
                     await self.reply(event, '本群查询已关闭', gate=lambda: deliverable(event))
                     return
             initial = await snapshot()
+            if initial is None:
+                await self.reply(event, NO_GROUP_ENTRY_ACCOUNTS, gate=lambda: deliverable(event))
+                return
             if initial[0] != transition:
                 await self.reply(event, '本群紧急模式已变化，请重新操作', gate=lambda: deliverable(event))
                 if after is not None and authorized(event):
@@ -892,7 +901,10 @@ class Ninja3:
                         if remaining:
                             message += '仍生效：' + '、'.join(remaining) + '。'
                     else:
-                        await self.emergency.enter(bot, group=group, expected=offered[0], expected_accounts=offered[1], allowed=lambda: authorized(click))
+                        await self.emergency.enter(
+                            bot, group=group, expected=offered[0], expected_accounts=offered[1],
+                            allowed=lambda: authorized(click), require_accounts=require_accounts,
+                        )
                         message = '本群紧急模式已开启，成员查询已暂停。发送“忍3本群紧急状态”查看处理进度。'
                 except EmergencyAccountsChangedError:
                     await refresh(click)
@@ -912,7 +924,9 @@ class Ninja3:
                     return authorized(click) and (delivery_gate is None or delivery_gate())
 
                 latest = await snapshot()
-                if action == 'enter' and latest[0] == transition and latest != initial:
+                if latest is None:
+                    await self.reply(click, NO_GROUP_ENTRY_ACCOUNTS, gate=gate)
+                elif action == 'enter' and latest[0] == transition and latest != initial:
                     await self.reply(click, '账号范围或共享情况已变化，请重新确认。', gate=gate)
                     if gate():
                         await self.group_emergency_action(

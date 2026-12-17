@@ -384,3 +384,17 @@ async def test_reserved_input_and_new_password_reply_redact(configured, tmp_path
     finally:
         await websocket.close()
         await store.shutdown()
+
+
+async def test_admin_sync_confirmation_shows_shared_account_count(configured):
+    host = configured
+    await role(host)
+    other = 'synthetic-other-group'
+    assert (await host.ninja_api('POST', 'groups', {'group': other, 'enabled': True}))[0] == 200
+    path = f'accounts/{host.primary["id"]}'
+    assert (await host.ninja_api('PATCH', path, {'open_groups': [GROUP, other]}))[0] == 200
+
+    await ready(host, user=FIRST, group=GROUP)
+    confirmation = str(host.texts())
+    assert '1 个共享账号' in confirmation
+    assert other not in confirmation and NEW not in confirmation and SECRET not in confirmation

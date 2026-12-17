@@ -301,7 +301,7 @@ async def test_pending_member_action_rejects_new_role_and_recovery(configured):
 
 
 @pytest.mark.parametrize('denial', ['acl', 'framework'])
-async def test_revoke_closed_denied_member_leaves_deny_and_other_group(configured, denial):
+async def test_revoke_denied_member_leaves_deny_and_other_group(configured, denial):
     from core.plugin._blacklist import get_blacklist_map, set_blacklist_map
 
     h = configured
@@ -318,7 +318,6 @@ async def test_revoke_closed_denied_member_leaves_deny_and_other_group(configure
     if denial == 'framework':
         set_blacklist_map(BOT, 'user', {**blacklist, MEMBER: 'synthetic denial'})
     try:
-        assert (await h.ninja_api('POST', 'groups', {'group': GROUP, 'enabled': False}))[0] == 200
         assert '确认授权' not in str(await h.say('授权', user=FIRST, mentions=[MEMBER]))
         assert '确认撤销查密' in str(await h.say('撤销', user=FIRST, mentions=[MEMBER]))
         assert '已撤销本群查密来源' in str(await click(h, button(h, '确认'), user=FIRST))
@@ -332,7 +331,6 @@ async def test_revoke_closed_denied_member_leaves_deny_and_other_group(configure
         set_blacklist_map(BOT, 'user', blacklist)
     if denial == 'acl':
         await h.access.manage_access(BOT, 'ninja3', 'allow', function='query', group=GROUP, member=MEMBER)
-    assert (await h.ninja_api('POST', 'groups', {'group': GROUP, 'enabled': True}))[0] == 200
     assert not (await h.access.evaluate(BOT, 'ninja3', 'query', GROUP, MEMBER, action='invoke'))['allowed']
     assert (await h.access.evaluate(BOT, 'ninja3', 'query', 'group-b', MEMBER, action='invoke'))['allowed']
 
@@ -514,7 +512,8 @@ async def test_account_plan_cannot_revive_after_same_cycle_fact_refresh(configur
         await service.revalidate_plan(old, **args)
 
 
-async def test_admin_emergency_dispatch_and_confirmed_exit_after_group_closes(configured):
+@pytest.mark.parametrize('exit_actor', [FIRST, OWNER])
+async def test_admin_emergency_dispatch_and_confirmed_exit_after_group_closes(configured, exit_actor):
     h = configured
     p = h.ninja()
     await role(h)
@@ -536,11 +535,11 @@ async def test_admin_emergency_dispatch_and_confirmed_exit_after_group_closes(co
     assert await click(h, start, user=FIRST) == ['已失效']
 
     assert (await h.ninja_api('POST', 'groups', {'group': GROUP, 'enabled': False}))[0] == 200
-    await h.say('忍3退出本群紧急模式', user=FIRST)
-    assert '已取消' in str(await click(h, button(h, '取消'), user=FIRST))
+    await h.say('忍3退出本群紧急模式', user=exit_actor)
+    assert '已取消' in str(await click(h, button(h, '取消'), user=exit_actor))
     assert not p.emergency.current(BOT, GROUP)
-    await h.say('忍3退出本群紧急模式', user=FIRST)
-    assert '已退出' in str(await click(h, button(h, '确认退出'), user=FIRST))
+    await h.say('忍3退出本群紧急模式', user=exit_actor)
+    assert '已退出' in str(await click(h, button(h, '确认退出'), user=exit_actor))
     assert p.emergency.current(BOT, GROUP)
     assert not (await p.store.get(BOT, 'groups', GROUP))['enabled']
 
@@ -879,3 +878,47 @@ async def test_admin_single_final_gate_and_batch_fixed_scope(configured, tmp_pat
     assert len(submissions) == 2
     assert len(batches) == 1
     assert {item['account'] for item in batches[0]['items']} == {h.primary['id'], local['id']}
+
+
+@pytest.mark.parametrize('close_group', [False, True])
+async def test_legacy_admin_writes_stop_when_group_loses_scope(configured, close_group):
+    h = configured
+    await role(h)
+    await toggle(h, 'member_query', True)
+    await h.say('', user=FIRST)
+    await click(h, button(h, '成员查密授权'), user=FIRST)
+    submenu = button(h, '撤销查密')
+    await h.say('授权', user=OWNER, mentions=[MEMBER])
+    assert '确认撤销查密' in str(await h.say('撤销', user=FIRST, mentions=[MEMBER]))
+    revoke = button(h, '确认')
+    assert '将暂停本群成员查询' in str(await h.say('忍3本群紧急模式', user=FIRST))
+    start = button(h, '确认开启')
+    if close_group:
+        assert (await h.ninja_api('POST', 'groups', {'group': GROUP, 'enabled': False}))[0] == 200
+    else:
+        assert (await h.ninja_api('PATCH', f'accounts/{h.primary["id"]}', {'open_groups': []}))[0] == 200
+
+    assert '目标成员' not in str(await click(h, submenu, user=FIRST))
+    assert '已撤销' not in str(await click(h, revoke, user=FIRST))
+    assert '已开启' not in str(await click(h, start, user=FIRST))
+    assert '确认撤销' not in str(await h.say('撤销', user=FIRST, mentions=[MEMBER]))
+    assert '确认授权' not in str(await h.say('授权', user=FIRST, mentions=[MEMBER]))
+    assert '将暂停本群成员查询' not in str(await h.say('忍3本群紧急模式', user=FIRST))
+    assert (await h.ninja().emergency.status(BOT, group=GROUP))['state'] == 'inactive'
+    assert len((await h.access.access_snapshot(BOT, 'ninja3'))['grants']) == 1
+
+
+async def test_legacy_admin_emergency_checks_scope_at_write(configured, monkeypatch):
+    h = configured
+    await role(h)
+    emergency = h.ninja().emergency
+    original_enter = emergency.enter
+
+    async def clear_accounts_before_entry(*args, **kwargs):
+        assert (await h.ninja_api('PATCH', f'accounts/{h.primary["id"]}', {'enabled': False}))[0] == 200
+        return await original_enter(*args, **kwargs)
+
+    monkeypatch.setattr(emergency, 'enter', clear_accounts_before_entry)
+    await h.say('忍3本群紧急模式', user=FIRST)
+    assert '本群暂无开放账号' in str(await click(h, button(h, '确认开启'), user=FIRST))
+    assert (await emergency.status(BOT, group=GROUP))['state'] == 'inactive'
