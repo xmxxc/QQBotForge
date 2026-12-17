@@ -282,10 +282,10 @@ async def test_latest_confirmed_password_delivery_delays_cron_and_rotates_once(r
     assert (await host.settings('PATCH', {'cron_enabled': True, 'cron': '0 4 * * *', 'timezone': 'UTC',
                                          'after_query_enabled': True, 'delay_minutes': 10}))[0] == 200
     await host.tick(timestamp(3, 51))
-    assert (await host.say('账号 账号A', user='MEMBERA'))[-1] == OLD
+    assert (await host.say('账号A', user='MEMBERA'))[-1] == OLD
     await host.tick(timestamp(4))
     assert host.center.changes == 0
-    assert (await host.say('账号 账号A', user='MEMBERA'))[-1] == OLD
+    assert (await host.say('账号A', user='MEMBERA'))[-1] == OLD
     await host.tick(timestamp(4, 9))
     assert host.center.changes == 0
     await host.tick(timestamp(4, 10))
@@ -321,7 +321,7 @@ async def test_only_confirmed_password_messages_start_timer(rotation, monkeypatc
         return await reply(event, content, **kwargs)
 
     monkeypatch.setattr(host.sender, 'reply', drop_password)
-    assert OLD not in await host.say('账号 账号A', user='MEMBERA')
+    assert OLD not in await host.say('账号A', user='MEMBERA')
     assert (await host.settings())[1]['data']['pending_at'] is None
     await host.tick(timestamp(4))
     assert not host.center.requests

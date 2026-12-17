@@ -100,13 +100,14 @@ async def change_during(host, wire, change, account, send):
 
 
 @pytest.mark.parametrize('change', CHANGES)
-async def test_text_query_rechecks_after_sender_preparation(ninja, wire, change):
+@pytest.mark.parametrize('command', ['账号 账号A', '账号A'])
+async def test_text_query_rechecks_after_sender_preparation(ninja, wire, change, command):
     host = ninja
     account = await host.setup()
     await grant(host)
     wire.sent.clear()
     wire.marker = '名称：账号A'
-    await change_during(host, wire, change, account, lambda: host.say('账号 账号A', user='MEMBERA'))
+    await change_during(host, wire, change, account, lambda: host.say(command, user='MEMBERA'))
     if change == 'control':
         assert len(wire.sent) == 3 and SECRET in wire.texts()[-1]
     else:

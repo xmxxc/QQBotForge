@@ -1,5 +1,6 @@
 """忍者必须死3 plugin: extension routes, owner page and QQ entry points."""
 
+import re
 from pathlib import Path
 
 from aiohttp import web
@@ -149,6 +150,35 @@ async def sync_entry(event, _match):
 @interceptor(priority=200)
 async def menu_route(event):
     return await _instance.route(event) if _instance is not None else False
+
+
+# Reserve Ninja3 command words, including shortcuts pending separate integration.
+_ALIAS_RESERVED = re.compile(
+    r'/?(?:忍3(?:选择|批量(?:改密|确认|任务|取消)|改密|确认|重试|任务|取消|恢复|核验|放弃'
+    r'|(?:退出)?(?:本群)?紧急模式|(?:本群)?紧急状态)?'
+    r'|菜单|账号列表|账号|管理员菜单|主人菜单|账号详情|改密|修改密码|自动改密|同步密码|改密记录|授权管理|群状态|紧急模式'
+    r'|授权(?:管理员)?|撤销(?:管理员)?|拉黑|解除拉黑|确认在群|为什么)(?:\s|$)'
+)
+
+
+@interceptor(fallback=True)
+async def alias_route(event):
+    if (
+        _instance is None
+        or event.event_type not in {'GROUP_AT_MESSAGE_CREATE', 'GROUP_MESSAGE_CREATE'}
+        or not event.group_id
+        or not event.is_at_self
+        or event.is_at_other_bot
+        or event.is_at_other_user
+        or event.is_at_all
+        or len(event.mentions) != 1
+        or not _instance.plugin_available(event.appid)
+    ):
+        return False
+    name = (event.content or '').strip()
+    if not name or _ALIAS_RESERVED.match(name):
+        return False
+    return await _instance.query(event, name, alias=True)
 
 
 @handler(r'^n3:', name='忍3菜单回调', event_types=['INTERACTION_CREATE'], priority=30, block=True)

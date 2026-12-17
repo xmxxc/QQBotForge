@@ -1090,14 +1090,24 @@ class Ninja3:
                 available.append(account['id'])
         return available
 
-    async def query(self, event, name=None, *, resource=None, page=0, menu=None):
-        """``name=None`` lists the names; otherwise answers that account in this group."""
+    async def query(self, event, name=None, *, resource=None, page=0, menu=None, alias=False):
+        """Answer a group query. Aliases consume the event only for an authorized match.
+
+        An unavailable alias falls through like a miss, so a denial cannot confirm
+        the name exists. Explicit query commands keep their refusal and notice behavior.
+        """
+        if alias and not name:
+            return False
         bot, group, member = event.appid, event.group_id, event.raw_user_id
         if not self.emergency.current(bot, group if event.is_group else None):
+            if alias:
+                return False
             if self.is_owner(event):
                 await self.owner_private(bot, '紧急模式已开启，成员查询暂停')
             return
         if not event.is_group or event.is_channel or not group:
+            if alias:
+                return False
             await self.reply(event, '请在已开放的群内发送：账号列表')
             return
         revision = self.revision(bot)
@@ -1106,16 +1116,22 @@ class Ninja3:
             acl = self.access()
             opened = await self.store.get(bot, 'groups', group)
             if not opened or not opened['enabled']:
+                if alias:
+                    return False
                 await self.reply(event, '本群未开放账号查询')
                 return
             invoke = await acl.evaluate(bot, CONSUMER, FUNCTION, group, member, action='invoke')
             if not (invoke['allowed'] and invoke['reason'] == 'explicit'):
+                if alias:
+                    return False
                 await self.refuse(event, invoke, 'list' if name is None and resource is None else 'query')
                 return
             decisions = [invoke]
             # Directory metadata only; credentials are read for one selected, allowed account.
             paused = self.password_tasks.paused_accounts(bot)
             if paused is None:
+                if alias:
+                    return False
                 await self.reply(event, UNAVAILABLE)
                 return
             directory = [a for a in await self.store.project(bot, 'accounts', DIRECTORY) if a['enabled'] and group in (a['open_groups'] or [])]
@@ -1146,11 +1162,16 @@ class Ninja3:
                 title = f'本群开放账号（{page + 1}/{last + 1}）：'
                 await self.offer(event, title, items, lambda: self.current(event, revision, acl, decisions, menu, account_ids=[a['id'] for a in accounts]))
                 return
-            account = next((a for a in directory if (a['id'] == resource if resource else a['name'] == name)), None)
+            matches = [a for a in directory if (a['id'] == resource if resource else a['name'] == name)]
+            if alias and len(matches) != 1:
+                return False
+            account = next(iter(matches), None)
             if account is None:
                 await self.reply(event, '该账号暂不可查询，请重新发送：账号列表' if resource else f'本群没有开放名为“{name}”的账号，发送“账号列表”查看')
                 return
             if account['id'] in paused:
+                if alias:
+                    return False
                 if self.is_owner(event):
                     task_id = self.password_tasks.active_task_id(bot, account['id'])
                     task_id = (await self.password_batches.batch_for_task(bot, task_id) or task_id) if task_id else '未知'
@@ -1161,19 +1182,27 @@ class Ninja3:
                 return
             view = await acl.evaluate(bot, CONSUMER, FUNCTION, group, member, account['id'], action='view')
             if not (view['allowed'] and view['reason'] == 'explicit'):
+                if alias:
+                    return False
                 await self.refuse(event, view, 'query')
                 return
             decisions.append(view)
             record = await self.store.get(bot, 'accounts', account['id'])
             # Any write since the directory read bumps the revision; this only rejects a vanished row.
             if record is None:
+                if alias:
+                    return False
                 await self.reply(event, CHANGED)
                 return
             contents = self.credentials(record)
         except BusinessError as error:
+            if alias:
+                return False
             await self.reply(event, str(error) if error.status != 503 else '账号查询暂不可用，请联系主人')
             return
         except (RuntimeError, ValueError, sqlite3.Error, OSError) as error:
+            if alias:
+                return False
             if not self.active:  # unloaded or reloaded mid-query: its store is closed
                 await self.reply(event, CHANGED)
                 return
@@ -1185,6 +1214,8 @@ class Ninja3:
         def gate():
             return self.current(event, revision, acl, decisions, menu, account_snapshot=[record])
 
+        if alias and not self.fresh({'check': gate, 'blocked': False}):
+            return False
         for content in contents[:-1]:
             state = await self.reply(event, content, msg_type=0, gate=gate)
             if state != 'sent':
@@ -1192,6 +1223,8 @@ class Ninja3:
         else:
             state = await self.send_password(event, contents[-1], record, gate)
         log.info(f'[{bot}] 账号{"列表" if name is None and resource is None else "查询"} group={group} member={member} result={state}')
+        if alias:
+            return True
 
     async def send_password(self, event, password, record, gate):
         bot, account = event.appid, record['id']
