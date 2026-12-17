@@ -363,6 +363,8 @@ class OwnerMenu:
                 await ninja.owner_commands.execute(event, action[1], group, action[2], confirmations=self.confirmations)
         elif kind in {'ninja', 'ninja_bot'}:
             await self.ninja_home(event, group if kind == 'ninja' else '')
+        elif kind == 'account_details':
+            await self.open_account_details(event, group)
         elif kind == 'ninja_settings':
             self.require_ninja(bot)
             rows = [[('账号列表', ('accounts', 0)), ('批量改密', ('select_accounts', 0))],
@@ -505,6 +507,15 @@ class OwnerMenu:
             raise RuntimeError('忍3未启用')
         return ninja
 
+    async def open_account_details(self, event, group):
+        ninja = self.require_ninja(event.appid)
+
+        async def back(click):
+            if self.active and self.ninja(click.appid) is ninja:
+                await self.ninja_home(click, group)
+
+        await ninja.account_details.open(event, back=back)
+
     async def ninja_home(self, event, group):
         from plugins.ninja3.service import PASSWORD_UNAVAILABLE
 
@@ -518,7 +529,7 @@ class OwnerMenu:
         await self.show(event, group, title, [
             [('换一个账号的密码', ('password_accounts', 0)), ('同步密码', ('sync_password',))],
             [('自动改密', ('rotation_accounts', 0)), ('查看结果', ('password_results',))],
-            [('紧急换密码', ('emergency_review',))],
+            [('账号详情', ('account_details',)), ('紧急换密码', ('emergency_review',))],
             [('其他设置', ('ninja_settings',)), ('返回', ('home',) if group else ('groups', 0))],
         ])
 

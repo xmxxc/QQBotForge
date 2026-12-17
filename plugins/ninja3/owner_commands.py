@@ -82,6 +82,7 @@ class Confirmations:
         emergency_action=False,
         allowed=None,
         on_changed=None,
+        on_cancel=None,
         expected_snapshot=_UNSET,
         delivery_gate=None,
         after=None,
@@ -114,6 +115,7 @@ class Confirmations:
             'allowed': allowed,
             'on_changed': on_changed,
             'after': after,
+            'on_cancel': on_cancel,
         }
         # The group allowlist is a UI restriction. Every click is authenticated below.
         permission = {'list': [event.raw_user_id]} if event.group_id else {}
@@ -162,6 +164,8 @@ class Confirmations:
             await plugin.reply(event, f'已取消{label}')
             if request['after'] is not None:
                 await request['after'](event)
+            if request['on_cancel'] is not None:
+                await request['on_cancel'](event)
             return
         if not self.menu and not request['emergency_action'] and plugin.emergency.active(event.appid):
             await plugin.owner_private(event.appid, '紧急模式已开启，成员查询与授权操作暂停')

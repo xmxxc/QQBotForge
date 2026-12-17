@@ -173,7 +173,7 @@ class PasswordRotation:
 
         return await self.store.atomic(read_or_update)
 
-    async def switches(self, bot, account, change=None, *, allowed):
+    async def switches(self, bot, account, change=None, *, allowed, guard=None):
         """Read display fields and optionally set one switch in the same transaction."""
         if change is not None:
             field, enabled, expect_digest = change
@@ -182,6 +182,8 @@ class PasswordRotation:
             changes = settings_patch({field: enabled})
 
         def read_or_update(conn):
+            if guard is not None:
+                guard(conn)
             row = self.store._account_row(conn, bot, account, fields=('name', 'enabled', 'identity_version'))
             if not row:
                 return None

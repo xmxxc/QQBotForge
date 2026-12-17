@@ -25,6 +25,7 @@ from core.display import display_group, display_member, format_group, format_mem
 from core.plugin._blacklist import get_blacklist_map
 
 from . import admin_menu, group_admin, owner_commands
+from .account_details import AccountDetails
 from .emergency import (
     ACCOUNT_CHANGED,
     ACCOUNT_REMOVED,
@@ -158,6 +159,7 @@ class Ninja3:
         self.password_batches = PasswordBatches(self.store, self.password_tasks, notify=self.password_batch_receipt, clock=clock)
         self.emergency = EmergencyMode(self.store, self.password_tasks, notify=self.emergency_receipt, clock=clock)
         self.rotation = PasswordRotation(self.store, self.password_tasks, available=self.rotation_available, clock=lambda: self.clock())
+        self.account_details = AccountDetails(self)
 
     @staticmethod
     def _access_module():
@@ -1505,6 +1507,24 @@ class Ninja3:
     async def on_interaction(self, event):
         raw = event.interaction_data or {}
         event.set_callback_code(0)  # Receipt only; business authorization is separate.
+        if (event.content or '').startswith('n3:detail:'):
+            group = event.group_id
+            if (
+                raw.get('type') in {11, 12}
+                and raw.get('application_id') == event.appid
+                and raw.get('scene') == ('group' if group else 'c2c')
+                and raw.get('chat_type') == (1 if group else 2)
+                and event.raw_user_id == raw.get('group_member_openid' if group else 'user_openid')
+                and (not group or group == raw.get('group_openid'))
+                and self.account_details.allowed(event)
+            ):
+                action = re.fullmatch(r'n3:detail:([0-9a-f]{32}):([0-9]{1,2})', event.content)
+                confirm = re.fullmatch(r'n3:detail:(ok|no):([0-9a-f]{32})', event.content)
+                if action:
+                    await self.account_details.click(event, action[1], int(action[2]))
+                elif confirm:
+                    await self.account_details.confirmations.click(event, confirm[1] == 'ok', confirm[2])
+            return
         admin_confirm = re.fullmatch(r'n3:admin:(ok|no):([0-9a-f]{32})', event.content or '')
         if admin_confirm:
             if (
