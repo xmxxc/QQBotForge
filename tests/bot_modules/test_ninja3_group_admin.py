@@ -782,6 +782,98 @@ async def test_owner_candidate_cards_stay_private_and_require_fresh_facts(menu, 
     assert len(h.sender.keyboards) == before
 
 
+async def test_admin_query_cards_only_list_visible_accounts_and_return_to_menu(configured):
+    from plugins.ninja3.group_admin import PERMISSIONS
+
+    h = configured
+    await role(h)
+    await h.setup(name='未授权账号')
+    await h.setup(group='group-b', name='其他群账号')
+    assert (await h.ninja_api('PATCH', f'accounts/{h.primary["id"]}', {'open_groups': [GROUP, 'group-b']}))[0] == 200
+    for permission in PERMISSIONS:
+        await toggle(h, permission, False)
+    assert '账号列表' not in str(await h.say('', user=FIRST))
+    assert '账号A' not in str(await h.say('账号详情 账号A', user=FIRST))
+    status, body = await acl_request(
+        h, {'operation': 'grant', 'function': 'query', 'group': GROUP, 'member': FIRST, 'resources': [h.primary['id']]}
+    )
+    assert status == 200, body
+    await h.say('', user=FIRST)
+    assert [[b['text'] for b in row] for row in h.sender.keyboards[-1]] == [['账号列表', '账号详情']]
+    for step in ('账号列表', '账号详情'):
+        directory = await click(h, button(h, step), user=FIRST)
+        assert '账号A' in str(directory) and '未授权账号' not in str(directory) and '其他群账号' not in str(directory)
+        assert all(b['list'] == [FIRST] for row in h.sender.keyboards[-1] for b in row)
+        action = button(h, '账号A')
+        assert '已失效' in str(await click(h, action, user=SECOND))
+        assert '已失效' in str(await click(h, action, user=FIRST, group='group-b'))
+        if step == '账号详情':
+            card, = await click(h, action, user=FIRST)
+            assert '账号详情 · 账号A' in card and 'fake-login' not in card and SECRET not in card
+            assert '与其他群共享' in card and 'group-b' not in card
+            assert [[b['text'] for b in row] for row in h.sender.keyboards[-1]] == [['查看账密', '返回']]
+            action = button(h, '查看账密')
+            assert '请选择账号' in str(await click(h, button(h, '返回'), user=FIRST))
+        assert (await click(h, action, user=FIRST))[-2:] == ['fake-login', SECRET]
+        assert '管理员菜单' in str(await click(h, button(h, '返回'), user=FIRST))
+    assert '账号详情 · 账号A' in str(await h.say('账号详情 账号A', user=FIRST))
+    assert '未授权账号' not in str(await h.say('账号详情 未授权账号', user=FIRST))
+
+
+async def test_admin_query_details_pagination_and_revoked_cards(configured):
+    from test_ninja3 import grant
+
+    h = configured
+    await role(h)
+    await grant(h, FIRST)
+    for i in range(6):
+        await h.setup(name=f'附加账号{i}')
+    await h.say('忍3', user=FIRST)
+    assert [b['text'] for b in h.sender.keyboards[-1][0]] == ['账号列表', '账号详情']
+    await click(h, button(h, '账号详情'), user=FIRST)
+    assert '2/2' in str(await click(h, button(h, '下一页'), user=FIRST))
+    select = button(h, '附加账号5')
+    await click(h, select, user=FIRST)
+    view = button(h, '查看账密')
+    assert '2/2' in str(await click(h, button(h, '返回'), user=FIRST))
+    await h.access.manage_access(BOT, 'ninja3', 'revoke', function='query', group=GROUP, member=FIRST)
+    assert '账号列表' not in str(await h.say('忍3', user=FIRST))
+    assert '附加账号5' not in str(await click(h, select, user=FIRST))
+    assert SECRET not in str(await click(h, view, user=FIRST))
+
+
+@pytest.mark.parametrize('change', ['admin', 'query', 'emergency'])
+async def test_admin_query_rechecks_access_before_delivery(configured, monkeypatch, change):
+    from test_ninja3 import grant
+
+    h = configured
+    await role(h)
+    await grant(h, FIRST)
+    await h.say('', user=FIRST)
+    await click(h, button(h, '账号列表'), user=FIRST)
+    view = button(h, '账号A')
+    if change == 'admin':
+        await role(h, grant=False)
+        assert SECRET not in str(await click(h, view, user=FIRST))
+    elif change == 'emergency':
+        await h.say('忍3本群紧急模式', user=FIRST)
+        await click(h, button(h, '确认开启'), user=FIRST)
+        await asyncio.gather(*h.ninja().emergency.runners.values())
+        assert '账号列表' not in str(await h.say('忍3', user=FIRST))
+        assert '查询暂停' in str(await click(h, view, user=FIRST))
+    else:
+        original = h.ninja().rotation.prepare_delivery
+
+        async def revoke(*args):
+            token = await original(*args)
+            await h.access.manage_access(BOT, 'ninja3', 'revoke', function='query', group=GROUP, member=FIRST)
+            return token
+
+        monkeypatch.setattr(h.ninja().rotation, 'prepare_delivery', revoke)
+        result = await click(h, view, user=FIRST)
+        assert '授权刚刚变化' in str(result) and SECRET not in str(result)
+
+
 async def test_dedicated_admin_menu_matches_every_switch_combination(configured):
     from plugins.ninja3.group_admin import PERMISSIONS
 

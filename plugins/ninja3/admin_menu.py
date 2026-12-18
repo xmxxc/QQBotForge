@@ -46,6 +46,11 @@ class AdminMenu:
             if plugin.emergency.active(bot):
                 title += '\n全局紧急模式仍生效，成员查密和授权暂停。'
             rows = []
+            query_gate = None
+            if available and not paused:
+                accounts, query_gate = await self.query_directory(event)
+                if accounts:
+                    rows.append([('账号列表', (stamp, 'list', 0)), ('账号详情', (stamp, 'details', 0))])
             for permissions in (('single', 'batch'), ('sync', 'member_query'), ('emergency',)):
                 row = []
                 for permission in permissions:
@@ -63,7 +68,7 @@ class AdminMenu:
             authority_gate = await self.gate(event, stamp)
 
             def gate():
-                return authority_gate() and plugin.unchanged(bot, revision)
+                return authority_gate() and plugin.unchanged(bot, revision) and (query_gate is None or query_gate())
 
             if rows:
                 await plugin.offer(event, title, [item for row in rows for item in row], gate, scoped=True, row_sizes=[len(row) for row in rows])
@@ -79,6 +84,10 @@ class AdminMenu:
         try:
             if await self.admins.identity(bot, group, actor) is None:
                 return False
+            if command == '账号详情':
+                stamp, _, _, _ = await self.admins._authority(bot, group, actor, '')
+                await self.query_card(event, stamp, await self.gate(event, stamp), 'details', 0, alias=alias)
+                return True
             if command in {'紧急模式', '本群紧急模式'} and alias is None:
                 state = await plugin.emergency.status(bot, group=group)
                 action = 'exit' if state['state'] in {'starting', 'active'} else 'enter'
@@ -105,7 +114,7 @@ class AdminMenu:
             await plugin.reply(event, '本群管理权限或状态已变化，请重新打开管理员菜单')
         return True
 
-    async def select(self, event, action):
+    async def select(self, event, action, menu=None):
         stamp, step, value = action
         plugin = self.plugin
         try:
@@ -114,6 +123,13 @@ class AdminMenu:
                 raise TargetStateChangedError
             if step == 'home':
                 await self.open(event)
+            elif step in {'list', 'details', 'detail'}:
+                await self.query_card(event, stamp, gate, step, value, menu=menu)
+            elif step == 'credentials':
+                if plugin.emergency.current(stamp.bot, stamp.group):
+                    await plugin.query(event, resource=value, menu=menu, guard=gate)
+                else:
+                    await plugin.reply(event, '紧急模式已开启，成员查询暂停', gate=gate)
             elif step == 'receipt':
                 await self.receipt(event, *value)
             elif stamp.permission == 'emergency':
@@ -150,6 +166,57 @@ class AdminMenu:
             await plugin.reply(event, str(error))
         except (TargetStateChangedError, sqlite3.Error, OSError, RuntimeError, ValueError):
             await plugin.reply(event, '本群管理权限或状态已变化，请重新打开管理员菜单')
+
+    async def query_directory(self, event, menu=None):
+        """Management rights never grant read access to credentials."""
+        plugin = self.plugin
+        bot, group, actor = self.context(event).values()
+        revision = plugin.revision(bot)
+        if not plugin.emergency.current(bot, group):
+            return [], None
+        directory = await plugin.queryable_directory(bot, group, actor)
+        if not directory:
+            return [], None
+        accounts, acl, decisions = directory
+        ids = [account['id'] for account in accounts]
+        return accounts, lambda: plugin.current(event, revision, acl, decisions, menu, account_ids=ids)
+
+    async def query_card(self, event, stamp, gate, step, value, *, menu=None, alias=None):
+        accounts, query_gate = await self.query_directory(event, menu)
+        if not accounts:
+            await self.plugin.reply(event, '本群暂无可查询账号，请重新打开管理员菜单', gate=gate)
+            return
+
+        def current():
+            return gate() and query_gate()
+
+        if step == 'detail' or alias is not None:
+            key, expected = ('name', alias) if alias is not None else ('id', value)
+            for index, account in enumerate(accounts):
+                if account[key] == expected:
+                    page = index // 6
+                    break
+            else:
+                await self.plugin.reply(event, '本群没有可查询的匹配账号', gate=current)
+                return
+            scope = '与其他群共享' if len(account['open_groups']) > 1 else '仅本群开放'
+            title = f'账号详情 · {account["name"]}\n本群已授权查密 · {scope}\n查看账密后，账号和密码将在群内公开发送。'
+            items = [('查看账密', (stamp, 'credentials', account['id'])), ('返回', (stamp, 'details', page))]
+        else:
+            page = value
+            last = (len(accounts) - 1) // 6
+            if not 0 <= page <= last:
+                raise TargetStateChangedError
+            label = '账号列表 · 选择后在群内发送账密' if step == 'list' else '账号详情 · 请选择账号'
+            title = f'{label}（{page + 1}/{last + 1}）'
+            target = 'credentials' if step == 'list' else 'detail'
+            items = [(a['name'], (stamp, target, a['id'])) for a in accounts[page * 6 : (page + 1) * 6]]
+            if page:
+                items.append(('上一页', (stamp, step, page - 1)))
+            if page < last:
+                items.append(('下一页', (stamp, step, page + 1)))
+            items.append(('返回', (stamp, 'home', None)))
+        await self.plugin.offer(event, title, items, current, scoped=True)
 
     async def directory(self, event, stamp, gate, selection):
         page, selected = selection
