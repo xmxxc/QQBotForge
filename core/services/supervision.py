@@ -59,6 +59,8 @@ SUPERVISED_ENV = 'ELAINABOT_SUPERVISED'
 
 # 与 web.tools._updater.supervisor.ACTIVE 保持一致；无法导入时用本地兜底。
 _ACTIVE_STATUSES = ('switching', 'awaiting_restart', 'awaiting_ws', 'rolling_back')
+# 更新器只在尚未切换代码时写入 failed；rollback_failed 仍须人工处理。
+_STARTABLE_STATUSES = ('confirmed', 'rolled_back', 'failed')
 
 
 def platform_supported() -> bool:
@@ -303,7 +305,7 @@ class UpdaterCoordinator:
                 return True, '中断的更新无法恢复，需人工检查'
         if status == 'rollback_failed':
             return True, '更新回滚失败，需人工检查'
-        if has_pending and status not in (*_ACTIVE_STATUSES, 'confirmed', 'rolled_back'):
+        if has_pending and status not in (*_ACTIVE_STATUSES, *_STARTABLE_STATUSES):
             return True, '更新事务状态未知，需人工检查'
         return False, ''
 
@@ -532,11 +534,13 @@ class SupervisionController:
     def _supervise_loop(self) -> int:
         pending = True  # 受管启动 = 一次明确启动
         hold_reason = ''
+        child_exited = False
         if self._state.child:
             with contextlib.suppress(KeyError, TypeError, ValueError):
                 previous = ProcessIdentity.from_dict(self._state.child)
                 if process_running(previous):
                     self._monitor_adopted(previous)
+                    child_exited = not (self._quit_requested or self.policy.stop_requested)
             self._state.child = None
             self._save_state()
         while True:
@@ -547,6 +551,7 @@ class SupervisionController:
                 pending = True
 
             if self.policy.stop_requested:
+                child_exited = False
                 target = self.coordinator.adopt_target(stopping=True)
                 if target is not None:
                     self._stop_adopted(target)
@@ -578,7 +583,27 @@ class SupervisionController:
             hold_reason = ''
 
             # 部署锁释放后再读终态，确保回滚进程的身份已登记。
-            if self._adopt_and_supervise():
+            adopted = self.coordinator.adopt_target()
+            if adopted is not None:
+                log.info('更新事务已结束，接管存活进程 pid=%s', adopted.pid)
+                self._state.child = adopted.as_dict()
+                self._save_state()
+                self._monitor_adopted(adopted)
+                child_exited = not (self._quit_requested or self.policy.stop_requested)
+                continue
+
+            # 无论子进程是本次启动还是接管的，均先排除计划交接，再按同一策略重试。
+            if child_exited:
+                child_exited = False
+                action, wait = self.policy.on_failure()
+                self._state.child = None
+                self._save_state()
+                if action == 'fail_lock':
+                    log.error('连续启动失败，停止自动重试并标记失败: %s', self.policy.failed_reason)
+                    pending = False
+                elif wait is not None:
+                    log.info('子进程已退出，%s 秒后重试', wait)
+                    self._wait(wait)
                 continue
 
             ok, reason = self.policy.can_start()
@@ -601,7 +626,7 @@ class SupervisionController:
             try:
                 try:
                     has_pending, status = self.coordinator.transaction_state()
-                    if (has_pending and status not in ('confirmed', 'rolled_back')) or self.coordinator.adopt_target():
+                    if (has_pending and status not in _STARTABLE_STATUSES) or self.coordinator.adopt_target():
                         continue
                     with _control_mutex(self.base_dir):
                         self._apply_external_control()
@@ -629,61 +654,7 @@ class SupervisionController:
             self._save_state()
             log.info('已启动受管子进程: pid=%s', identity.pid)
             self._monitor(child, identity)
-
-            if self._quit_requested or self.policy.stop_requested:
-                pending = False
-                continue
-
-            # 计划交接期间让更新器决定结果，避免把旧进程退出计为失败。
-            while not (self.policy.stop_requested or self._quit_requested):
-                hold, reason = self.coordinator.hold_off()
-                if not hold:
-                    break
-                if hold_reason != reason:
-                    log.info('暂停启动: %s', reason)
-                    hold_reason = reason
-                self._wait(self.poll_interval)
-            if self.policy.stop_requested or self._quit_requested:
-                pending = False
-                continue
-            if self._adopt_and_supervise():
-                continue
-
-            action, wait = self.policy.on_failure()
-            self._state.child = None
-            self._save_state()
-            if action == 'fail_lock':
-                log.error('连续启动失败，停止自动重试并标记失败: %s', self.policy.failed_reason)
-                pending = False
-                continue
-            log.info('子进程已退出，%s 秒后重试', wait)
-            if wait is not None:
-                self._wait(wait)
-
-    def _adopt_and_supervise(self) -> bool:
-        """终态事务若有存活目标则接管并监护；否则返回 False。
-
-        返回 True 表示已接管（无论之后目标退出与否），调用方不得再拉起竞争实例；
-        目标退出后按普通崩溃进入限速重试，由下一轮循环自然拉起。
-        """
-        adopted = self.coordinator.adopt_target()
-        if adopted is None:
-            return False
-        log.info('更新事务已结束，接管存活进程 pid=%s', adopted.pid)
-        self._state.child = adopted.as_dict()
-        self._save_state()
-        self._monitor_adopted(adopted)
-        if self._quit_requested or self.policy.stop_requested:
-            return True
-        action, wait = self.policy.on_failure()
-        self._state.child = None
-        self._save_state()
-        if action == 'fail_lock':
-            log.error('连续启动失败，停止自动重试并标记失败: %s', self.policy.failed_reason)
-            return True
-        if wait is not None:
-            self._wait(wait)
-        return True
+            child_exited = not (self._quit_requested or self.policy.stop_requested)
 
     def _monitor(self, child, identity: ProcessIdentity) -> None:
         while True:
@@ -729,6 +700,8 @@ class SupervisionController:
             if self._quit_requested or self.policy.stop_requested:
                 return
             remaining = deadline - self._clock()
+            if remaining <= 0:
+                return
             self._sleep(min(self.poll_interval, remaining))
 
 

@@ -292,6 +292,65 @@ def test_start_window_resets_after_boot_but_failure_latch_persists(tmp_path, mon
     assert next_boot.policy.failed
 
 
+def test_failed_update_before_checkout_does_not_block_start(tmp_path):
+    controller, _, state = _controller(tmp_path, PolicyConfig(max_starts=1))
+    pending = controller.coordinator.pending_path
+    pending.parent.mkdir(parents=True)
+    pending.write_text(json.dumps({'status': 'failed', 'phase': 'checking_out'}), encoding='utf-8')
+    controller.run()
+    assert len(state['spawns']) == 1
+
+
+@pytest.mark.parametrize('limit', [1, 2])
+def test_recovered_child_crash_respects_delay_and_latch(tmp_path, monkeypatch, limit):
+    timestamps = []
+    controller, _, _ = _controller(
+        tmp_path,
+        PolicyConfig(max_starts=limit),
+        on_spawn=lambda _ctrl, _pid, now: timestamps.append(now),
+        budget=65,
+    )
+    controller.policy.record_start()
+    controller._state.child = ProcessIdentity(pid=42, created=42.0, pgid=42).as_dict()
+    controller._save_state()
+    running = iter([True, False])
+    monkeypatch.setattr('core.services.supervision.process_running', lambda _identity: next(running))
+    controller.run()
+    assert controller.policy.failed
+    assert len(timestamps) == limit - 1
+    if timestamps:
+        assert timestamps[0] >= 1005.0
+
+
+def test_second_handoff_after_adoption_does_not_trip_failure_latch(tmp_path, monkeypatch):
+    controller, _, state = _controller(tmp_path, PolicyConfig(max_starts=1))
+    controller.policy.record_start()
+    controller._save_state()
+    targets = iter([ProcessIdentity(pid=pid, created=float(pid), pgid=pid) for pid in (42, 43)])
+    observed = []
+
+    def monitor(identity):
+        observed.append(identity.pid)
+        if identity.pid == 43:
+            controller._quit_requested = True
+
+    monkeypatch.setattr(controller.coordinator, 'adopt_target', lambda **_kwargs: next(targets, None))
+    monkeypatch.setattr(controller, '_monitor_adopted', monitor)
+    controller.run()
+    assert observed == [42, 43]
+    assert not controller.policy.failed
+    assert not state['spawns']
+
+
+def test_retry_timer_can_expire_during_control_read(tmp_path, monkeypatch):
+    controller, clock, _ = _controller(tmp_path, PolicyConfig())
+    monkeypatch.setattr(controller, '_reload_external_control', lambda: clock.state.update(now=1006.0))
+    sleeps = []
+    controller._sleep = sleeps.append
+    controller._wait(5.0)
+    assert not sleeps
+
+
 def test_controller_serial_retry_then_fail_lock(tmp_path):
     controller, _clock, state = _controller(tmp_path, PolicyConfig(retry_delay=5, window=60, max_starts=3))
     assert controller.run() == 0
