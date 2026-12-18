@@ -248,7 +248,7 @@ async def test_group_and_global_rounds_share_tasks_and_exit_independently(env, g
     assert not p.account_paused(BOT, SHARED, group=B)
 
 
-@pytest.mark.parametrize('reason', ['owner-left', 'bot-left', 'owner-revoked', 'new-sharing', 'disabled'])
+@pytest.mark.parametrize('reason', ['owner-left', 'bot-left', 'owner-revoked', 'new-sharing', 'disabled', 'reopened-account', 'reopened-group'])
 async def test_submission_rechecks_authority_and_scope_after_task_prepares(env, reason):
     p = env.plugin
     waiting, submit = asyncio.Event(), asyncio.Event()
@@ -275,6 +275,12 @@ async def test_submission_rechecks_authority_and_scope_after_task_prepares(env, 
                     event_type='GROUP_MEMBER_REMOVE' if reason == 'owner-left' else 'GROUP_DEL_ROBOT',
                 )
             )
+        elif reason == 'reopened-group':
+            await p.store.put(BOT, 'groups', A, {'group': A, 'enabled': True, 'scope_version': 'reopened'})
+        elif reason == 'reopened-account':
+            account = await p.store.get(BOT, 'accounts', SHARED)
+            for enabled in (False, True):
+                await p.store._put_account(BOT, SHARED, {**account, 'enabled': enabled})
         else:
             account = await p.store.get(BOT, 'accounts', SHARED)
             if reason == 'new-sharing':
@@ -289,9 +295,9 @@ async def test_submission_rechecks_authority_and_scope_after_task_prepares(env, 
     assert not p.emergency.current(BOT, A)
     assert LOGINS[SHARED] not in env.submissions
     assert not p.password_tasks.is_paused(BOT, SHARED)
-    if reason in {'new-sharing', 'disabled'}:
+    if reason in {'new-sharing', 'disabled', 'reopened-account', 'reopened-group'}:
         assert status['accounts'][0]['reason'] == 'account_scope_changed'
-        assert env.submissions == [LOGINS[A_ONLY]]
+        assert env.submissions == ([] if reason == 'reopened-group' else [LOGINS[A_ONLY]])
     else:
         assert status['phase'] == 'interrupted' and not env.submissions
         assert status['error'] == 'authority_lost'
@@ -519,7 +525,7 @@ async def test_shared_task_removed_scope_skips_but_other_scope_keeps_result(env)
         await asyncio.wait_for(waiting.wait(), 5)
         await start_scope(p, B)
         account = await p.store.get(BOT, 'accounts', SHARED)
-        await p.store.put(BOT, 'accounts', SHARED, {**account, 'open_groups': [B]})
+        await p.store._put_account(BOT, SHARED, {**account, 'open_groups': [B]})
     finally:
         submit.set()
     await drain(p)

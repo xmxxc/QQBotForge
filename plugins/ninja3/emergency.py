@@ -16,7 +16,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import closing
 from functools import partial
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 from uuid import uuid4
 
 from .password_tasks import AccountChangedError, IntentKeyUnavailableError, PasswordTasks, TaskError
@@ -24,6 +24,23 @@ from .storage import ExtensionStore
 
 Record = dict[str, Any]
 Scope = str | tuple[str, str]
+
+
+class _GroupVersion(NamedTuple):
+    identity: str | None
+    account_scope: str | None
+    group_scope: str | None
+
+
+def _target_fields(version, shared=None):
+    if isinstance(version, _GroupVersion):
+        return {
+            'identity_version': version.identity,
+            'account_scope': version.account_scope,
+            'group_scope': version.group_scope,
+            'shared': sorted(shared),
+        }
+    return {'identity_version': version}
 
 
 def _scope(bot: str, group: str | None) -> Scope:
@@ -257,20 +274,22 @@ class EmergencyMode:
 
     @staticmethod
     def _open_groups(conn, bot):
-        return {
-            key
-            for (key,) in conn.execute("SELECT id FROM extension_records WHERE bot=? AND collection='groups' AND json_extract(payload,'$.enabled')=1", (bot,))
-        }
+        return dict(
+            conn.execute(
+                "SELECT id,json_extract(payload,'$.scope_version') FROM extension_records "
+                "WHERE bot=? AND collection='groups' AND json_extract(payload,'$.enabled')=1", (bot,)
+            )
+        )
 
     def _group_rows(self, conn, bot, group):
         opened = self._open_groups(conn, bot)
         if group not in opened:
             return []
         return [
-            (key, name, version, frozenset(opened.intersection(json.loads(groups)) - {group}))
-            for key, name, version, groups in conn.execute(
+            (key, name, _GroupVersion(version, account_scope, opened[group]), frozenset((opened.keys() & json.loads(groups)) - {group}))
+            for key, name, version, account_scope, groups in conn.execute(
                 "SELECT id,json_extract(payload,'$.name'),json_extract(payload,'$.identity_version'),"
-                "coalesce(json_extract(payload,'$.open_groups'),'[]') FROM extension_records "
+                "json_extract(payload,'$.scope_version'),coalesce(json_extract(payload,'$.open_groups'),'[]') FROM extension_records "
                 "WHERE bot=? AND collection='accounts' AND json_extract(payload,'$.enabled')=1 ORDER BY rowid",
                 (bot,),
             )
@@ -284,7 +303,7 @@ class EmergencyMode:
         rows = self._group_rows(conn, bot, group)
         if existing and existing['state'] == 'active':
             pending = {item['account']: item for item in existing['accounts'] if item['status'] in {'running', 'pending'}}
-            rows = [row for row in rows if row[0] in pending and row[2] == pending[row[0]]['identity_version']]
+            rows = [row for row in rows if row[0] in pending and row[2].identity == pending[row[0]]['identity_version']]
         return rows, frozenset((key, version, shared) for key, _, version, shared in rows)
 
     async def review_entry(self, bot, *, group=None):
@@ -319,9 +338,7 @@ class EmergencyMode:
                         # Explicit continuation supplies the snapshot for legacy or unstarted items.
                         # A missing row is distinct from an existing row with no version yet.
                         if item['account'] in versions:
-                            item['identity_version'] = versions[item['account']][0]
-                            if group is not None:
-                                item['shared'] = sorted(versions[item['account']][1])
+                            item.update(_target_fields(*versions[item['account']]))
                         elif group is None:
                             item.pop('identity_version', None)
                 existing.update(state='active', phase='starting', error='', updated_at=self.clock(), runner=self.runner_id, runner_pid=os.getpid(), resumed=True)
@@ -341,8 +358,7 @@ class EmergencyMode:
                         'name': name or '',
                         'status': 'pending',
                         'task': None,
-                        'identity_version': version,
-                        **({'shared': sorted(shared[0])} if shared else {}),
+                        **_target_fields(version, *shared),
                     }
                     for account, name, version, *shared in rows
                 ],
@@ -449,7 +465,7 @@ class EmergencyMode:
 
     def _check_item(self, conn, scope, item):
         bot, _ = _scope_key(scope)
-        row = self.store._account_row(conn, bot, item['account'], fields=('identity_version', 'enabled', 'open_groups'))
+        row = self.store._account_row(conn, bot, item['account'], fields=('identity_version', 'enabled', 'open_groups', 'scope_version'))
         if not row:
             raise _AccountRemovedError('账号已移除')
         account = json.loads(row)
@@ -458,8 +474,17 @@ class EmergencyMode:
         if isinstance(scope, tuple):
             group = scope[1]
             opened = self._open_groups(conn, bot)
-            groups = opened.intersection(account['open_groups'] or [])
-            if not account['enabled'] or group not in groups or groups - {group} - set(item['shared']):
+            groups = opened.keys() & (account['open_groups'] or [])
+            shared, confirmed = groups - {group}, set(item['shared'])
+            # Removing another group must not cancel this group's shared task.
+            # An identical scope with a different version may have closed and reopened.
+            if (
+                not account['enabled']
+                or group not in groups
+                or shared - confirmed
+                or opened[group] != item.get('group_scope')
+                or (shared == confirmed and account['scope_version'] != item.get('account_scope'))
+            ):
                 raise _AccountScopeChangedError('账号开放或共享范围已变化')
 
     def _link(self, scope, conn, task):

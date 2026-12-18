@@ -723,3 +723,25 @@ async def test_owner_candidate_cards_stay_private_and_require_fresh_facts(menu, 
     before = len(h.sender.keyboards)
     assert await click(h, show_list) == ['共 1 人；私聊不可用，请私聊打开主人菜单']
     assert len(h.sender.keyboards) == before
+
+
+@pytest.mark.parametrize('change', ['group', 'account'])
+async def test_admin_emergency_cards_cannot_revive_after_reopening_scope(configured, change):
+    h = configured
+    p = h.ninja()
+    await role(h)
+    await h.say('忍3本群紧急模式', user=FIRST)
+    old = button(h, '确认开启')
+    for enabled in (False, True):
+        if change == 'group':
+            result = await h.ninja_api('POST', 'groups', {'group': GROUP, 'enabled': enabled})
+        else:
+            result = await h.ninja_api('PATCH', f'accounts/{h.primary["id"]}', {'enabled': enabled})
+        assert result[0] == 200
+    await click(h, old, user=FIRST)
+    assert p.emergency.current(BOT, GROUP)
+    fresh = button(h, '确认开启')
+    assert fresh != old
+    assert '已开启' in str(await click(h, fresh, user=FIRST))
+    await asyncio.gather(*p.emergency.runners.values())
+    assert not p.emergency.current(BOT, GROUP)
