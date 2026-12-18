@@ -1105,30 +1105,36 @@ class Ninja3:
         per-account ``view`` decision must still pass. Returns the open, enabled,
         unpaused account IDs the member can still read credentials for.
         """
+        directory = await self.queryable_directory(bot, group, member)
+        return [account['id'] for account in directory[0]] if directory else []
+
+    async def queryable_directory(self, bot, group, member):
+        """Return only directory metadata and the ACL decisions to recheck before sending."""
         try:
             acl = self.access()
         except BusinessError:
-            return []
+            return None
         opened = await self.store.get(bot, 'groups', group)
         if not opened or not opened['enabled']:
-            return []
+            return None
         invoke = await acl.evaluate(bot, CONSUMER, FUNCTION, group, member, action='invoke')
         if not (invoke['allowed'] and invoke['reason'] == 'explicit'):
-            return []
+            return None
         paused = self.password_tasks.paused_accounts(bot)
         if paused is None:
-            return []
+            return None
         accounts = [
             a for a in await self.store.project(bot, 'accounts', DIRECTORY) if a['enabled'] and group in (a['open_groups'] or []) and a['id'] not in paused
         ]
-        available = []
+        available, decisions = [], [invoke]
         for account in accounts:
             view = await acl.evaluate(bot, CONSUMER, FUNCTION, group, member, account['id'], action='view')
             if view['allowed'] and view['reason'] == 'explicit':
-                available.append(account['id'])
-        return available
+                available.append(account)
+                decisions.append(view)
+        return (available, acl, decisions) if available else None
 
-    async def query(self, event, name=None, *, resource=None, page=0, menu=None, alias=False):
+    async def query(self, event, name=None, *, resource=None, page=0, menu=None, alias=False, guard=None):
         """An alias may only consume the event after one exact, enabled local match."""
         if alias and not name:
             return False
@@ -1260,7 +1266,7 @@ class Ninja3:
 
         # Final gate: after this plugin's last await and again after Sender's preparation.
         def gate():
-            return self.current(event, revision, acl, decisions, menu, account_snapshot=[record])
+            return (guard is None or guard()) and self.current(event, revision, acl, decisions, menu, account_snapshot=[record])
 
         if alias and not self.fresh({'check': gate, 'blocked': False}):
             return False
@@ -1479,7 +1485,7 @@ class Ninja3:
                 ):
                     return
             if not menu.get('owner_management'):
-                await self.admin_menu.select(event, action)
+                await self.admin_menu.select(event, action, menu)
                 return
         if 'manage' in action:
             emergency_allowed = action.get('allowed') if action['manage'] == '紧急模式' else None

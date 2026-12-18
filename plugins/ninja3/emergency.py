@@ -254,7 +254,13 @@ class EmergencyMode:
 
     @staticmethod
     def transition_state(state):
-        return state['generation'], state['state'], state['phase']
+        # Keep cards valid as this round progresses. Interruption changes
+        # the available actions. _leave_if_idle still checks for running
+        # work under the write lock before lifting the pause.
+        phase = state['phase']
+        if state['state'] == 'active' and phase in {'starting', 'running', 'complete'}:
+            phase = None
+        return state['generation'], state['state'], phase
 
     def _check_transition(self, state, expected, allowed):
         if allowed is not None and not allowed():
