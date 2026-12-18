@@ -685,6 +685,9 @@ async def test_owner_switch_page_and_list_revoke(menu, channel, monkeypatch):
     else:
         await private_group(h)
     await click(h, button(h, '授权管理'), group=channel)
+    assert [[b['text'] for b in row] for row in h.sender.keyboards[-1]] == [
+        ['成员列表', '授权列表'], ['拉黑列表', '未授权查询通知'], ['管理员列表', '管理员权限'], ['返回'],
+    ]
     await click(h, button(h, '管理员权限'), group=channel)
     assert [len(row) for row in h.sender.keyboards[-1]] == [2, 2, 1, 1]
     close = button(h, '关闭单账号改密')
@@ -707,6 +710,35 @@ async def test_owner_switch_page_and_list_revoke(menu, channel, monkeypatch):
     assert '确认撤销管理员' in str(await click(h, revoke, group=''))
     assert '已完成撤销管理员' in str(await click(h, button(h, '确认'), group=''))
     assert await admins(h).identity(BOT, GROUP, FIRST) is None
+
+
+@pytest.mark.parametrize('granting', [False, True])
+async def test_owner_admin_pagination_keeps_controls_on_one_row(menu, monkeypatch, granting):
+    h = menu
+    await h.setup()
+    await h.state.refresh(BOT, GROUP)
+
+    async def role_list(event, group, *, granting):
+        return [(f'member-{i}', None, None) for i in range(9)], lambda: True
+
+    monkeypatch.setattr(admins(h), 'role_list', role_list)
+    await private_group(h)
+    await click(h, button(h, '授权管理'), group='')
+    await click(h, button(h, '管理员列表'), group='')
+    if granting:
+        await click(h, button(h, '授权管理员'), group='')
+    controls = ['返回'] if granting else ['授权管理员', '返回']
+    for page, arrows in enumerate([['下一页'], ['上一页', '下一页'], ['上一页']]):
+        if page:
+            await click(h, button(h, '下一页'), group='')
+        rows = h.sender.keyboards[-1]
+        assert len(rows) == (5 if page < 2 else 2)
+        assert [b['text'] for b in rows[-1]] == arrows + controls
+        assert all(1 <= len(row) <= 5 for row in rows)
+    await click(h, button(h, '上一页'), group='')
+    assert len(h.sender.keyboards[-1]) == 5
+    await click(h, button(h, '返回'), group='')
+    assert button(h, '授权管理员' if granting else '管理员权限')
 
 
 async def test_owner_candidate_cards_stay_private_and_require_fresh_facts(menu, monkeypatch):
