@@ -10,7 +10,8 @@ from datetime import datetime
 from itertools import islice
 
 from core.base.config import cfg
-from core.base.logger import FRAMEWORK, get_logger, report_error
+from core.base.logger import FRAMEWORK, get_logger, now_str, report_error
+from core.base.sensitive import REDACTED_MESSAGE, sensitive_audit
 from core.base.tasks import spawn
 from core.display import clean_display_name, queue_member_name
 from core.message.event import (
@@ -32,6 +33,7 @@ from core.message.event import (
 )
 from core.message.parsers import IdentityHelper
 from core.message.parsers.base import MessageUtils
+from core.message.sensitive import SensitiveInput, classify_message, redact_reference_snapshot
 
 log = get_logger(FRAMEWORK, '事件处理')
 
@@ -192,7 +194,8 @@ class EventHandlerMixin:
         self._ensure_track_workers()
         uid = str(event.user_id or '')
         gid = event.group_id or ''
-        username = clean_display_name(getattr(event, 'username', '') or '')
+        sensitive = getattr(event, 'is_sensitive', False)
+        username = '' if sensitive else clean_display_name(getattr(event, 'username', '') or '')
         if observe_names:
             self._queue_event_names(bot, event)
         if event.is_group and gid:
@@ -219,7 +222,7 @@ class EventHandlerMixin:
             is_bot=bool(getattr(event, 'is_bot', False)),
             is_direct=bool(event.is_direct),
             # 全量群消息不会触发新用户欢迎，不必为回复保留完整事件树。
-            reply_event=None if event.event_type == GROUP_MESSAGE_CREATE else event,
+            reply_event=None if sensitive or event.event_type == GROUP_MESSAGE_CREATE else event,
         )
         job = self._track_jobs.get(item.key)
         if job is not None:
@@ -282,11 +285,9 @@ class EventHandlerMixin:
             return f'{content}<{event.image_url}>' if content else f'<{event.image_url}>'
         return content
 
-    def _message_log_data(self, event, content):
+    def _message_log_data(self, event, content, raw_json):
         # 仅全量群消息区分是否艾特机器人; 非全量消息收不到未艾特消息, 一律算艾特
         at_bot = event.is_at_self if event.event_type == GROUP_MESSAGE_CREATE else True
-        # record_raw_message 关闭时不存原始响应, 大幅减少日志体积
-        raw_json = json.dumps(event.raw, ensure_ascii=False) if cfg.get('settings', 'logging.record_raw_message', True) else ''
         return {
             'message_id': event.message_id or '',
             'user_id': event.user_id or '',
@@ -300,18 +301,66 @@ class EventHandlerMixin:
 
     def _record_message_event(self, bot, event, appid):
         content = self._message_content(event)
-        log_data = self._message_log_data(event, content)
+        raw_json = json.dumps(event.raw, ensure_ascii=False) if cfg.get('settings', 'logging.record_raw_message', True) else ''
+        log_data = self._message_log_data(event, content, raw_json)
         bot.log_service.add_sync('message', log_data)
+        self._push_received_message(bot, event, appid, log_data)
+
+    def _push_received_message(self, bot, event, appid, data):
         self._push_web_log(
             'message',
             {
-                **log_data,
+                **data,
                 'appid': appid,
                 'bot_name': bot.name,
                 'bot_qq': getattr(bot, 'robot_qq', '') or '',
                 'event_type': event.event_type,
             },
         )
+
+    async def _handle_sensitive_message(self, bot, event):
+        classification = event._sensitive_classification
+        operation = classification.operation if isinstance(classification, SensitiveInput) else None
+        slot = self._reserve_receive_slot(bot, event)
+        timestamp = now_str()
+        status = 'failure'
+        try:
+            if event.user_id:
+                self._enqueue_track(bot, event, event.appid, observe_names=False)
+            self._record_group_message_access(bot, event)
+            if operation is None:
+                status = 'redacted'
+            elif self._ignore_message_sender(event) or self._sensitive_permission_blocked(event):
+                status = 'rejected'
+            else:
+                status = await self._hook_manager.dispatch_sensitive_input(operation, event, bot.sender)
+        finally:
+            data = self._message_log_data(event, REDACTED_MESSAGE, '')
+            data.update(timestamp=timestamp, context=sensitive_audit(operation or 'reference', status))
+            if slot is not None:
+                slot.fill(data)
+            else:
+                bot.log_service.add_sync('message', data)
+            self._push_received_message(bot, event, event.appid, data)
+
+    def _record_group_message_access(self, bot, event):
+        if event.event_type == GROUP_MESSAGE_CREATE and event.group_id:
+            self._record_full_access_group(bot, event.group_id)
+            if event.is_at_self and event.bot_member_role in ('admin', 'owner'):
+                self._record_bot_admin(bot, event.group_id)
+
+    @staticmethod
+    def _ignore_message_sender(event):
+        return (event.event_type == GROUP_MESSAGE_CREATE and event.is_at_all) or (
+            event.is_bot and cfg.get_bot_setting(event.appid, 'non_at_message.ignore_bot_sender', False)
+        )
+
+    def _sensitive_permission_blocked(self, event):
+        """复用普通分发路径的框架权限判断（黑名单/维护/非@权限）。"""
+        plugin_manager = self._plugin_manager
+        if plugin_manager is None or not hasattr(plugin_manager, '_message_permission_block'):
+            return False
+        return plugin_manager._message_permission_block(event) is not None
 
     def _reserve_receive_slot(self, bot, event):
         """before_event 运行前按到达顺序预留接收记录位置，模块回复不会排到它前面。"""
@@ -365,7 +414,15 @@ class EventHandlerMixin:
     # ==================== 事件入口 ====================
 
     def _prepare_event(self, event, *, transport='internal', session_id=None):
-        if self.get_bot(event.appid) is not None:
+        bot = self.get_bot(event.appid)
+        if bot is not None:
+            if not event._recovery_prepared and event.event_type in MESSAGE_TYPES:
+                log_service = getattr(bot, 'log_service', None)
+                event._sensitive_classification = classify_message(event, log_service)
+                if event.is_sensitive and log_service is not None:
+                    log_service.remember_sensitive_references(event.message_id, event.message_reference_id)
+                if event.has_sensitive_reference:
+                    redact_reference_snapshot(event)
             if not event._group_lifecycle_prepared:
                 self._hook_manager.group_lifecycle.prepare(event, transport=transport, session_id=session_id)
             self._hook_manager.recovery.prepare(event)
@@ -393,7 +450,7 @@ class EventHandlerMixin:
 
         # 名字按入口观察顺序入队：生命周期等待和 before_event 都可能让事件重排。
         # prepare 已保留原生身份；此处沿用既有 union_id 映射，且不等待数据库。
-        if event.event_type in MESSAGE_TYPES or event.event_type == INTERACTION_CREATE:
+        if not event.is_sensitive and (event.event_type in MESSAGE_TYPES or event.event_type == INTERACTION_CREATE):
             self._queue_event_names(bot, event)
 
         await self._hook_manager.group_lifecycle.wait(event)
@@ -406,6 +463,10 @@ class EventHandlerMixin:
                 msg_idx = ('c2c_msg_idx', event.user_openid, event.message_reference_id)
             if dedup.is_dup(event.message_id, event.event_id, msg_idx):
                 return
+
+        if event.is_sensitive:
+            await self._handle_sensitive_message(bot, event)
+            return
 
         # 模块可接管或转换事件；返回 None 表示已经处理，不再进入内置分发。
         if self._hook_manager.has('before_event'):
@@ -482,17 +543,8 @@ class EventHandlerMixin:
                 self._enqueue_track(bot, event, appid, observe_names=False)
 
 
-        if et == GROUP_MESSAGE_CREATE and event.group_id:
-            self._record_full_access_group(bot, event.group_id)
-            if event.is_at_self and event.bot_member_role in ('admin', 'owner'):
-                self._record_bot_admin(bot, event.group_id)
-
-        # 全量群 @全体成员 跳过
-        if et == GROUP_MESSAGE_CREATE and event.is_at_all:
-            return
-
-        # 屏蔽其他机器人发送的消息 (author.bot=true)
-        if getattr(event, 'is_bot', False) and cfg.get_bot_setting(appid, 'non_at_message.ignore_bot_sender', False):
+        self._record_group_message_access(bot, event)
+        if self._ignore_message_sender(event):
             return
 
         # 插件分发

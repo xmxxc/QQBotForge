@@ -9,7 +9,7 @@ from aiohttp import web
 
 from core.base.sign import verify_and_respond
 from core.base.tasks import spawn
-from core.message.event import Event
+from core.message.event import MESSAGE_TYPES, Event
 
 log = logging.getLogger('ElainaBot.webhook')
 
@@ -42,6 +42,12 @@ class WebhookHandler:
         self._on_event = on_event
         self._on_event_received = on_event_received
         self._on_error = on_error or _log_webhook_error
+
+    async def _dispatch_sensitive(self, event):
+        try:
+            await self._on_event(event)
+        except Exception:
+            log.error(f'[{event.appid}] Webhook 敏感消息处理失败')
 
     async def handle(self, request: web.Request) -> web.Response:
         raw_body = await request.read()
@@ -85,10 +91,13 @@ class WebhookHandler:
                 event.start_ack_countdown()
                 task = spawn(self._on_event(event))
                 task.add_done_callback(functools.partial(_finish_interaction, event))
+            elif event.is_sensitive:
+                spawn(self._dispatch_sensitive(event))
             else:
                 spawn(self._on_event(event))
         except Exception as e:
-            self._on_error({'appid': appid, 'source': 'Webhook', 'error': e})
+            error = '消息事件处理失败' if isinstance(body.get('t'), str) and body['t'] in MESSAGE_TYPES else e
+            self._on_error({'appid': appid, 'source': 'Webhook', 'error': error})
             if is_interaction:
                 return web.json_response({'op': 12, 'code': 0})
             return web.json_response({})

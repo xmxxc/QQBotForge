@@ -15,6 +15,7 @@ import web.auth as _auth
 import web.ws as _ws
 from core.base import console as _console
 from core.base.logger import on_error
+from core.base.sensitive import REDACTED_MESSAGE, sensitive_actor
 from core.storage.log import SharedLogService
 
 log = logging.getLogger('ElainaBot.web')
@@ -38,7 +39,7 @@ class _WebPanelLogHandler(logging.Handler):
 
     def emit(self, record):
         try:
-            msg = record.getMessage()
+            msg = REDACTED_MESSAGE if sensitive_actor.get() is not None else record.getMessage()
             level = record.levelname
             entry = {
                 'timestamp': datetime.fromtimestamp(record.created).strftime('%Y-%m-%d %H:%M:%S'),

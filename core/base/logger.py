@@ -13,6 +13,7 @@ import traceback
 from datetime import datetime
 
 from core.base import console as _console
+from core.base.sensitive import REDACTED_MESSAGE, sensitive_actor
 
 # ==================== 常量 ====================
 
@@ -131,6 +132,20 @@ class ElainaFormatter(logging.Formatter):
         return f'[{parts[1]}:{parts[2]}]' if len(parts) > 2 else f'[{parts[1]}]'
 
 
+class _SensitiveFilter(logging.Filter):
+    def filter(self, record):
+        if sensitive_actor.get() is not None:
+            record.msg = REDACTED_MESSAGE
+            record.args = ()
+            record.exc_info = None
+            record.exc_text = None
+            record.stack_info = None
+        return True
+
+
+_sensitive_filter = _SensitiveFilter()
+
+
 class ElainaFilter(logging.Filter):
     """过滤非 ElainaBot 日志(可选)"""
 
@@ -178,7 +193,9 @@ def setup(framework_name=None, level=logging.INFO, log_file=None):
     # 磁盘慢时直接在事件循环上 emit 会卡住循环
     global _queue_listener
     log_queue = queue.SimpleQueue()
-    root_logger.addHandler(logging.handlers.QueueHandler(log_queue))
+    queue_handler = logging.handlers.QueueHandler(log_queue)
+    queue_handler.addFilter(_sensitive_filter)
+    root_logger.addHandler(queue_handler)
     _queue_listener = logging.handlers.QueueListener(log_queue, *handlers, respect_handler_level=True)
     _queue_listener.start()
     atexit.register(_queue_listener.stop)
@@ -195,7 +212,9 @@ def setup(framework_name=None, level=logging.INFO, log_file=None):
 
 def get_logger(module_type, module_name):
     """获取模块日志器"""
-    return logging.getLogger(f'ElainaBot.{module_type}.{module_name}')
+    logger = logging.getLogger(f'ElainaBot.{module_type}.{module_name}')
+    logger.addFilter(_sensitive_filter)
+    return logger
 
 
 # ==================== 错误上报 ====================
@@ -205,6 +224,9 @@ def report_error(module_type, module_name, error, context=None, notify=True):
     """统一错误上报: 捕获 traceback, 输出日志, 通知回调(SQLite 等)"""
     log = get_logger(module_type, module_name)
 
+    if sensitive_actor.get() is not None:
+        error = REDACTED_MESSAGE
+        context = {'appid': context.get('appid', '0000')} if isinstance(context, dict) else None
     if isinstance(error, BaseException):
         tb_str = ''.join(traceback.format_exception(type(error), error, error.__traceback__))
         log.error(f'{error}\n{tb_str}')
@@ -243,6 +265,8 @@ def report_error(module_type, module_name, error, context=None, notify=True):
 
 def report_framework(module_name, message, level='INFO'):
     """框架事件上报(非错误, 如初始化/状态变更)"""
+    if sensitive_actor.get() is not None:
+        message = REDACTED_MESSAGE
     log = get_logger(FRAMEWORK, module_name)
     getattr(log, level.lower(), log.info)(message)
     data = {
@@ -257,6 +281,8 @@ def report_framework(module_name, message, level='INFO'):
 
 def report_error_raw(module_type, module_name, content='', tb='', context='', appid=''):
     """直接提交自定义字段的错误, 触发回调链(SQLite+WebSocket)。仅记入报错表, 不输出控制台日志。"""
+    if sensitive_actor.get() is not None:
+        content, tb, context = REDACTED_MESSAGE, '', ''
     data = {
         'timestamp': now_str(),
         'appid': str(appid) if appid else '0000',
