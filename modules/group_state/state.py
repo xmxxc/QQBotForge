@@ -1052,7 +1052,8 @@ class GroupState:
     async def on_event(self, event):
         # Facts are observed independently of plugin admission; management is owner-only.
         observation_error = None
-        if event.group_id and event.event_type not in LIFECYCLE:
+        # A button callback authenticates a click. It carries no membership observation.
+        if event.group_id and not event.is_interaction and event.event_type not in LIFECYCLE:
             try:
                 await self.observe(event)
             except (RuntimeError, sqlite3.Error, OSError) as error:

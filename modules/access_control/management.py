@@ -120,6 +120,8 @@ class Management:
         if not isinstance(data, dict):
             raise ValueError('操作须为对象')
         values = dict(data)
+        if any(key.startswith('_') for key in values):
+            raise ValueError('授权操作字段无效')
         consumer, operation = values.pop('consumer', ''), values.pop('operation', '')
         if operation == 'binding_import':
             if consumer or set(values) != {'bundle'}:

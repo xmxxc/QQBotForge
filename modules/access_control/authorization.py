@@ -4,6 +4,7 @@ import asyncio
 import copy
 import json
 import sqlite3
+from contextlib import asynccontextmanager
 from uuid import uuid4
 
 from core.base.config import cfg
@@ -202,6 +203,18 @@ class Authorization(AccessControl):
                         record['basis'] != 'native_join' or not isinstance(record.get('join'), dict) or not isinstance(record['join'].get('event_id'), str)
                     ):
                         raise ValueError('入群来源依据无效')
+        for record in state.get('delegations', []):
+            if not isinstance(record, dict):
+                raise ValueError('委托记录结构无效')
+            identifier(record.get('id'))
+            if record.get('action') not in {'grant', 'revoke'} or record.get('result') not in {'existing', 'no_source'}:
+                raise ValueError('委托记录结构无效')
+            identifier(record.get('function'))
+            identifier(record.get('group'))
+            identifier(record.get('member'))
+            identifier(record.get('actor'))
+            if record.get('source') is not None:
+                identifier(record.get('source'))
 
     async def _scope(self, bot, consumer):
         key = identifier(bot), identifier(consumer)
@@ -223,6 +236,7 @@ class Authorization(AccessControl):
         state.setdefault('function_groups', {})
         state.setdefault('function_versions', {})
         state.setdefault('shared_version', 0)
+        state.setdefault('delegations', [])
         return state
 
     @staticmethod
@@ -257,6 +271,19 @@ class Authorization(AccessControl):
             self.scope_pending.discard(key)
             self.pending_functions.pop(key, None)
 
+    async def _persist_delegation(self, bot, consumer, state, record):
+        """Durable audit outcome; eligibility revisions stay unchanged."""
+        key = bot, consumer
+        state['version'] += 1  # audit revision only, no qualification revision changes
+        state.setdefault('delegations', []).append(record)
+        try:
+            await self.store.put(bot, COLLECTION, consumer, state)
+        except BaseException as error:
+            self.scope_failed.add(key)
+            if isinstance(error, (sqlite3.OperationalError, sqlite3.DatabaseError, OSError, RuntimeError)) and not isinstance(error, sqlite3.IntegrityError):
+                self.shared_failure = True
+            raise
+
     async def declare(self, bot, consumer, *, owner, functions):
         identifier(bot), identifier(consumer), identifier(owner)
         if not isinstance(functions, dict) or not 1 <= len(functions) <= 100:
@@ -279,6 +306,7 @@ class Authorization(AccessControl):
                     'grants': [],
                     'denies': [],
                     'revocations': [],
+                    'delegations': [],
                 }
             try:
                 self._validate_scope(state, consumer)
@@ -330,10 +358,160 @@ class Authorization(AccessControl):
         result['generation'] = self.generation
         return result
 
-    def _retire(self, state, grants, reason):
+    def _retire(self, state, grants, reason, *, actor=None):
         for grant in grants:
-            state['revocations'].append({**copy.deepcopy(grant), 'reason': reason, 'revoked_at': self.clock()})
+            retired = {**copy.deepcopy(grant), 'reason': reason, 'revoked_at': self.clock()}
+            if actor is not None:
+                retired['revoked_by'] = actor
+            state['revocations'].append(retired)
             state['grants'].remove(grant)
+
+    def _new_grant(self, state, consumer, function, group, member, proof, data):
+        mode = data.get('mode', 'snapshot')
+        if mode not in {'snapshot', 'continuous'} or 'resources' in data and 'resource_scope' in data:
+            raise ValueError('须选择 snapshot/continuous，资源表达不可混用')
+        function_scope = copy.deepcopy(data.get('function_scope', {'kind': 'function', 'id': function}))
+        resource_scope = copy.deepcopy(data.get('resource_scope', {'kind': 'resources', 'ids': identifiers(data.get('resources', []))}))
+        functions = self._function_members(state, function_scope)
+        resources = self._resource_selection(state, consumer, resource_scope)
+        if (
+            mode == 'snapshot'
+            and not functions
+            or any(resource not in state['resources'] for resource in resources)
+            or type(data.get('invoke', True)) is not bool
+        ):
+            raise ValueError('一次授权须含当前功能，资源须已声明，invoke 须为布尔值')
+        return {
+            'id': uuid4().hex,
+            'function': function,
+            'group': group,
+            'member': member,
+            'cycle': proof['member']['cycle'],
+            'resources': resources,
+            'functions': functions,
+            'function_scope': function_scope,
+            'resource_scope': resource_scope,
+            'resource_namespace': consumer,
+            'mode': mode,
+            'invoke': data.get('invoke', True),
+            'expires_at': expiry(data.get('expires_at')),
+            'created_at': self.clock(),
+        }
+
+    def _matching_grants(self, state, function, group, member, *, source=None):
+        return [
+            grant for grant in state['grants']
+            if (grant['group'], grant['member']) == (group, member)
+            and (grant['id'] == source if source else self._source_matches_function(state, grant, function))
+        ]
+
+    def _affected_functions(self, state, grants):
+        return {name for name in state['functions'] if any(self._source_matches_function(state, grant, name) for grant in grants)}
+
+    def _denials(self, state, function, group, member):
+        return [
+            d
+            for d in state['denies']
+            if function in self._function_members(state, d.get('function_scope', {'kind': 'function', 'id': d['function']}))
+            and d['group'] in {'', group}
+            and d['member'] in {'', member}
+        ]
+
+    def _delegation_record(self, action, function, group, member, actor, source, result):
+        return {
+            'id': uuid4().hex,
+            'action': action,
+            'function': function,
+            'group': group,
+            'member': member,
+            'actor': actor,
+            'source': source,
+            'result': result,
+            'created_at': self.clock(),
+        }
+
+    @asynccontextmanager
+    async def member_access_write(
+        self, bot, consumer, operation, *, function, group, member, actor, version, actor_fact, target_fact,
+    ):
+        """Reserve a single scoped write. Run the consumer's final check before awaiting commit.
+
+        The commit uses the version from evaluate() and facts for both members.
+        It returns None when those inputs are stale. Only persistence can yield
+        between checking the facts and applying the mutation. An idempotent grant
+        (an equivalent source already exists) and a zero-source revocation append
+        a durable ``delegations`` audit record, so the owner can review the actor,
+        group, member, source, action, time and outcome; eligibility revisions and
+        source idempotency are preserved.
+        """
+        identifier(function), identifier(group), identifier(member), identifier(actor)
+        if operation not in {'grant', 'revoke'} or actor == member:
+            raise ValueError('委托授权操作或成员无效')
+        for fact, native in ((actor_fact, actor), (target_fact, member)):
+            if (fact['bot'], fact['group'], fact['member_id']) != (bot, group, native):
+                raise ValueError('群事实与操作范围不匹配')
+
+        state = await self._scope(bot, consumer)
+        if function not in state['functions']:
+            raise ValueError('消费方功能尚未声明')
+        key = bot, consumer
+        async with self.scope_locks.setdefault(key, asyncio.Lock()):
+            available = True
+
+            async def commit():
+                nonlocal available
+                if not available:
+                    raise RuntimeError('授权写入凭据已失效')
+                available = False
+                if not self._scope_ready(key) or version != (self.generation, state['version']):
+                    return None
+                facts = self._facts()
+                if not facts.fact_current(actor_fact) or actor_fact['member']['status'] != 'present':
+                    return None
+                verified = facts.fact_current(target_fact) and target_fact['member']['status'] == 'present'
+                grants = self._matching_grants(state, function, group, member)
+                if operation == 'grant':
+                    if (
+                        not verified or group not in state['functions'][function]['groups']
+                        or member in get_blacklist_map(bot, 'user') or group in get_blacklist_map(bot, 'group')
+                        or self._denials(state, function, group, member)
+                    ):
+                        return None
+                    data = {'mode': 'continuous', 'resource_scope': {'kind': 'all'}}
+                    grant = self._new_grant(state, consumer, function, group, member, target_fact, data)
+                    for existing in grants:
+                        if existing.get('basis') != 'native_join' and all(
+                            existing[field] == grant[field]
+                            for field in ('cycle', 'function_scope', 'resource_scope', 'mode', 'invoke', 'expires_at')
+                        ):
+                            await self._persist_delegation(
+                                bot, consumer, state,
+                                self._delegation_record('grant', function, group, member, actor, existing['id'], 'existing'),
+                            )
+                            return {'id': existing['id'], 'existing': True}
+                    grant['granted_by'] = actor
+                    state['grants'].append(grant)
+                    result = {'id': grant['id'], 'existing': False}
+                else:
+                    if not verified and not facts.join_current(target_fact):
+                        return None
+                    if self._affected_functions(state, grants) - {function}:
+                        raise ValueError('含跨功能来源，请由主人处理')
+                    result = {'revoked': [grant['id'] for grant in grants]}
+                    if not grants:
+                        await self._persist_delegation(
+                            bot, consumer, state,
+                            self._delegation_record('revoke', function, group, member, actor, None, 'no_source'),
+                        )
+                        return result
+                    self._retire(state, grants, 'delegated_revoked', actor=actor)
+                await self._persist(bot, consumer, state, functions={function})
+                return result
+
+            try:
+                yield commit
+            finally:
+                available = False
 
     async def _bulk_access(self, bot, consumer, operation, function, group, member, data):
         if member:
@@ -389,8 +567,6 @@ class Authorization(AccessControl):
             if not proof['usable'] or proof['member']['status'] != 'present':
                 raise ValueError('请先通过群状态核验成员当前在群')
         async with self.scope_locks.setdefault((bot, consumer), asyncio.Lock()):
-            # Internal conditional writes let a consumer recheck its decision
-            # after waiting for this lock, closing the stale-confirmation gap.
             if expected_version is not None and state['version'] != expected_version:
                 raise ValueError('授权状态已变化')
             if expected_valid_until is not None and self.clock() >= expected_valid_until:
@@ -421,40 +597,11 @@ class Authorization(AccessControl):
                 state['function_groups'][group_id] = {'id': group_id, 'functions': functions}
             elif operation == 'grant':
                 assert proof is not None
-                mode = data.get('mode', 'snapshot')
-                if mode not in {'snapshot', 'continuous'} or 'resources' in data and 'resource_scope' in data:
-                    raise ValueError('须选择 snapshot/continuous，资源表达不可混用')
-                function_scope = copy.deepcopy(data.get('function_scope', {'kind': 'function', 'id': function}))
-                resource_scope = copy.deepcopy(data.get('resource_scope', {'kind': 'resources', 'ids': identifiers(data.get('resources', []))}))
-                functions = self._function_members(state, function_scope)
-                resources = self._resource_selection(state, consumer, resource_scope)
-                if (
-                    mode == 'snapshot'
-                    and not functions
-                    or any(resource not in state['resources'] for resource in resources)
-                    or type(data.get('invoke', True)) is not bool
-                ):
-                    raise ValueError('一次授权须含当前功能，资源须已声明，invoke 须为布尔值')
                 if not self._facts().fact_current(proof):
                     raise ValueError('群事实已变化，请重新核验')
-                result = {
-                    'id': uuid4().hex,
-                    'function': function,
-                    'group': group,
-                    'member': member,
-                    'cycle': proof['member']['cycle'],
-                    'resources': resources,
-                    'functions': functions,
-                    'function_scope': function_scope,
-                    'resource_scope': resource_scope,
-                    'resource_namespace': consumer,
-                    'mode': mode,
-                    'invoke': data.get('invoke', True),
-                    'expires_at': expiry(data.get('expires_at')),
-                    'created_at': self.clock(),
-                }
+                result = self._new_grant(state, consumer, function, group, member, proof, data)
                 state['grants'].append(result)
-                affected = set(functions)
+                affected = set(result['functions'])
             elif operation == 'adopt_legacy':
                 # Owner re-anchors imported sources to the member's current, verified cycle.
                 grants = [
@@ -468,18 +615,11 @@ class Authorization(AccessControl):
                     raise ValueError('群事实已变化，请重新核验')
                 for grant in grants:
                     grant.update(cycle=proof['member']['cycle'], adopted_at=self.clock())
-                affected = {name for name in state['functions'] if any(self._source_matches_function(state, g, name) for g in grants)}
+                affected = self._affected_functions(state, grants)
                 result = {'adopted': [g['id'] for g in grants]}
             elif operation in {'revoke', 'expiry'}:
-                grants = [
-                    g
-                    for g in state['grants']
-                    if (g['id'] == data['source'] if data.get('source') else self._source_matches_function(state, g, function))
-                    and g['group'] == group
-                    and g['member'] == member
-                    and (not data.get('source') or g['id'] == data['source'])
-                ]
-                affected = {name for name in state['functions'] if any(self._source_matches_function(state, grant, name) for grant in grants)}
+                grants = self._matching_grants(state, function, group, member, source=data.get('source'))
+                affected = self._affected_functions(state, grants)
                 if operation == 'revoke':
                     self._retire(state, grants, 'owner_revoked')
                 else:
@@ -770,13 +910,7 @@ class Authorization(AccessControl):
             'retryable': False,
         }
         blocked = not framework_allowed or member in get_blacklist_map(bot, 'user') or group and group in get_blacklist_map(bot, 'group')
-        denies = [
-            d
-            for d in state['denies']
-            if function in self._function_members(state, d.get('function_scope', {'kind': 'function', 'id': d['function']}))
-            and d['group'] in {'', group}
-            and d['member'] in {'', member}
-        ]
+        denies = self._denials(state, function, group, member)
         if denies:
             result['denies'] = copy.deepcopy(denies)
         if blocked:

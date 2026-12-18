@@ -135,36 +135,43 @@ class ExtensionStore:
         )
 
     async def put(self, bot, collection, key, record, base=None, *, expected_target=None):
-        """base: the account as the caller read it; credentials changed since then (e.g. a
-        committed password task) are never overwritten by a stale read-modify-write."""
         if collection == 'accounts':
-
-            def save(conn):
-                row = self._account_row(conn, bot, key)
-                old = json.loads(row) if row else {}
-                if expected_target is not None and (not row or account_sync_target(old) != expected_target):
-                    raise AccountLockedError('账号资料已变化，请重新选择')
-                if row and base is not None and any(old.get(field) != base.get(field) for field in CREDENTIALS):
-                    raise AccountLockedError('账号凭据刚刚变化，请刷新后重试')
-                # Scope/enablement edits stay possible; credentials belong to the open intent.
-                if row and any(old.get(field) != record.get(field) for field in CREDENTIALS):
-                    self._guard_account(conn, bot, key)
-                    self._clear_rotation_window(conn, bot, key)
-                saved = dict(record)
-                if row and old.get('login') != record.get('login'):
-                    saved['identity_version'] = uuid4().hex
-                elif 'identity_version' in old:
-                    saved['identity_version'] = old['identity_version']
-                conn.execute(
-                    'INSERT INTO extension_records VALUES (?,?,?,?) ON CONFLICT(bot,collection,id) DO UPDATE SET payload=excluded.payload',
-                    (bot, collection, key, json.dumps(saved, ensure_ascii=False)),
-                )
-
-            return await self.atomic(save)
+            return await self._put_account(bot, key, record, base=base, expected_target=expected_target, versioned=False)
         await self._execute(
             'INSERT INTO extension_records VALUES (?,?,?,?) ON CONFLICT(bot,collection,id) DO UPDATE SET payload=excluded.payload',
             (bot, collection, key, json.dumps(record, ensure_ascii=False)),
         )
+
+    async def _put_account(self, bot, key, record, base=None, *, expected_target=None, versioned=True):
+        """Save an account, checking the caller's original credentials under the write lock."""
+
+        def save(conn):
+            row = self._account_row(conn, bot, key)
+            old = json.loads(row) if row else {}
+            if expected_target is not None and (not row or account_sync_target(old) != expected_target):
+                raise AccountLockedError('账号资料已变化，请重新选择')
+            if row and base is not None and any(old.get(field) != base.get(field) for field in CREDENTIALS):
+                raise AccountLockedError('账号凭据刚刚变化，请刷新后重试')
+            # Scope/enablement edits stay possible; credentials belong to the open intent.
+            if row and any(old.get(field) != record.get(field) for field in CREDENTIALS):
+                self._guard_account(conn, bot, key)
+                self._clear_rotation_window(conn, bot, key)
+            saved = dict(record)
+            if versioned:
+                if not row or any(old.get(field) != record.get(field) for field in ('enabled', 'open_groups')):
+                    saved['scope_version'] = uuid4().hex
+                elif 'scope_version' in old:
+                    saved['scope_version'] = old['scope_version']
+                if row and old.get('login') != record.get('login'):
+                    saved['identity_version'] = uuid4().hex
+                elif 'identity_version' in old:
+                    saved['identity_version'] = old['identity_version']
+            conn.execute(
+                'INSERT INTO extension_records VALUES (?,?,?,?) ON CONFLICT(bot,collection,id) DO UPDATE SET payload=excluded.payload',
+                (bot, 'accounts', key, json.dumps(saved, ensure_ascii=False)),
+            )
+
+        await self.atomic(save)
 
     @staticmethod
     def _guard_account(conn, bot, key):
@@ -191,6 +198,7 @@ class ExtensionStore:
                 account = json.loads(payload)
                 if group in account['open_groups']:
                     account['open_groups'] = [item for item in account['open_groups'] if item != group]
+                    account['scope_version'] = uuid4().hex
                     conn.execute('UPDATE extension_records SET payload=? WHERE bot=? AND collection=? AND id=?',
                                  (json.dumps(account, ensure_ascii=False), bot, 'accounts', key))
             conn.execute('DELETE FROM extension_records WHERE bot=? AND collection=? AND id=?', (bot, 'groups', group))

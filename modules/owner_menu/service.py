@@ -97,9 +97,11 @@ class OwnerMenu:
         await self.store.put(bot, 'cards', token, session)
         return title, buttons, token, session
 
-    async def show(self, event, group, title, rows, *, stamp=None, tips=None):
+    async def show(self, event, group, title, rows, *, stamp=None, tips=None, send_check=None):
         content, buttons, token, session = await self.card(event.appid, event.raw_user_id, event.group_id, group, title, rows, stamp=stamp, tips=tips)
-        result = await self.reply(event, content, buttons=buttons, send_check=lambda: self.valid(event, session))
+        result = await self.reply(
+            event, content, buttons=buttons, send_check=lambda: self.valid(event, session) and (send_check is None or send_check()),
+        )
         if result in {'failed', 'unavailable'}:
             await self.store.delete(event.appid, 'cards', token)
             await self.reply(event, '按钮暂不可用，请重新打开主人菜单或使用后台')
@@ -343,7 +345,12 @@ class OwnerMenu:
             # 'recover' confirms every known group like the startup card's 'recover_all'.
             await self.recover(event, group, confirm=kind != 'rebuild')
         elif kind == 'access':
-            await self.show(event, group, '授权管理', [[(label, ('list', key, 0))] for label, key in [('成员列表', 'members'), ('授权列表', 'grants'), ('拉黑列表', 'denies'), ('未授权查询通知', 'notices')]] + [back])
+            rows = [[(label, ('list', key, 0))] for label, key in [('成员列表', 'members'), ('授权列表', 'grants'), ('拉黑列表', 'denies'), ('未授权查询通知', 'notices')]]
+            if group and self.ninja(bot):
+                rows.append([('管理员列表', ('admins', 0)), ('管理员权限', ('admin_switches',))])
+            await self.show(event, group, '授权管理', rows + [back])
+        elif kind in {'admins', 'admin_add', 'admin_role', 'admin_switches', 'admin_switch'}:
+            await self.group_admins(event, group, action)
         elif kind == 'list':
             await self.listing(event, group, action[1], action[2])
         elif kind == 'member':
@@ -418,6 +425,79 @@ class OwnerMenu:
                 self.start(self.update(updater, event))
         else:
             await self.unavailable(event, '卡片功能已下线或参数版本不再支持')
+
+    async def group_admins(self, event, group, action):
+        from plugins.ninja3.group_admin import PERMISSIONS
+        from plugins.ninja3.owner_commands import TargetStateChangedError
+        from plugins.ninja3.service import BusinessError
+
+        bot = event.appid
+        admins = self.require_ninja(bot).group_admin
+        kind = action[0]
+        where = await display_group(bot, group)
+        back = [('返回', ('access',))]
+        if kind == 'admin_role':
+            _, member, granting, version, generation, candidate_fact = action
+            try:
+                await admins.offer_role(
+                    event, group, member, granting, version=version, generation=generation,
+                    candidate_fact=tuple(candidate_fact) if candidate_fact is not None else None,
+                )
+            except TargetStateChangedError:
+                await self.reply(event, '管理员名单已变化，请重新选择成员')
+            except BusinessError as error:
+                await self.reply(event, str(error))
+            return
+        lines = []
+        if kind == 'admin_switch' and not await admins.set_switch(event, group, *action[1:]):
+            lines.append('设置状态已变化，请按本页状态操作')
+        if kind in {'admin_switches', 'admin_switch'}:
+            switches, _ = await admins.settings(event, group)
+            lines += [f'{where} · 管理员权限', '更改立即影响本群所有忍3管理员']
+            buttons = {}
+            for permission, label in PERMISSIONS.items():
+                enabled, version = switches[permission]
+                lines.append(f'{label}：{"开启" if enabled else "关闭"}')
+                buttons[permission] = (('关闭' if enabled else '开启') + label, ('admin_switch', permission, not enabled, version, admins.generation))
+            lines.append('本群紧急模式可尝试修改本群全部符合条件的账号，独立于单账号和批量改密开关。')
+            rows = [[buttons['single'], buttons['batch']], [buttons['sync'], buttons['emergency']], [buttons['member_query']]]
+            await self.show(event, group, '\n'.join(lines), rows + [back])
+            return
+
+        granting = kind == 'admin_add'
+        try:
+            entries, current = await admins.role_list(event, group, granting=granting)
+        except TargetStateChangedError:
+            await self.unavailable(event, '管理员名单已变化，请重新打开')
+            return
+        except BusinessError as error:
+            await self.unavailable(event, str(error))
+            return
+        count = len(entries)
+        page = min(max(0, action[1]), max(0, (count - 1) // 4))
+        rows = [
+            [(('授权 ' if granting else '撤销 ') + await display_member(bot, member),
+              ('admin_role', member, granting, version, admins.generation, fact))]
+            for member, version, fact in entries[page * 4:(page + 1) * 4]
+        ]
+        nav = []
+        if page:
+            nav.append(('上一页', (kind, page - 1)))
+        if (page + 1) * 4 < count:
+            nav.append(('下一页', (kind, page + 1)))
+        if nav:
+            rows.append(nav)
+        if granting:
+            rows.append([('返回', ('admins', 0))])
+        else:
+            rows.extend([[('授权管理员', ('admin_add', 0))], back])
+        title = f'{where} · ' + ('选择授权成员' if granting else '管理员列表')
+        if not entries:
+            title += '\n当前没有可选成员' if granting else '\n本群暂无管理员'
+        if event.group_id:
+            await self.deliver_list(event, group, title, rows, count, send_check=current)
+        else:
+            await self.show(event, group, title, rows, send_check=current)
 
     def require_ninja(self, bot):
         ninja = self.ninja(bot)
@@ -743,11 +823,21 @@ class OwnerMenu:
             await self.unavailable(event, '名单状态已变化，请重新打开')
             return
         title = '\n'.join(lines)
+        card_stamp = (kind, *before)
         if event.group_id:
-            await self.deliver_list(event, group, kind, title, rows, before, len(ids))
+            facts = self.module('group_state')
+
+            def check():
+                state = facts.states.get(bot, {}).get('groups', {}).get(group, {})
+                access = acl.scope_states.get((bot, 'ninja3'), {})
+                return (facts is self.module('group_state') and acl is self.module('access_control') and facts.active and acl.active
+                        and before == (facts.generation, state.get('version', 0), acl.generation, access.get('version'))
+                        and not facts.pending_writes.get(bot) and (bot, 'ninja3') not in acl.scope_pending)
+
+            await self.deliver_list(event, group, title, rows, len(ids), stamp=card_stamp, send_check=check)
         else:
             # stamp carries list kind only for a safe reset to the first page.
-            await self.show(event, group, title, rows, stamp=(kind, *before))
+            await self.show(event, group, title, rows, stamp=card_stamp)
 
     async def address(self, bot, actor):
         if (bot, actor) in self.addresses:
@@ -758,22 +848,16 @@ class OwnerMenu:
             return owner['private_id']
         return None
 
-    async def deliver_list(self, event, group, kind, title, rows, stamp, count):
+    async def deliver_list(self, event, group, title, rows, count, *, send_check, stamp=None):
         from plugins.ninja3.service import Ninja3
         address = await self.address(event.appid, event.raw_user_id)
         sender = self.sender(event.appid)
         result = 'unavailable'
         if address and sender:
-            content, buttons, token, session = await self.card(event.appid, event.raw_user_id, '', group, title, rows, stamp=(kind, *stamp))
-            facts = self.module('group_state')
-            acl = self.module('access_control')
+            content, buttons, token, _ = await self.card(event.appid, event.raw_user_id, '', group, title, rows, stamp=stamp)
+
             def check():
-                state = facts.states.get(event.appid, {}).get('groups', {}).get(group, {})
-                access = acl.scope_states.get((event.appid, 'ninja3'), {})
-                return (self.active and self.is_owner(event) and facts is self.module('group_state')
-                        and acl is self.module('access_control') and facts.active and acl.active
-                        and stamp == (facts.generation, state.get('version', 0), acl.generation, access.get('version'))
-                        and not facts.pending_writes.get(event.appid) and (event.appid, 'ninja3') not in acl.scope_pending)
+                return self.active and self.is_owner(event) and send_check()
             try:
                 if check():
                     result = Ninja3.outcome(await sender.send_to_user(address, content, buttons=buttons, send_check=check))
