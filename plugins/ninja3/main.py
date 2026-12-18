@@ -5,21 +5,23 @@ from pathlib import Path
 from aiohttp import web
 
 from core.application import get_app
+from core.message.sensitive import NINJA3_SYNC_OPERATION
 from core.plugin import context
 from core.plugin.decorators import handler, interceptor, on_load, on_unload
 from core.plugin.web_pages import register_page, register_route, unregister_page, unregister_route
 
-from .service import PREFIX, UNAVAILABLE, Ninja3
+from . import service
+from .password_sync import CALLBACK
 
 __plugin_meta__ = {'name': '忍者必须死3', 'description': '主人维护账号，授权成员在开放群内查询', 'version': '1.0.0'}
 _ctx = context.ctx
 _instance = None
 
 
-@register_route('*', PREFIX + '*', auth=True)
+@register_route('*', service.PREFIX + '*', auth=True)
 async def web_entry(request):
     if _instance is None:
-        return web.json_response({'success': False, 'error': UNAVAILABLE}, status=503)
+        return web.json_response({'success': False, 'error': service.UNAVAILABLE}, status=503)
     response = await _instance.http(request)
     response.headers['Cache-Control'] = 'no-store'
     return response
@@ -33,15 +35,21 @@ async def group_state_available(source):
         _instance.group_admin.bind(source)
 
 
+async def sync_input(event, _sender):
+    if _instance is None:
+        return False
+    return await _instance.password_sync.input(event)
+
+
 @on_load
 async def load():
     global _instance
-    candidate = Ninja3(_ctx.get_data_path('ninja3.db'))
+    candidate = service.Ninja3(_ctx.get_data_path('ninja3.db'))
     try:
         await candidate.initialize()
     except Exception:
         candidate.close()
-        _ctx.log.error(UNAVAILABLE)
+        _ctx.log.error(service.UNAVAILABLE)
         raise
     app = get_app()
     if app and app.hook_manager:
@@ -49,6 +57,7 @@ async def load():
     _instance = candidate
     if app := get_app():
         app.hook_manager.register('group_state_available', group_state_available, owner='ninja3')
+        app.hook_manager.register_sensitive_input_handler(NINJA3_SYNC_OPERATION, sync_input, _token=candidate)
     candidate.rotation.start()
 
 
@@ -56,9 +65,11 @@ async def load():
 async def unload():
     global _instance
     unregister_page('ninja3')
-    unregister_route('*', PREFIX + '*')
+    unregister_route('*', service.PREFIX + '*')
     if app := get_app():
         app.hook_manager.unregister('group_state_available', group_state_available)
+        if _instance is not None:
+            app.hook_manager._unregister_sensitive_handlers(_instance)
     if _instance is not None:
         await _instance.rotation.shutdown()
         await _instance.emergency.shutdown()
@@ -75,34 +86,39 @@ async def unload():
     block=True,
     event_types=['GROUP_AT_MESSAGE_CREATE', 'GROUP_MESSAGE_CREATE', 'C2C_MESSAGE_CREATE'],
 )
-async def owner_entry(event, _match):
+async def owner_entry(event, match):
     if event.event_type == 'GROUP_MESSAGE_CREATE' and not any(
         isinstance(mention, dict) and mention.get('is_you') is True and mention.get('bot') is True for mention in event.mentions
     ):
         return
     if _instance is not None:
-        await _instance.owner_command(event, (event.content or '').strip().split(maxsplit=1)[0])
+        await _instance.owner_command(event, match.group().split(maxsplit=1)[0])
 
 
 @handler(
-    r'^(?:忍3(?:批量(?:改密|确认|任务|取消)|改密|确认|重试|任务|取消|恢复|核验|放弃|紧急模式|退出紧急模式|紧急状态)(?:\s.*)?|忍3(?:本群紧急模式|退出本群紧急模式|本群紧急状态)|账号列表|账号\s+\S.*|忍3)$',
+    r'^(?:忍3(?:批量(?:改密|确认|任务|取消)|改密|确认|重试|任务|取消|恢复|核验|放弃|紧急模式|退出紧急模式|紧急状态)(?:\s.*)?|忍3(?:本群紧急模式|退出本群紧急模式|本群紧急状态)|账号详情(?:\s+\S.*)?|账号列表|账号\s+\S.*|忍3)$',
     name='忍者必须死3',
     priority=20,
     block=True,
     event_types=['GROUP_AT_MESSAGE_CREATE', 'GROUP_MESSAGE_CREATE', 'C2C_MESSAGE_CREATE'],
 )
-async def entry(event, _match):
+async def entry(event, match):
     if _instance is None:
         await event.reply('忍者必须死3 未加载，请联系主人')
         return
-    content = (event.content or '').strip()
+    # The dispatcher can match an alternate spelling, e.g. /账号详情.
+    # Parsing the original again could misroute a management command as a credential query.
+    content = match.group()
     group_action = {'忍3本群紧急模式': 'enter', '忍3退出本群紧急模式': 'exit', '忍3本群紧急状态': 'status'}.get(content)
     if group_action:
         await _instance.group_emergency_action(event, group_action)
     elif content.startswith(('忍3紧急模式', '忍3退出紧急模式', '忍3紧急状态')):
-        await _instance.emergency_command(event)
+        await _instance.emergency_command(event, content.split(maxsplit=1)[0])
     elif content.startswith(('忍3批量', '忍3改密', '忍3确认', '忍3重试', '忍3任务', '忍3取消', '忍3恢复', '忍3核验', '忍3放弃')):
-        await _instance.password_command(event)
+        await _instance.password_command(event, content)
+    elif content.split(maxsplit=1)[0] == '账号详情':
+        parts = content.split(maxsplit=1)
+        await _instance.account_details.open(event, alias=parts[1] if len(parts) > 1 else None)
     elif content == '账号列表':
         await _instance.query(event)
     elif content == '忍3':
@@ -111,9 +127,51 @@ async def entry(event, _match):
         await _instance.query(event, content.split(maxsplit=1)[1].strip())
 
 
+@handler(
+    r'^(?:忍3同步密码(?:\s+\S.*)?|忍3同步操作 [0-9a-f]{32} (?:ok|no|[1-9][0-9]*))$',
+    name='忍3同步密码',
+    priority=20,
+    block=True,
+    event_types=['GROUP_AT_MESSAGE_CREATE', 'GROUP_MESSAGE_CREATE', 'C2C_MESSAGE_CREATE'],
+)
+async def sync_entry(event, match):
+    if _instance is None:
+        return
+    if event.is_group and not (event.event_type == 'GROUP_AT_MESSAGE_CREATE' or event.is_at_self):
+        return
+    command = match.group().split(maxsplit=1)
+    if command[0] == '忍3同步密码':
+        await _instance.password_sync.open(event, name=command[1] if len(command) == 2 else None)
+    else:
+        match = CALLBACK.fullmatch('n3:sync:' + command[1].replace(' ', ':', 1))
+        if match:
+            await _instance.password_sync.action(event, *match.groups())
+
+
 @interceptor(priority=200)
 async def menu_route(event):
     return await _instance.route(event) if _instance is not None else False
+
+
+@interceptor(fallback=True)
+async def alias_route(event):
+    if (
+        _instance is None
+        or event.event_type not in {'GROUP_AT_MESSAGE_CREATE', 'GROUP_MESSAGE_CREATE'}
+        or not event.group_id
+        or not event.is_at_self
+        or event.is_at_other_bot
+        or event.is_at_other_user
+        or event.is_at_all
+        or len(event.mentions) != 1
+        or not any(isinstance(mention, dict) and mention.get('bot') is True for mention in event.mentions)
+        or not _instance.plugin_available(event.appid)
+    ):
+        return False
+    name = (event.content or '').strip()
+    if not name or service.ALIAS_RESERVED.match(name):
+        return False
+    return await _instance.query(event, name, alias=True)
 
 
 @handler(r'^n3:', name='忍3菜单回调', event_types=['INTERACTION_CREATE'], priority=30, block=True)

@@ -66,8 +66,8 @@ def on_unload(func):
     return func
 
 
-def interceptor(priority=100):
-    """消息拦截器: 返回 True 则阻止后续处理"""
+def interceptor(priority=100, *, fallback=False):
+    """返回 True 时结束分发，fallback 在普通处理器未命中后运行。"""
 
     def decorator(func):
         _pending_interceptors.append(
@@ -75,6 +75,7 @@ def interceptor(priority=100):
                 'func': func,
                 'is_coro': asyncio.iscoroutinefunction(func),
                 'priority': priority,
+                'fallback': fallback,
             }
         )
         return func

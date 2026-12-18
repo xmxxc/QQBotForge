@@ -112,6 +112,7 @@ class ModuleContext(BaseContext):
 
     def _close_subscriptions(self):
         self._subscriptions_closed = True
+        self._hooks._unregister_sensitive_handlers(self)
         for subscription in self._recovery_subscriptions:
             subscription._close('unloaded')
         self._recovery_subscriptions.clear()
@@ -123,6 +124,12 @@ class ModuleContext(BaseContext):
         self._connection_subscriptions.clear()
 
     # ---------- Hook ----------
+
+    def register_sensitive_input_handler(self, operation, callback):
+        """绑定一个敏感输入处理器；模块卸载时解绑，配置中的匹配规则继续生效。"""
+        if self._subscriptions_closed:
+            raise RuntimeError('module context is unloaded')
+        self._hooks.register_sensitive_input_handler(operation, callback, _token=self)
 
     def hook(self, hook_name, *, priority=100):
         """装饰器注册 hook: @ctx.hook('before_send')"""

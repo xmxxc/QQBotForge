@@ -1027,7 +1027,7 @@ async def test_sync_game_password_from_the_account_list(changing, monkeypatch):
             await expect(form).to_be_hidden()
             release.set()
             feedback = page.locator('#sync-password-status')
-            await expect(feedback).to_contain_text('已同步密码')
+            await expect(feedback).to_contain_text('已更新机器人保存的密码，未验证游戏密码')
             await expect(feedback).to_contain_text('bot-a')
             await expect(feedback).to_contain_text('账号A')
             await expect(feedback).not_to_contain_text('fixture-password')

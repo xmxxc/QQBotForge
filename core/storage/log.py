@@ -3,6 +3,7 @@
 
 import asyncio
 import os
+from collections import Counter
 from datetime import datetime, timedelta
 from itertools import groupby
 from queue import Full
@@ -54,6 +55,10 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
         self._data_pending = []
         self._message_stats_loop = None
         self._message_stats_jobs = {}
+        self._sensitive_refs: set[str] = set()
+        self._pending_sensitive_refs: set[str] = set()
+        self._pending_sensitive_sends: dict[str, int] = {}
+        self._pending_sensitive_targets: dict[str, Counter[tuple[str, str]]] = {}
 
     async def start(self):
         """启动日志服务"""
@@ -62,11 +67,75 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
             LogService._global_callbacks_registered = True
             on_error(LogService._global_error_dispatch)
         await self._run_io(self._ensure_today_message_schema)
+        self._sensitive_refs.update(await self._run_io(self._load_sensitive_references))
         # 昨日库结构/索引后台预热, 避免首次统计查询时现场建索引
         spawn(self._run_io(self._warm_yesterday_message_schema))
         await self._start_tasks()
         for day in (datetime.now(), datetime.now() - timedelta(days=1)):
             self._start_message_stats_backfill(day.strftime('%Y-%m-%d'))
+
+    def _load_sensitive_references(self):
+        with self._locked_conn(self._resolve_db_path('data'), 'data') as conn:
+            return {row[0] for row in conn.execute('SELECT ref FROM sensitive_message_refs')}
+
+    def remember_sensitive_references(self, *refs):
+        """接收时即保护引用；SQLite 随日志后台批量刷写。"""
+        new_refs = {ref for ref in refs if isinstance(ref, str) and ref} - self._sensitive_refs
+        self._sensitive_refs.update(new_refs)
+        self._pending_sensitive_refs.update(new_refs)
+
+    def has_sensitive_reference(self, refs):
+        return not self._sensitive_refs.isdisjoint(refs)
+
+    def remember_sensitive_send(self, content, target=()):
+        """发送前登记在途敏感正文；每次发送独立计数，确认前的回显/引用同样受保护。"""
+        if not isinstance(content, str) or not content:
+            return
+        self._pending_sensitive_sends[content] = self._pending_sensitive_sends.get(content, 0) + 1
+        if target:
+            self._pending_sensitive_targets.setdefault(content, Counter())[tuple(target)] += 1
+
+    def forget_sensitive_send(self, content, target=()):
+        count = self._pending_sensitive_sends.get(content, 0)
+        if count <= 1:
+            self._pending_sensitive_sends.pop(content, None)
+            self._pending_sensitive_targets.pop(content, None)
+        else:
+            self._pending_sensitive_sends[content] = count - 1
+            targets = self._pending_sensitive_targets.get(content)
+            target_key = tuple(target)
+            if targets is not None and target_key in targets:
+                targets[target_key] -= 1
+                if targets[target_key] == 0:
+                    del targets[target_key]
+                if not targets:
+                    self._pending_sensitive_targets.pop(content, None)
+
+    def has_pending_sensitive_send(self, content):
+        return bool(content) and content in self._pending_sensitive_sends
+
+    def has_pending_sensitive_echo(self, content, target):
+        """在途敏感发送的可信回显：正文命中且目标会话匹配。"""
+        if not bool(content) or content not in self._pending_sensitive_sends:
+            return False
+        return tuple(target) in self._pending_sensitive_targets.get(content, ())
+
+    async def _flush_sensitive_references(self):
+        ids = self._pending_sensitive_refs.copy()
+        if not ids:
+            return True
+        path = self._resolve_db_path('data')
+        try:
+            await self._run_write(path, self._write_sensitive_references, path, ids, draining=True)
+        except Exception:
+            log.warning(f'[{self._appid}] 敏感消息引用标识写入失败，保留待重试')
+            return False
+        self._pending_sensitive_refs.difference_update(ids)
+        return True
+
+    def _write_sensitive_references(self, path, refs):
+        with self._transaction(path, 'data') as conn:
+            conn.executemany('INSERT OR IGNORE INTO sensitive_message_refs VALUES (?)', ((ref,) for ref in refs))
 
     def message_statistics(self, date=None, *, before=None):
         """线程中读取汇总；旧库补算交给后台，HTTP 请求不等待扫库。"""
@@ -199,10 +268,10 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
         return None
 
     async def _flush_all(self):
-        return all(await asyncio.gather(super()._flush_all(), self._flush_data_queue()))
+        return all(await asyncio.gather(super()._flush_all(), self._flush_data_queue(), self._flush_type('_sensitive_refs')))
 
     def _has_backlog(self):
-        return super()._has_backlog() or bool(self._data_pending) or not self._data_write_queue.empty()
+        return super()._has_backlog() or bool(self._data_pending or self._pending_sensitive_refs) or not self._data_write_queue.empty()
 
     def db_queue(self, sql, params=()):
         """非阻塞入队；返回是否接受。需提交确认/原子事务时用 db_execute / db_execute_ops。"""
@@ -220,6 +289,8 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
         return await self._flush_type('_data')
 
     async def _flush_type_inner(self, log_type):
+        if log_type == '_sensitive_refs':
+            return await self._flush_sensitive_references()
         if log_type != '_data':
             return await super()._flush_type_inner(log_type)
         ops = self._data_pending

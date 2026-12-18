@@ -40,6 +40,7 @@ PUBLIC_FIELDS = (
     'error',
     'notification',
     'created_at',
+    'committed_at',
     'cancel_requested',
     'verification',
     'verification_attempts',
@@ -172,6 +173,8 @@ class PasswordTasks:
         result = {key: task.get(key, 'not_attempted' if key == 'verification' else 0 if key == 'verification_attempts' else '') for key in PUBLIC_FIELDS}
         if 'trigger' in task:
             result['trigger'] = task['trigger']
+        if task.get('admin_group'):
+            result.update(admin_group=task['admin_group'], actor=task['actor'])
         return result
 
     @staticmethod
@@ -284,7 +287,7 @@ class PasswordTasks:
             actor = task['actor']
             if actor == 'backend':
                 view['retry_via'] = 'web'
-            elif actor.startswith('qq:'):
+            elif actor.startswith('qq:') and not task.get('account_scope'):
                 view['retry_via'] = 'qq'
         return view
 
@@ -330,7 +333,9 @@ class PasswordTasks:
             return 'key_unavailable'
         return 'available'
 
-    async def select(self, bot: str, account: str, actor: str, *, guard: Callable[[sqlite3.Connection], None] | None = None) -> Record:
+    async def select(
+        self, bot: str, account: str, actor: str, *, guard: Callable[[sqlite3.Connection], None] | None = None, admin_group: str | None = None
+    ) -> Record:
         if not account or self.closed:
             raise TaskError('请明确选择一个账号')
 
@@ -349,12 +354,14 @@ class PasswordTasks:
             row = conn.execute(
                 'SELECT payload FROM ninja3_password_tasks WHERE bot=? AND account=? AND active=0 '
                 "AND json_extract(payload,'$.state')='selected' AND json_extract(payload,'$.actor')=? "
-                "AND json_extract(payload,'$.account_digest')=? ORDER BY rowid DESC LIMIT 1",
-                (bot, account, actor, digest),
+                "AND json_extract(payload,'$.account_digest')=? AND json_extract(payload,'$.admin_group') IS ? ORDER BY rowid DESC LIMIT 1",
+                (bot, account, actor, digest, admin_group),
             ).fetchone()
             if row:
                 return {**self.public(json.loads(row[0])), 'account_name': name}
             task = self._selection(account, actor, digest)
+            if admin_group is not None:
+                task['admin_group'] = admin_group
             self._save(conn, bot, task)
             return {**self.public(task), 'account_name': name}
 
@@ -403,6 +410,8 @@ class PasswordTasks:
         guard: Callable[[sqlite3.Connection], None] | None = None,
         on_claim: Callable[[sqlite3.Connection, Record], None] | None = None,
         start_guard: Callable[[sqlite3.Connection, bool], bool] | None = None,
+        admin_group: str | None = None,
+        guard_account_scope: bool = False,
     ) -> Record:
         """Default: an independent random password. ``new_password`` is an owner-specified value
         (callers must only pass it from a trusted entry); ``expect_digest`` pins the account version;
@@ -414,8 +423,10 @@ class PasswordTasks:
 
         def claim(conn: sqlite3.Connection) -> tuple[Record, bool]:
             task = self._read(conn, bot, key)
-            if task['actor'] != actor:
+            if task['actor'] != actor or task.get('admin_group') != admin_group:
                 raise TaskError('请由选择账号的主人确认')
+            if admin_group and (guard is None or start_guard is None or new_password is not None):
+                raise GuardRefusedError('本群改密缺少当前授权')
             if task['state'] != 'selected':
                 return task, False
             if guard is not None:
@@ -431,8 +442,8 @@ class PasswordTasks:
                 raise AccountChangedError('账号在选择后变化，请重新选择并确认')
             # Atomic claim + encrypted intent + durable pause. No network before commit.
             self._prepare(bot, task, json.loads(account_row), new_password)
-            if start_guard is not None:
-                task['emergency_scope'] = True
+            if start_guard is not None and admin_group is None:
+                task['account_scope' if guard_account_scope else 'emergency_scope'] = True
             self._save(conn, bot, task)
             if on_claim is not None:
                 on_claim(conn, task)
@@ -566,9 +577,16 @@ class PasswordTasks:
 
     def _start_allowed(self, conn: sqlite3.Connection, bot: str, task: Record, *, submitting: bool = False) -> bool:
         guard = self._start_guards.get((bot, task['id']))
-        if not task.get('emergency_scope') or (guard is not None and guard(conn, submitting)):
+        if not (task.get('emergency_scope') or task.get('admin_group') or task.get('account_scope')):
             return True
-        task.update(state='released', active=False, error='emergency_scope_changed')
+        if guard is not None and guard(conn, submitting):
+            return True
+        reason = 'emergency_scope_changed'
+        if task.get('admin_group'):
+            reason = 'admin_scope_changed'
+        elif task.get('account_scope'):
+            reason = 'account_scope_changed'
+        task.update(state='released', active=False, error=reason)
         self._save(conn, bot, task)
         return False
 
@@ -586,7 +604,7 @@ class PasswordTasks:
 
         task = await self.store.atomic(claim)
         if task is None:
-            raise SupersededError('紧急改密确认范围已变化')
+            raise SupersededError('改密确认范围已变化')
         return dict(task)
 
     async def _before_submit(self, bot: str, key: str, runner: str) -> None:
@@ -602,7 +620,7 @@ class PasswordTasks:
             return True
 
         if not await self.store.atomic(mark):
-            raise SupersededError('紧急改密确认范围已变化')
+            raise SupersededError('改密确认范围已变化')
 
     async def _run(self, bot: str, key: str) -> None:
         runner = uuid4().hex
@@ -869,12 +887,13 @@ class PasswordTasks:
                 raise TaskError('账号凭据变化，等待本地恢复')
             # Keep enablement/scope and future emergency/pause flags untouched.
             account['password'] = intent['new_password']
+            account['password_version'] = uuid4().hex
             self.store._clear_rotation_window(conn, bot, task['account'])
             conn.execute(
                 'UPDATE extension_records SET payload=? WHERE bot=? AND collection=? AND id=?',
                 (json.dumps(account, ensure_ascii=False), bot, 'accounts', task['account']),
             )
-            task.update(state='completed', local='committed', active=False, error='')
+            task.update(state='completed', local='committed', active=False, error='', committed_at=self.clock())
             self._save(conn, bot, task)
 
         await self.store.atomic(commit)
@@ -926,7 +945,7 @@ class PasswordTasks:
 
         def claim(conn: sqlite3.Connection) -> Record:
             task = self._settled(conn, bot, key)
-            if task['actor'] != actor or task.get('emergency_scope'):
+            if task['actor'] != actor or task.get('emergency_scope') or task.get('admin_group') or task.get('account_scope'):
                 raise TaskError('请由选择账号的主人重试')
             # A new attempt: the previous not_submitted/rejected result described an unchanged remote.
             # Clearing the executor token supersedes any late worker of the previous attempt.

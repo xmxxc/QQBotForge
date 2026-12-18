@@ -60,6 +60,17 @@ async def toggle(h, permission, enabled):
         assert await service.set_switch(owner(), GROUP, permission, enabled, switches[permission][1], service.generation)
 
 
+async def test_slash_grants_keep_native_mentions_and_confirmation(configured):
+    h = configured
+    assert '确认授权管理员' in str(await h.say('/授权管理员', user=OWNER, mentions=[FIRST]))
+    assert '已完成授权管理员' in str(await click(h, button(h, '确认')))
+    await toggle(h, 'member_query', True)
+    assert '仅主人可用' in str(await h.say('/授权管理员', user=FIRST, mentions=[SECOND]))
+    assert '请发送' in str(await h.say('/授权 额外文字', user=FIRST, mentions=[MEMBER]))
+    assert '群内公开可见' in str(await h.say('/授权', user=FIRST, mentions=[MEMBER]))
+    assert '已授权' in str(await h.say('/授权', user=OWNER, mentions=[SECOND]))
+
+
 async def test_admin_role_lifecycle_query_independence_and_replay(configured):
     from plugins.ninja3.owner_commands import TargetStateChangedError
 
@@ -188,7 +199,7 @@ async def test_delegated_noops_survive_access_reload_in_owner_snapshot(configure
     assert empty['grants'] == empty['revocations'] == []
     await confirm('授权', FIRST, '已授权查密')
     original = await owner_snapshot()
-    source, = original['grants']
+    (source,) = original['grants']
     assert source['granted_by'] == FIRST
     decision = await h.access.evaluate(BOT, 'ninja3', 'query', GROUP, MEMBER, h.primary['id'])
     assert decision['allowed']
@@ -215,13 +226,18 @@ async def test_revoke_receipt_distinguishes_group_invoke_from_ninja3_query(confi
     h = configured
     await role(h)
     await toggle(h, 'member_query', True)
-    status, body = await acl_request(h, {
-        'operation': 'policy', 'function': 'query', 'policy': {'kind': 'group', 'groups': [GROUP]},
-    })
+    status, body = await acl_request(
+        h,
+        {
+            'operation': 'policy',
+            'function': 'query',
+            'policy': {'kind': 'group', 'groups': [GROUP]},
+        },
+    )
     assert status == 200, body
     assert (await h.access.evaluate(BOT, 'ninja3', 'query', GROUP, MEMBER, action='invoke'))['reason'] == 'group_member'
     assert '确认撤销查密' in str(await h.say('撤销', user=FIRST, mentions=[MEMBER]))
-    receipt, = await click(h, button(h, '确认'), user=FIRST)
+    (receipt,) = await click(h, button(h, '确认'), user=FIRST)
     assert '没有可撤销的本群查密来源' in receipt
     assert '仍保留调用资格，但本群当前无可查账号' in receipt
     assert await h.say('账号 账号A', user=MEMBER) == ['你暂无查询权限，已记录给主人']
@@ -243,15 +259,21 @@ async def test_revoke_receipt_checks_account_view_after_invoke(configured, monke
         async with original_write(*args, **kwargs) as commit:
             yield commit
         # Schedule a real owner write after the revocation lock releases and before the receipt.
-        status, body = await acl_request(h, {
-            'operation': 'grant', 'function': 'query', 'group': GROUP, 'member': MEMBER,
-            'resources': [surviving_resource],
-        })
+        status, body = await acl_request(
+            h,
+            {
+                'operation': 'grant',
+                'function': 'query',
+                'group': GROUP,
+                'member': MEMBER,
+                'resources': [surviving_resource],
+            },
+        )
         assert status == 200, body
 
     monkeypatch.setattr(h.access, 'member_access_write', write_with_independent_owner_grant)
     assert '确认撤销查密' in str(await h.say('撤销', user=FIRST, mentions=[MEMBER]))
-    receipt, = await click(h, button(h, '确认'), user=FIRST)
+    (receipt,) = await click(h, button(h, '确认'), user=FIRST)
     assert '已撤销本群查密来源' in receipt
     assert (await h.access.evaluate(BOT, 'ninja3', 'query', GROUP, MEMBER, action='invoke'))['allowed']
     assert ('其他规则仍允许查询' in receipt) == can_view
@@ -290,7 +312,7 @@ async def test_pending_member_action_rejects_new_role_and_recovery(configured):
 
 
 @pytest.mark.parametrize('denial', ['acl', 'framework'])
-async def test_revoke_closed_denied_member_leaves_deny_and_other_group(configured, denial):
+async def test_revoke_denied_member_leaves_deny_and_other_group(configured, denial):
     from core.plugin._blacklist import get_blacklist_map, set_blacklist_map
 
     h = configured
@@ -307,7 +329,6 @@ async def test_revoke_closed_denied_member_leaves_deny_and_other_group(configure
     if denial == 'framework':
         set_blacklist_map(BOT, 'user', {**blacklist, MEMBER: 'synthetic denial'})
     try:
-        assert (await h.ninja_api('POST', 'groups', {'group': GROUP, 'enabled': False}))[0] == 200
         assert '确认授权' not in str(await h.say('授权', user=FIRST, mentions=[MEMBER]))
         assert '确认撤销查密' in str(await h.say('撤销', user=FIRST, mentions=[MEMBER]))
         assert '已撤销本群查密来源' in str(await click(h, button(h, '确认'), user=FIRST))
@@ -321,7 +342,6 @@ async def test_revoke_closed_denied_member_leaves_deny_and_other_group(configure
         set_blacklist_map(BOT, 'user', blacklist)
     if denial == 'acl':
         await h.access.manage_access(BOT, 'ninja3', 'allow', function='query', group=GROUP, member=MEMBER)
-    assert (await h.ninja_api('POST', 'groups', {'group': GROUP, 'enabled': True}))[0] == 200
     assert not (await h.access.evaluate(BOT, 'ninja3', 'query', GROUP, MEMBER, action='invoke'))['allowed']
     assert (await h.access.evaluate(BOT, 'ninja3', 'query', 'group-b', MEMBER, action='invoke'))['allowed']
 
@@ -355,7 +375,7 @@ async def test_final_checks_run_after_acl_write_lock(configured, monkeypatch, ch
         try:
             await asyncio.wait_for(started.wait(), timeout=3)
             if change == 'emergency':
-                monkeypatch.setattr(h.ninja().emergency, 'current', lambda bot: False)
+                monkeypatch.setattr(h.ninja().emergency, 'current', lambda bot, group=None: False)
         except BaseException:
             confirmation.cancel()
             await asyncio.gather(confirmation, return_exceptions=True)
@@ -385,7 +405,7 @@ async def test_admin_revokes_automatic_source_without_confirming_membership(conf
     assert '已撤销本群查密来源' in str(await click(h, button(h, '确认'), user=FIRST))
     assert SECRET not in str(await h.say('账号 账号A', user=newcomer))
     snapshot = await h.access.access_snapshot(BOT, 'ninja3')
-    source, = snapshot['revocations']
+    (source,) = snapshot['revocations']
     assert (source['basis'], source['revoked_by']) == ('native_join', FIRST)
     assert not (await h.state.fact(BOT, GROUP, newcomer))['usable']
 
@@ -503,7 +523,9 @@ async def test_account_plan_cannot_revive_after_same_cycle_fact_refresh(configur
         await service.revalidate_plan(old, **args)
 
 
-async def test_admin_emergency_dispatch_and_confirmed_exit_after_group_closes(configured):
+@pytest.mark.parametrize('exit_actor', [FIRST, OWNER])
+@pytest.mark.parametrize('close_group', [False, True])
+async def test_admin_emergency_dispatch_and_confirmed_exit_after_group_loses_scope(configured, exit_actor, close_group):
     h = configured
     p = h.ninja()
     await role(h)
@@ -524,14 +546,17 @@ async def test_admin_emergency_dispatch_and_confirmed_exit_after_group_closes(co
     assert '已开启' in str(await h.say('忍3本群紧急状态', user=FIRST))
     assert await click(h, start, user=FIRST) == ['已失效']
 
-    assert (await h.ninja_api('POST', 'groups', {'group': GROUP, 'enabled': False}))[0] == 200
-    await h.say('忍3退出本群紧急模式', user=FIRST)
-    assert '已取消' in str(await click(h, button(h, '取消'), user=FIRST))
+    if close_group:
+        assert (await h.ninja_api('POST', 'groups', {'group': GROUP, 'enabled': False}))[0] == 200
+    else:
+        assert (await h.ninja_api('PATCH', f'accounts/{h.primary["id"]}', {'open_groups': []}))[0] == 200
+    await h.say('忍3退出本群紧急模式', user=exit_actor)
+    assert '已取消' in str(await click(h, button(h, '取消'), user=exit_actor))
     assert not p.emergency.current(BOT, GROUP)
-    await h.say('忍3退出本群紧急模式', user=FIRST)
-    assert '已退出' in str(await click(h, button(h, '确认退出'), user=FIRST))
+    await h.say('忍3退出本群紧急模式', user=exit_actor)
+    assert '已退出' in str(await click(h, button(h, '确认退出'), user=exit_actor))
     assert p.emergency.current(BOT, GROUP)
-    assert not (await p.store.get(BOT, 'groups', GROUP))['enabled']
+    assert (await p.store.get(BOT, 'groups', GROUP))['enabled'] is (not close_group)
 
 
 async def test_admin_emergency_revocation_stops_pending_submit_and_allows_takeover(configured, tmp_path):
@@ -583,7 +608,7 @@ async def test_admin_emergency_cards_do_not_revive(configured, change):
     p = h.ninja()
     await role(h)
     await h.say('菜单', user=FIRST)
-    menu = button(h, '紧急模式')
+    menu = button(h, '开启本群紧急模式')
     await h.say('忍3本群紧急模式', user=FIRST)
     old = button(h, '确认开启')
 
@@ -603,11 +628,11 @@ async def test_admin_emergency_cards_do_not_revive(configured, change):
     assert (await admins(h).identity(BOT, GROUP, FIRST))['emergency']
     assert await click(h, old, user=FIRST) == ['已失效']
     count = len(h.sender.keyboards)
-    assert await click(h, menu, user=FIRST) == ['菜单已失效，请重新发送：菜单']
+    assert await click(h, menu, user=FIRST) == ['本群管理权限或状态已变化，请重新打开管理员菜单']
     assert len(h.sender.keyboards) == count
     assert p.emergency.current(BOT, GROUP)
     await h.say('菜单', user=FIRST)
-    assert '将暂停本群成员查询' in str(await click(h, button(h, '紧急模式'), user=FIRST))
+    assert '将暂停本群成员查询' in str(await click(h, button(h, '开启本群紧急模式'), user=FIRST))
     assert '已开启' in str(await click(h, button(h, '确认开启'), user=FIRST))
     await asyncio.gather(*p.emergency.runners.values())
     assert not p.emergency.current(BOT, GROUP)
@@ -659,7 +684,7 @@ async def test_owner_switch_page_and_list_revoke(menu, channel, monkeypatch):
         await h.say('主人菜单', user=OWNER)
     else:
         await private_group(h)
-    await click(h, button(h, '授权'), group=channel)
+    await click(h, button(h, '授权管理'), group=channel)
     await click(h, button(h, '管理员权限'), group=channel)
     assert [len(row) for row in h.sender.keyboards[-1]] == [2, 2, 1, 1]
     close = button(h, '关闭单账号改密')
@@ -699,7 +724,7 @@ async def test_owner_candidate_cards_stay_private_and_require_fresh_facts(menu, 
 
     monkeypatch.setattr(h.sender, 'send_to_user', send)
     await h.say('主人菜单', user=OWNER)
-    await click(h, button(h, '授权'))
+    await click(h, button(h, '授权管理'))
     show_list = button(h, '管理员列表')
     before = len(h.sender.keyboards)
     assert await click(h, show_list) == ['共 0 人；私聊不可用，请私聊打开主人菜单']
@@ -723,6 +748,199 @@ async def test_owner_candidate_cards_stay_private_and_require_fresh_facts(menu, 
     before = len(h.sender.keyboards)
     assert await click(h, show_list) == ['共 1 人；私聊不可用，请私聊打开主人菜单']
     assert len(h.sender.keyboards) == before
+
+
+async def test_dedicated_admin_menu_matches_every_switch_combination(configured):
+    from plugins.ninja3.group_admin import PERMISSIONS
+
+    h = configured
+    await h.setup(group='group-b', name='乙群别名')
+    assert '管理员菜单' not in str(await h.say('', user=FIRST))
+    await role(h)
+    for command in ('', '管理员菜单', '菜单', '忍3'):
+        assert '忍3 · 管理员菜单' in (await h.say(command, user=FIRST))[0]
+    assert '管理员菜单' not in str(await h.say('', user=FIRST, group='group-b'))
+    assert '管理员菜单' not in str(await h.say('', user=FIRST, at_bot=False))
+    labels = PERMISSIONS | {'emergency': '开启本群紧急模式'}
+    for flags in product((False, True), repeat=len(PERMISSIONS)):
+        rows = []
+        for permission, enabled in zip(PERMISSIONS, flags, strict=True):
+            await toggle(h, permission, enabled)
+        for permissions in (('single', 'batch'), ('sync', 'member_query'), ('emergency',)):
+            row = [labels[key] for key in permissions if flags[list(PERMISSIONS).index(key)]]
+            if row:
+                rows.append(row)
+        reply = (await h.say('', user=FIRST))[0]
+        assert '忍3 · 管理员菜单' in reply
+        if rows:
+            assert [[b['text'] for b in row] for row in h.sender.keyboards[-1]] == rows
+        else:
+            assert '本群暂未开放管理功能' in reply
+
+
+@pytest.mark.parametrize('event_type', ['GROUP_AT_MESSAGE_CREATE', 'GROUP_MESSAGE_CREATE'])
+async def test_real_mentions_prioritize_owner_shortcut(menu, event_type):
+    from test_ninja3 import grant
+
+    await menu.setup()
+    for command, title in (
+        ('', '忍者必须死3 菜单'), ('菜单', '忍者必须死3 菜单'),
+        ('忍3', '忍3管理'), ('管理员菜单', '未知群（…up-a） · 群设置'), ('主人菜单', '主人菜单'),
+    ):
+        first, = await menu.say(command, user=OWNER, event_type=event_type)
+        assert first.startswith(title)
+        if command == '菜单':
+            labels = {b['text'] for row in menu.sender.keyboards[-1] for b in row}
+            assert '开启本群紧急模式' in labels
+            assert '紧急模式' not in labels
+    await menu.state.confirm_member(BOT, GROUP, FIRST, evidence='synthetic admin', member_role='admin')
+    await menu.state.refresh(BOT, GROUP)
+    assert not await menu.say('忍3', user=FIRST, event_type=event_type)
+    await grant(menu, FIRST)
+    for command in ('', '菜单', '忍3'):
+        first, = await menu.say(command, user=FIRST, event_type=event_type)
+        assert first.startswith('忍者必须死3 菜单')
+        assert [[b['text'] for b in row] for row in menu.sender.keyboards[-1]] == [['账号列表']]
+    assert not await menu.say('管理员菜单', user=FIRST, event_type=event_type)
+    await role(menu)
+    for command in ('', '菜单', '忍3', '管理员菜单'):
+        first, = await menu.say(command, user=FIRST, event_type=event_type)
+        assert first.startswith('忍3 · 管理员菜单')
+
+
+@pytest.mark.parametrize('event_type', ['GROUP_AT_MESSAGE_CREATE', 'GROUP_MESSAGE_CREATE'])
+async def test_fixed_shortcuts_win_for_admin_with_query_permission(configured, event_type):
+    from test_ninja3 import grant
+
+    h = configured
+    await role(h)
+    await grant(h, FIRST)
+    await h.setup(name='账号详情 账号A')
+    await h.setup(name='改密 账号A')
+    await h.setup(name='同步密码 账号A')
+    for command in ('账号详情 账号A', '改密 账号A', '同步密码 账号A'):
+        answer = await h.say(command, user=FIRST, event_type=event_type)
+        assert SECRET not in str(answer)
+        assert (await h.say('账号 ' + command, user=FIRST, event_type=event_type))[-1] == SECRET
+    await toggle(h, 'single', False)
+    assert '未开放该管理权限' in str(await h.say('改密 账号A', user=FIRST, event_type=event_type))
+
+
+@pytest.mark.parametrize('command', ['授权', '授权查密'])
+async def test_admin_member_action_from_full_group_message(configured, command):
+    h = configured
+    await role(h)
+    await toggle(h, 'member_query', True)
+    await h.say('', user=FIRST)
+    await click(h, button(h, '成员查密授权'), user=FIRST)
+    assert '目标成员' in str(await click(h, button(h, '授权查密'), user=FIRST))
+    reply = await h.say(command, user=FIRST, mentions=[MEMBER], event_type='GROUP_MESSAGE_CREATE')
+    assert '确认授权查密' in str(reply)
+    answer = await click(h, button(h, '确认'), user=FIRST)
+    assert '已授权' in str(answer)
+    if command == '授权查密':
+        assert '忍3 · 管理员菜单' in str(answer)
+
+
+async def test_admin_single_final_gate_and_batch_fixed_scope(configured, tmp_path):
+    from plugins.ninja3.password_protocol import ChangeResult, ErrorCode, RemoteStatus, Stage
+
+    h = configured
+    p = h.ninja()
+    await role(h)
+    await role(h, SECOND)
+    local = await h.setup(name='账号B')
+    await h.setup(group='group-b', name='乙群别名')
+    key = tmp_path / 'admin-intents.key'
+    key.write_bytes(Fernet.generate_key())
+    key.chmod(0o600)
+    p.password_tasks.cipher = type(p.password_tasks.cipher)(str(key))
+    ready, release = asyncio.Event(), asyncio.Event()
+    submissions = []
+
+    async def change(values, *, before_submit):
+        ready.set()
+        await release.wait()
+        await before_submit()
+        submissions.append(values.phone)
+        return ChangeResult(Stage.SUBMIT, RemoteStatus.REPORTED_SUCCESS, ErrorCode.NONE)
+
+    p.password_tasks.protocol = change
+    await h.say('', user=FIRST)
+    single = button(h, '单账号改密')
+    assert '失效' in str(await click(h, single, user=SECOND))
+    assert '乙群别名' not in str(await click(h, single, user=FIRST))
+    await click(h, button(h, '账号A'), user=FIRST)
+    confirm = button(h, '确认')
+    assert '失效' in str(await click(h, confirm, user=SECOND))
+    assert not submissions
+    response = await click(h, confirm, user=FIRST)
+    assert '正在改密' in str(response)
+    assert SECRET not in str(response)
+    try:
+        await asyncio.wait_for(ready.wait(), timeout=5)
+        await toggle(h, 'single', False)
+    finally:
+        release.set()
+        await asyncio.gather(*p.password_tasks.workers.values())
+    assert not submissions
+    assert '失效' in str(await click(h, confirm, user=FIRST))
+
+    await h.say('', user=FIRST)
+    await click(h, button(h, '批量改密'), user=FIRST)
+    response = await click(h, button(h, '本群全部'), user=FIRST)
+    assert all(name in str(response) for name in ('账号A', '账号B'))
+    assert '乙群别名' not in str(response)
+    await click(h, button(h, '确认'), user=FIRST)
+    await asyncio.gather(*p.password_batches.runners.values())
+    batches = await p.password_batches.list(BOT)
+    assert len(submissions) == 2
+    assert len(batches) == 1
+    assert {item['account'] for item in batches[0]['items']} == {h.primary['id'], local['id']}
+
+
+@pytest.mark.parametrize('close_group', [False, True])
+async def test_legacy_admin_writes_stop_when_group_loses_scope(configured, close_group):
+    h = configured
+    await role(h)
+    await toggle(h, 'member_query', True)
+    await h.say('', user=FIRST)
+    await click(h, button(h, '成员查密授权'), user=FIRST)
+    submenu = button(h, '撤销查密')
+    await h.say('授权', user=OWNER, mentions=[MEMBER])
+    assert '确认撤销查密' in str(await h.say('撤销', user=FIRST, mentions=[MEMBER]))
+    revoke = button(h, '确认')
+    assert '将暂停本群成员查询' in str(await h.say('忍3本群紧急模式', user=FIRST))
+    start = button(h, '确认开启')
+    if close_group:
+        assert (await h.ninja_api('POST', 'groups', {'group': GROUP, 'enabled': False}))[0] == 200
+    else:
+        assert (await h.ninja_api('PATCH', f'accounts/{h.primary["id"]}', {'open_groups': []}))[0] == 200
+
+    assert '目标成员' not in str(await click(h, submenu, user=FIRST))
+    assert '已撤销' not in str(await click(h, revoke, user=FIRST))
+    assert '已开启' not in str(await click(h, start, user=FIRST))
+    assert '确认撤销' not in str(await h.say('撤销', user=FIRST, mentions=[MEMBER]))
+    assert '确认授权' not in str(await h.say('授权', user=FIRST, mentions=[MEMBER]))
+    assert '将暂停本群成员查询' not in str(await h.say('忍3本群紧急模式', user=FIRST))
+    assert (await h.ninja().emergency.status(BOT, group=GROUP))['state'] == 'inactive'
+    assert len((await h.access.access_snapshot(BOT, 'ninja3'))['grants']) == 1
+
+
+async def test_legacy_admin_emergency_checks_scope_at_write(configured, monkeypatch):
+    h = configured
+    await role(h)
+    emergency = h.ninja().emergency
+    original_enter = emergency.enter
+
+    async def clear_accounts_before_entry(*args, **kwargs):
+        assert (await h.ninja_api('PATCH', f'accounts/{h.primary["id"]}', {'enabled': False}))[0] == 200
+        return await original_enter(*args, **kwargs)
+
+    monkeypatch.setattr(emergency, 'enter', clear_accounts_before_entry)
+    await h.say('忍3本群紧急模式', user=FIRST)
+    assert '本群暂无开放账号' in str(await click(h, button(h, '确认开启'), user=FIRST))
+    assert (await emergency.status(BOT, group=GROUP))['state'] == 'inactive'
 
 
 @pytest.mark.parametrize('change', ['group', 'account'])

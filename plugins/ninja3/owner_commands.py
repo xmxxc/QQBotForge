@@ -82,8 +82,10 @@ class Confirmations:
         emergency_action=False,
         allowed=None,
         on_changed=None,
+        on_cancel=None,
         expected_snapshot=_UNSET,
         delivery_gate=None,
+        after=None,
     ):
         """``state`` returns a comparable snapshot; ``run`` receives the click and snapshot."""
         plugin = self.plugin
@@ -112,6 +114,8 @@ class Confirmations:
             'emergency_action': emergency_action,
             'allowed': allowed,
             'on_changed': on_changed,
+            'after': after,
+            'on_cancel': on_cancel,
         }
         # The group allowlist is a UI restriction. Every click is authenticated below.
         permission = {'list': [event.raw_user_id]} if event.group_id else {}
@@ -121,6 +125,7 @@ class Confirmations:
                 {'text': '取消', 'type': 1, 'data': f'{self.prefix}:no:{token}', **permission},
             ]
         ]
+
         def can_deliver():
             return (allowed is None or allowed(event)) and (delivery_gate is None or delivery_gate())
 
@@ -133,7 +138,7 @@ class Confirmations:
                 self.pending.pop(token, None)
                 return
             if outcome != 'failed':
-                return  # sent or unknown: the buttons may be live, never duplicate.
+                return token  # sent or unknown: the buttons may be live, never duplicate.
         self.pending.pop(token, None)
         await plugin.reply(event, f'按钮暂不可用，本次{label}未执行；{fallback}', **send_options)
 
@@ -157,6 +162,10 @@ class Confirmations:
         label = request['label']
         if not accepted:
             await plugin.reply(event, f'已取消{label}')
+            if request['after'] is not None:
+                await request['after'](event)
+            if request['on_cancel'] is not None:
+                await request['on_cancel'](event)
             return
         if not self.menu and not request['emergency_action'] and plugin.emergency.active(event.appid):
             await plugin.owner_private(event.appid, '紧急模式已开启，成员查询与授权操作暂停')
@@ -166,8 +175,7 @@ class Confirmations:
             if not changed:
                 await request['run'](event, request['snapshot'])
         except TargetStateChangedError:
-            await plugin.reply(event, self.changed(label))
-            return
+            changed = True
         except (ValueError, RuntimeError, sqlite3.Error, OSError) as error:
             log.error(f'[{event.appid}] {label}确认失败: {type(error).__name__}')
             await plugin.reply(event, f'{label}未完成：授权或群状态暂不可用，请检查后台')
@@ -176,6 +184,8 @@ class Confirmations:
             await request['on_changed'](event)
         elif changed:
             await plugin.reply(event, self.changed(label))
+        elif request['after'] is not None:
+            await request['after'](event)
 
 
 class TargetStateChangedError(Exception):
@@ -231,7 +241,7 @@ class OwnerCommands:
             await plugin.reply(event, '仅主人可以授权' if grant else f'仅主人可以使用“{name} @成员”')
             return
         member = mention_target(event)
-        if (event.content or '').strip() != name or member is None:
+        if (event.content or '').strip().removeprefix('/') != name or member is None:
             # Display names and typed IDs are never identities; only the native mention payload is.
             await plugin.reply(event, '请发送“授权”并 @ 一位要授权的成员' if grant else f'请发送“{name}”并 @ 一位成员')
             return

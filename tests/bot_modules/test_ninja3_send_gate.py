@@ -12,6 +12,8 @@ from test_access_control import access_host as access_host  # noqa: F401
 from test_ninja3 import SECRET, grant, grants
 from test_ninja3 import ninja as ninja  # noqa: F401
 
+from core.base.sensitive import REDACTED_MESSAGE
+
 CHANGED = '账号或授权刚刚变化，请重新发送查询'
 CHANGES = ['control', 'password', 'disable', 'close_group', 'narrow_acl', 'revoke', 'deny', 'leave', 'reload_access', 'reload_plugin']
 
@@ -52,9 +54,11 @@ async def wire(ninja, monkeypatch):
     tokens._client = Client()
     tokens._token, tokens._expires_at = 'fake-token', time.time() + 7200
     wire.tokens = tokens
+    wire.hook_saw_password = False
 
     async def preparation(packet):
         # Stands for any asynchronous preparation (another hook, an upload) after the plugin's own checks.
+        wire.hook_saw_password |= SECRET in repr(packet)
         if wire.marker and wire.marker in str(packet['payload']):
             wire.marker = None
             wire.entered.set()
@@ -68,6 +72,7 @@ async def wire(ninja, monkeypatch):
     wire.release.set()
     host.application.hook_manager.unregister_owner('test-preparation')
     await tokens.close()
+    assert not wire.hook_saw_password
 
 
 async def change_during(host, wire, change, account, send):
@@ -100,13 +105,14 @@ async def change_during(host, wire, change, account, send):
 
 
 @pytest.mark.parametrize('change', CHANGES)
-async def test_text_query_rechecks_after_sender_preparation(ninja, wire, change):
+@pytest.mark.parametrize('command', ['账号 账号A', '账号A'])
+async def test_text_query_rechecks_after_sender_preparation(ninja, wire, change, command):
     host = ninja
     account = await host.setup()
     await grant(host)
     wire.sent.clear()
     wire.marker = '名称：账号A'
-    await change_during(host, wire, change, account, lambda: host.say('账号 账号A', user='MEMBERA'))
+    await change_during(host, wire, change, account, lambda: host.say(command, user='MEMBERA'))
     if change == 'control':
         assert len(wire.sent) == 3 and SECRET in wire.texts()[-1]
     else:
@@ -117,7 +123,7 @@ async def test_text_query_rechecks_after_sender_preparation(ninja, wire, change)
 
 @pytest.mark.parametrize(
     ('marker', 'sent_before_block'),
-    [('名称：账号A', 0), ('fake-login', 1), (SECRET, 2)],
+    [('名称：账号A', 0), ('fake-login', 1), (REDACTED_MESSAGE, 2)],
 )
 async def test_each_credential_message_has_its_own_final_gate(ninja, wire, marker, sent_before_block):
     host = ninja
@@ -176,7 +182,8 @@ async def test_latest_before_send_callback_cannot_outrun_check(ninja, wire):
     entered, release, hold = asyncio.Event(), asyncio.Event(), []
 
     async def later(packet):
-        if hold and SECRET in str(packet.get('payload')):
+        wire.hook_saw_password |= SECRET in repr(packet)
+        if hold and packet.get('sensitive'):
             entered.set()
             await release.wait()
         return {'payload': packet['payload']}  # also drops event and content

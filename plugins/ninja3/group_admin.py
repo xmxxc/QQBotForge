@@ -36,6 +36,7 @@ class Authority:
     facts_generation: str
     facts_version: int
     recovery_revision: int
+    departures: tuple
 
 
 @dataclass(frozen=True)
@@ -159,9 +160,13 @@ class GroupAdmins:
 
     def owner_allowed(self, event, group):
         return bool(
-            self.plugin.active and self.plugin.plugin_available(event.appid)
-            and group and not event.is_channel and (not event.group_id or event.group_id == group)
-            and self.plugin.is_owner(event) and not blocked(event.appid, group, event.raw_user_id)
+            self.plugin.active
+            and self.plugin.plugin_available(event.appid)
+            and group
+            and not event.is_channel
+            and (not event.group_id or event.group_id == group)
+            and self.plugin.is_owner(event)
+            and not blocked(event.appid, group, event.raw_user_id)
         )
 
     async def settings(self, event, group):
@@ -189,26 +194,21 @@ class GroupAdmins:
         record = await self.record(bot, group)
         if granting:
             source, fact, members = await self.verified(bot, group)
-            ids = [
-                member for member, proof in members.items()
-                if self.eligible_member(bot, group, member, proof) and not active_grant(record, member, proof)
-            ]
+            ids = [member for member, proof in members.items() if self.eligible_member(bot, group, member, proof) and not active_grant(record, member, proof)]
         else:
             source = fact = None
             ids = [member for member, grant in record['members'].items() if grant['active']]
 
         def check():
             return (
-                self.owner_allowed(event, group) and self.plugin.unchanged(bot, revision)
+                self.owner_allowed(event, group)
+                and self.plugin.unchanged(bot, revision)
                 and (source is None or source is self.source and source.fact_current(fact))
             )
 
         if not check():
             raise owner_commands.TargetStateChangedError
-        entries = [
-            (member, (record['members'].get(member) or {}).get('version'), self.fact_version(fact) if fact else None)
-            for member in sorted(ids)
-        ]
+        entries = [(member, (record['members'].get(member) or {}).get('version'), self.fact_version(fact) if fact else None) for member in sorted(ids)]
         return entries, check
 
     async def set_switch(self, event, group, permission, enabled, version, generation):
@@ -234,6 +234,8 @@ class GroupAdmins:
             return bool(authority) and (actor is None or authority.actor == actor) and (permission is None or authority.permission == permission)
 
         self.confirmations.invalidate(matches)
+        if permission in (None, 'sync'):
+            self.plugin.password_sync.invalidate(bot=bot, group=group, actor=actor, admin_only=True)
 
     async def identity(self, bot, group, actor):
         """Return the common switches for a current admin, even when all are off."""
@@ -243,24 +245,57 @@ class GroupAdmins:
             return None
         return {key: value for key, (value, _) in switches.items()}
 
+    def departures(self, bot, group, actor):
+        plugin = self.plugin
+        return (
+            plugin.group_departures.get((bot, group)),
+            plugin.group_departures.get((bot, None)),
+            *(
+                plugin.member_departures.get(key)
+                for key in (
+                    (bot, group, actor),
+                    (bot, group, None),
+                    (bot, None, None),
+                    (bot, None, actor),
+                )
+            ),
+        )
+
     async def _authority(self, bot, group, actor, permission):
         plugin = self.plugin
         revision = plugin.revision(bot)
+        departures = self.departures(bot, group, actor)
         record = await self.record(bot, group)
         source, proof, members = await self.verified(bot, group)
         member = members.get(actor)
         if not (
-            plugin.unchanged(bot, revision) and plugin.plugin_available(bot)
-            and self.source is source and actor not in owner_ids(bot) and not blocked(bot, group, actor)
-            and member and present(member) and active_grant(record, actor, member)
+            plugin.unchanged(bot, revision)
+            and plugin.plugin_available(bot)
+            and self.source is source
+            and actor not in owner_ids(bot)
+            and not blocked(bot, group, actor)
+            and (bot, group) not in plugin.departed_groups
+            and departures == self.departures(bot, group, actor)
+            and member
+            and present(member)
+            and active_grant(record, actor, member)
         ):
             raise service.BusinessError('本群管理员身份已失效', 403)
         switches = self.switches(record)
         if permission and not switches[permission][0]:
             raise service.BusinessError('本群未开放该管理权限', 403)
         stamp = Authority(
-            bot, group, actor, permission, self.generation, record['members'][actor]['version'],
-            switches[permission][1] if permission else '', proof['generation'], proof['version'], proof['recovery_revision'],
+            bot,
+            group,
+            actor,
+            permission,
+            self.generation,
+            record['members'][actor]['version'],
+            switches[permission][1] if permission else '',
+            proof['generation'],
+            proof['version'],
+            proof['recovery_revision'],
+            departures,
         )
         return stamp, switches, source, member
 
@@ -273,7 +308,7 @@ class GroupAdmins:
 
     async def revalidate(self, stamp, *, bot, group, actor, permission):
         """Return a synchronous final gate after matching the originating stamp."""
-        if (stamp.bot, stamp.group, stamp.actor, stamp.permission) != (bot, group, actor, permission) or permission not in PERMISSIONS:
+        if (stamp.bot, stamp.group, stamp.actor, stamp.permission) != (bot, group, actor, permission) or permission not in {*PERMISSIONS, ''}:
             raise owner_commands.TargetStateChangedError
         plugin = self.plugin
         revision = plugin.revision(bot)
@@ -281,12 +316,24 @@ class GroupAdmins:
         if current != stamp or not plugin.unchanged(bot, revision):
             raise owner_commands.TargetStateChangedError
 
-        def current_gate():
+        def current_gate(*, during_write=False):
             module = plugin.access_provider()
+            # The sync transaction owns the one write that advances this revision.
+            fresh = (
+                plugin.active and plugin.revision(bot) == revision + 1 and plugin.writes.get(bot) == 1
+                if during_write else plugin.unchanged(bot, revision)
+            )
             return (
-                plugin.unchanged(bot, revision) and plugin.plugin_available(bot) and module is not None and module.active
-                and module.group_state() is source and source.fact_current(proof) and not blocked(bot, group, actor)
+                fresh
+                and plugin.plugin_available(bot)
+                and module is not None
+                and module.active
+                and module.group_state() is source
+                and source.fact_current(proof)
+                and not blocked(bot, group, actor)
                 and actor not in owner_ids(bot)
+                and (bot, group) not in plugin.departed_groups
+                and stamp.departures == self.departures(bot, group, actor)
             )
 
         return current_gate
@@ -299,10 +346,15 @@ class GroupAdmins:
         def current():
             module = self.plugin.access_provider()
             if not (
-                self.plugin.active and self.plugin.plugin_available(bot)
-                and module is not None and module.active and module.group_state() is source
-                and self.source is source and source.fact_current(proof)
-                and actor not in owner_ids(bot) and not blocked(bot, group, actor)
+                self.plugin.active
+                and self.plugin.plugin_available(bot)
+                and module is not None
+                and module.active
+                and module.group_state() is source
+                and self.source is source
+                and source.fact_current(proof)
+                and actor not in owner_ids(bot)
+                and not blocked(bot, group, actor)
             ):
                 return False
             if key not in self.authority_records:
@@ -311,10 +363,7 @@ class GroupAdmins:
             if record is None:
                 return False
             grant = record['members'].get(actor) or {}
-            return (
-                grant.get('active') is True and grant.get('version') == stamp.grant
-                and self.switches(record)['emergency'] == [True, stamp.switch]
-            )
+            return grant.get('active') is True and grant.get('version') == stamp.grant and self.switches(record)['emergency'] == [True, stamp.switch]
 
         return current
 
@@ -331,7 +380,10 @@ class GroupAdmins:
             if not account['enabled'] or group not in native_groups:
                 continue
             targets[account['id']] = AccountTarget(
-                account['id'], account['name'], account_sync_target(account), account['scope_version'],
+                account['id'],
+                account['name'],
+                account_sync_target(account),
+                account['scope_version'],
                 tuple((native, groups.get(native, {}).get('scope_version')) for native in sorted(native_groups)),
                 tuple(sorted((opened & native_groups) - {group})),
             )
@@ -352,9 +404,11 @@ class GroupAdmins:
 
     async def plan(self, bot, group, actor, permission, *, ids=None):
         """Resolve exact targets and capture both switches for a one-account batch."""
-        if permission not in {'single', 'batch', 'sync', 'emergency'} or (
-            permission in {'single', 'sync'} and (ids is None or len(ids) != 1)
-        ) or (permission == 'emergency' and ids is not None):
+        if (
+            permission not in {'single', 'batch', 'sync', 'emergency'}
+            or (permission in {'single', 'sync'} and (ids is None or len(ids) != 1))
+            or (permission == 'emergency' and ids is not None)
+        ):
             raise service.BusinessError('管理动作或账号数量无效')
         revision = self.plugin.revision(bot)
         stamp = await self.authorize(bot, group, actor, permission)
@@ -376,8 +430,8 @@ class GroupAdmins:
                 raise owner_commands.TargetStateChangedError
             single = await self.revalidate(plan.single_authority, bot=bot, group=group, actor=actor, permission='single')
 
-        def gate():
-            return primary() and (single is None or single())
+        def gate(*, during_write=False):
+            return primary(during_write=during_write) and (single is None or single())
 
         expected = plan.targets
         if item is not None:
@@ -406,10 +460,7 @@ class GroupAdmins:
             return {'version': expected} if grant.get('active') else None
         source, proof, members = await self.verified(bot, group)
         target = members.get(member)
-        if (
-            not source.fact_current(proof) or not self.owner_allowed(event, group)
-            or candidate_fact is not None and self.fact_version(proof) != candidate_fact
-        ):
+        if not source.fact_current(proof) or not self.owner_allowed(event, group) or candidate_fact is not None and self.fact_version(proof) != candidate_fact:
             raise owner_commands.TargetStateChangedError
         if not target or not self.eligible_member(bot, group, member, target):
             raise service.BusinessError('须选择当前已核验在群的成员', 409)
@@ -441,25 +492,39 @@ class GroupAdmins:
                     raise owner_commands.TargetStateChangedError
                 if granting:
                     record['members'][member] = {
-                        'active': True, 'version': uuid4().hex, 'cycle': offered['cycle'], 'actor': click.raw_user_id, 'created_at': self.plugin.clock(),
+                        'active': True,
+                        'version': uuid4().hex,
+                        'cycle': offered['cycle'],
+                        'actor': click.raw_user_id,
+                        'created_at': self.plugin.clock(),
                     }
                 else:
-                    record['members'][member].update(active=False, version=uuid4().hex, revoked_at=self.plugin.clock(), revoked_by=click.raw_user_id, reason='owner_revoked')
+                    record['members'][member].update(
+                        active=False, version=uuid4().hex, revoked_at=self.plugin.clock(), revoked_by=click.raw_user_id, reason='owner_revoked'
+                    )
                 await self.save(bot, group, record)
                 if not granting:
                     self.discard(bot, group, actor=member)
             await self.plugin.reply(click, f'已完成{label}：{where} · {who}')
 
-        await self.confirmations.offer(event, f'确认{label}：{where} · {who}？', label=label, state=state, run=run, business_group=group,
-                                       fallback='请重新打开主人菜单或发送命令')
+        await self.confirmations.offer(
+            event, f'确认{label}：{where} · {who}？', label=label, state=state, run=run, business_group=group, fallback='请重新打开主人菜单或发送命令'
+        )
+
+    async def require_query_scope(self, bot, group):
+        if not await self._targets(bot, group):
+            raise service.BusinessError('本群暂无开放账号', 409)
 
     async def query_state(self, event, member, granting):
         plugin = self.plugin
         bot, group, actor = event.appid, event.group_id, event.raw_user_id
-        if not group_message(event) or not plugin.emergency.current(bot) or member in {actor, *owner_ids(bot)}:
+        if not plugin.emergency.current(bot, group):
+            raise service.BusinessError('成员查密授权已暂停', 403)
+        if not group_message(event) or member in {actor, *owner_ids(bot)}:
             raise owner_commands.TargetStateChangedError
         revision = plugin.revision(bot)
         stamp, _, _, actor_fact = await self._authority(bot, group, actor, 'member_query')
+        await self.require_query_scope(bot, group)
         record = await self.record(bot, group)
         acl = plugin.access()
         source, _, members = await self.verified(bot, group)
@@ -471,17 +536,19 @@ class GroupAdmins:
         if granting:
             if decision['reason'] in {'denied', 'framework_denied'}:
                 raise service.BusinessError('该成员存在拒绝规则', 403)
-            registered = await plugin.store.get(bot, 'groups', group)
-            if not registered or not registered['enabled'] or decision['reason'] == 'scope_disabled':
+            if decision['reason'] == 'scope_disabled':
                 raise service.BusinessError('本群未开放忍3查询', 403)
         if not plugin.unchanged(bot, revision) or not source.fact_current(actor_fact):
             raise owner_commands.TargetStateChangedError
         return {
-            'authority': stamp, 'actor_fact': actor_fact, 'fact': target, 'acl_version': (decision['generation'], decision['version']),
+            'authority': stamp,
+            'actor_fact': actor_fact,
+            'fact': target,
+            'acl_version': (decision['generation'], decision['version']),
             'target_version': (record['members'].get(member) or {}).get('version'),
         }
 
-    async def offer_query(self, event, member, granting):
+    async def offer_query(self, event, member, granting, *, after=None):
         plugin = self.plugin
         bot, group, actor = event.appid, event.group_id, event.raw_user_id
         initial = await self.query_state(event, member, granting)
@@ -506,14 +573,22 @@ class GroupAdmins:
                 acl = plugin.access()
 
                 async with acl.member_access_write(
-                    bot, service.CONSUMER, 'grant' if granting else 'revoke',
-                    function=service.FUNCTION, group=group, member=member, actor=click.raw_user_id,
-                    version=offered['acl_version'], actor_fact=offered['actor_fact'], target_fact=offered['fact'],
+                    bot,
+                    service.CONSUMER,
+                    'grant' if granting else 'revoke',
+                    function=service.FUNCTION,
+                    group=group,
+                    member=member,
+                    actor=click.raw_user_id,
+                    version=offered['acl_version'],
+                    actor_fact=offered['actor_fact'],
+                    target_fact=offered['fact'],
                 ) as commit:
-                    if not (
-                        gate() and plugin.access_provider() is acl and member not in owner_ids(bot)
-                        and plugin.emergency.current(bot)
-                    ):
+                    try:
+                        await self.require_query_scope(bot, group)
+                    except service.BusinessError as error:
+                        raise owner_commands.TargetStateChangedError from error
+                    if not (gate() and plugin.access_provider() is acl and member not in owner_ids(bot) and plugin.emergency.current(bot, group)):
                         raise owner_commands.TargetStateChangedError
                     result = await commit()
                     if result is None:
@@ -530,8 +605,17 @@ class GroupAdmins:
                     status += '，其他规则仍允许查询' if queryable else '，其他规则仍保留调用资格，但本群当前无可查账号'
             await plugin.reply(click, f'{status}：{where} · {who}')
 
-        await self.confirmations.offer(event, f'确认{label}：{where} · {who}？\n{effect}', label=label, state=state, run=run, business_group=group,
-                                       fallback='请重新发送命令', initiator='发起人')
+        await self.confirmations.offer(
+            event,
+            f'确认{label}：{where} · {who}？\n{effect}',
+            label=label,
+            state=state,
+            run=run,
+            business_group=group,
+            fallback='请重新发送命令',
+            initiator='发起人',
+            after=after,
+        )
 
     async def command(self, event, name):
         plugin = self.plugin
@@ -546,17 +630,16 @@ class GroupAdmins:
             await plugin.owner_commands.run(event, name)
             return
         target = owner_commands.mention_target(event)
-        bot_mentioned = any(
-            isinstance(item, dict) and item.get('is_you') is True and item.get('bot') is True for item in event.mentions
-        )
-        if (event.content or '').strip() != name or not target or not bot_mentioned or event.is_at_all:
+        bot_mentioned = any(isinstance(item, dict) and item.get('is_you') is True and item.get('bot') is True for item in event.mentions)
+        if (event.content or '').strip().removeprefix('/') != name or not target or not bot_mentioned or event.is_at_all:
             await plugin.reply(event, f'请发送“{name}”并 @ 一位成员')
             return
         try:
             if role:
                 _, members = await self.settings(event, event.group_id)
-                await self.offer_role(event, event.group_id, target, name == '授权管理员',
-                                      version=(members.get(target) or {}).get('version'), generation=self.generation)
+                await self.offer_role(
+                    event, event.group_id, target, name == '授权管理员', version=(members.get(target) or {}).get('version'), generation=self.generation
+                )
             else:
                 await self.offer_query(event, target, name == '授权')
         except owner_commands.TargetStateChangedError:

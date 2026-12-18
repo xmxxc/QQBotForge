@@ -172,7 +172,7 @@ $('sync-password-form').onsubmit=async event=>{
       headers:{'X-Ninja3-Account-Target':selection.accountTarget},signal:AbortSignal.timeout(15000)
     });
     if(saved?.id!==selection.id)throw Error();
-    message='已同步密码。';
+    message='已更新机器人保存的密码，未验证游戏密码';
     void refreshRotation(()=>selection.bot===$('bot').value);
   }catch(error){
     if(!error.rejected)message='无法确认是否已保存。请确认游戏里的当前密码，再决定是否重新同步。';
@@ -720,5 +720,5 @@ function clear(){
 $('bot').onchange=()=>{clear();if($('bot').value)refresh();else status('请先选择机器人');};
 fetch('/api/bots',{credentials:'same-origin'}).then(r=>{if(!r.ok)throw Error();return r.json();}).then(data=>{const rows=data.data?.bots||data.bots||[];if(rows.length!==1)$('bot').append(new Option(rows.length?'请选择机器人':'未配置机器人',''));for(const row of rows)$('bot').append(new Option((row.name||row.appid)+' ('+row.appid+')',row.appid));if(rows.length===1)refresh();else status(rows.length?'请先选择机器人':'请先配置机器人');}).catch(()=>status('无法读取机器人列表，请检查登录状态'));$('account-new').onclick=reset;
 $('group-form').onsubmit=async e=>{e.preventDefault();try{let r=await api('POST','groups',{group:$('group').value.trim(),name:$('group-name').value,enabled:$('group-enabled').checked,auto_grant:$('group-auto').checked});$('group-form').reset();await refresh();status('群已保存；授权同步：'+r.acl_sync.status);}catch(e){status(e.message);}};
-$('account').onsubmit=async e=>{e.preventDefault();try{let data={open_groups:$('open-groups').value.split(',').map(s=>s.trim()).filter(Boolean),enabled:$('enabled').checked};for(const k of ['name','login','password','description','url'])if($(k).value||['description','url'].includes(k))data[k]=$(k).value;let id=$('id').value;let r=await api(id?'PATCH':'POST','accounts'+(id?'/'+id:''),data);reset();await refresh();status('账号已保存；授权同步：'+({not_needed:'启用状态未变，未改授权',saved:'已同步本账号',unavailable:'授权模块不可用',failed:'失败'}[r.acl_sync.status]||r.acl_sync.status));}catch(e){status(e.message);}};
+$('account').onsubmit=async e=>{e.preventDefault();try{let data={open_groups:$('open-groups').value.split(',').map(s=>s.trim()).filter(Boolean),enabled:$('enabled').checked};for(const k of ['name','login','password','description','url'])if($(k).value||['description','url'].includes(k))data[k]=$(k).value;let id=$('id').value;let r=await api(id?'PATCH':'POST','accounts'+(id?'/'+id:''),data);reset();await refresh();status('账号已保存；授权同步：'+({not_needed:'启用状态未变，未改授权',saved:'已同步本账号',unavailable:'授权模块不可用',failed:'失败'}[r.acl_sync.status]||r.acl_sync.status)+(r.alias_warning?' '+r.alias_warning:''));}catch(e){status(e.message);}};
 </script></html>

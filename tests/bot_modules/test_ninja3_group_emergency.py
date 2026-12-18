@@ -182,6 +182,32 @@ async def test_group_cards_reconfirm_changed_snapshot_and_bind_bot_group_actor_a
     assert not env.submissions
 
 
+async def test_group_scope_change_at_write_refreshes_only_confirmation(env, monkeypatch):
+    p, sender = env.plugin, env.sender
+    returned = []
+    original_enter = p.emergency.enter
+
+    async def remove_account_before_entry(*args, **kwargs):
+        account = await p.store.get(BOT, 'accounts', A_ONLY)
+        await p.store.put(BOT, 'accounts', A_ONLY, {**account, 'enabled': False})
+        return await original_enter(*args, **kwargs)
+
+    async def return_to_menu(click):
+        returned.append(click)
+
+    monkeypatch.setattr(p.emergency, 'enter', remove_account_before_entry)
+    await p.group_emergency_action(event(), 'enter', after=return_to_menu)
+    original = sender.latest_button()
+    await click(env, original)
+    assert sender.latest_button() != original
+    assert '1 个开放且启用的账号' in sender.replies[-1][1]
+    assert returned == []
+    assert p.emergency.current(BOT, A)
+    assert not env.submissions
+    await click(env, sender.latest_button(accept=False))
+    assert len(returned) == 1
+
+
 async def test_owner_empty_entry_and_confirmed_exit_after_group_closes(env):
     p, sender = env.plugin, env.sender
     await p.group_emergency_action(event(C), 'enter')
