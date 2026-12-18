@@ -930,3 +930,25 @@ async def test_legacy_admin_emergency_checks_scope_at_write(configured, monkeypa
     await h.say('忍3本群紧急模式', user=FIRST)
     assert '本群暂无开放账号' in str(await click(h, button(h, '确认开启'), user=FIRST))
     assert (await emergency.status(BOT, group=GROUP))['state'] == 'inactive'
+
+
+@pytest.mark.parametrize('change', ['group', 'account'])
+async def test_admin_emergency_cards_cannot_revive_after_reopening_scope(configured, change):
+    h = configured
+    p = h.ninja()
+    await role(h)
+    await h.say('忍3本群紧急模式', user=FIRST)
+    old = button(h, '确认开启')
+    for enabled in (False, True):
+        if change == 'group':
+            result = await h.ninja_api('POST', 'groups', {'group': GROUP, 'enabled': enabled})
+        else:
+            result = await h.ninja_api('PATCH', f'accounts/{h.primary["id"]}', {'enabled': enabled})
+        assert result[0] == 200
+    await click(h, old, user=FIRST)
+    assert p.emergency.current(BOT, GROUP)
+    fresh = button(h, '确认开启')
+    assert fresh != old
+    assert '已开启' in str(await click(h, fresh, user=FIRST))
+    await asyncio.gather(*p.emergency.runners.values())
+    assert not p.emergency.current(BOT, GROUP)
