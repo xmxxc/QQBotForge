@@ -5,16 +5,18 @@ import contextlib
 import gc
 import logging
 import os
+import signal
+import socket
 import subprocess
 import sys
 import threading
-import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from enum import Enum, auto
 
 from core.base.config import cfg
 from core.base.logger import SYSTEM, get_logger
 from core.base.logger import setup as setup_logger
-from core.base.restart import RESTART_RECOVERY_ENV, stop_child_processes
+from core.base.restart import RESTART_NOTICE_ENV, RESTART_RECOVERY_ENV, stop_child_processes
 from core.bot.event import EventHandlerMixin
 from core.bot.registry import BotRegistry
 from core.message.silk import shutdown_pool
@@ -90,22 +92,64 @@ def close_console_window():
         ctypes.windll.user32.PostMessageW(hwnd, 0x0010, 0, 0)
 
 
-def relaunch():
-    """停止全部子进程后重新拉起框架。"""
+_STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT)
+
+
+def relaunch(*, should_restart: Callable[[], bool], notice_token: str | None = None, force: bool = False) -> bool:
+    """Replace the process, returning true if a Windows successor was started."""
+    worker = threading.current_thread() is not threading.main_thread()
+    if worker and sys.platform != 'win32' and not force:
+        return False
     children = stop_child_processes()
-    if children:
+    if children and not force:
         log.info(f'重启前已停止子进程: {children}')
     env = os.environ.copy()
     env[RESTART_RECOVERY_ENV] = '1'
+    env.pop(RESTART_NOTICE_ENV, None)
+    if notice_token is not None:
+        env[RESTART_NOTICE_ENV] = notice_token
+
     if sys.platform == 'win32':
-        subprocess.Popen(
-            [sys.executable] + sys.argv,
-            creationflags=subprocess.CREATE_NEW_CONSOLE,
-            env=env,
-        )
-        close_console_window()
-        os._exit(0)
-    os.execve(sys.executable, [sys.executable] + sys.argv, env)
+        if not should_restart():
+            return False
+        subprocess.Popen([sys.executable] + sys.argv, creationflags=subprocess.CREATE_NEW_CONSOLE, env=env)
+        with contextlib.suppress(Exception):
+            close_console_window()
+        return True
+
+    # Default dispositions apply to all threads and survive exec. A stop
+    # delivered after the final check terminates the old or replacement PID.
+    # The final check still catches signals handled before arming the defaults.
+    with contextlib.ExitStack() as restore:
+        if worker:
+            # The watchdog owns an irreversible exit. Python restricts
+            # signal.signal to the main thread, so use native dispositions.
+            import ctypes
+
+            set_signal = ctypes.CDLL(None).signal
+            set_signal.argtypes = (ctypes.c_int, ctypes.c_void_p)
+            set_signal.restype = ctypes.c_void_p
+            for sig in _STOP_SIGNALS:
+                if set_signal(sig, signal.SIG_DFL) == ctypes.c_void_p(-1).value:
+                    raise OSError(f'Cannot arm default disposition for {sig.name}')
+        else:
+            for sig in _STOP_SIGNALS:
+                previous = signal.signal(sig, signal.SIG_DFL)
+                restore.callback(signal.signal, sig, previous)
+        if hasattr(signal, 'pthread_sigmask'):
+            previous_mask = signal.pthread_sigmask(signal.SIG_UNBLOCK, _STOP_SIGNALS)
+            if not worker:
+                restore.callback(signal.pthread_sigmask, signal.SIG_SETMASK, previous_mask)
+        if should_restart():
+            os.execve(sys.executable, [sys.executable] + sys.argv, env)
+    return False
+
+
+class _ExitIntent(Enum):
+    RESTART = auto()
+    STOP = auto()
+    UPDATE_PENDING = auto()
+    UPDATE_HANDOFF = auto()
 
 
 class Application(EventHandlerMixin):
@@ -137,7 +181,16 @@ class Application(EventHandlerMixin):
         self._log_base = ''
         self._media_dir = ''
         self._stop_event: asyncio.Event | None = None
-        self._restart_requested = False
+        self._exit_intent: _ExitIntent | None = None
+        self._before_restart: Callable[[], Awaitable[str | None]] | None = None
+        self._signal_handlers = contextlib.ExitStack()
+        self._signal_reader: socket.socket | None = None
+        self._signal_lock = threading.Lock()
+        self._stop_signal: bool = False
+        self._process_exit_lock = threading.Lock()
+        self._process_exit_claimed = False
+        self._embedded = False
+        self._restart_notice_token: str | None = None
 
         # 日志回调 (替代模块级全局列表)
         self._error_callbacks: list[Callable[[dict], None]] = []
@@ -199,9 +252,105 @@ class Application(EventHandlerMixin):
     def _path(self, *parts):
         return os.path.join(self._base_dir, *parts)
 
+    # Lifecycle requests are serialized on the application event loop. Pending
+    # OS stop signals are ingested explicitly via drain_stop_signals() so the
+    # pure state queries below never touch the signal channel on their own.
+
+    def drain_stop_signals(self) -> bool:
+        """把唤醒套接字中未消费的停机信号字节读入锁存状态, 返回是否已锁存停机。
+
+        仅在进程自持唤醒套接字 (run 路径) 时有效。调用方在做出退出决定前必须先
+        调用一次, 让纯状态查询能反映事件循环无法运行回调期间送达的停机信号。
+        """
+        with self._signal_lock:
+            reader = self._signal_reader
+            if not self._stop_signal and reader is not None:
+                with contextlib.suppress(OSError):
+                    pending = reader.recv(4096)
+                    if signal.SIGTERM in pending or signal.SIGINT in pending:
+                        self._stop_signal = True
+            return self._stop_signal
+
+    @property
+    def restart_requested(self) -> bool:
+        """纯状态查询: 已请求普通重启且尚未锁存停机信号。"""
+        return self._exit_intent is _ExitIntent.RESTART and not self._stop_signal
+
+    def poll_restart_request(self) -> bool:
+        """摄入未决停机信号后, 判断普通重启是否仍应继续。"""
+        self.drain_stop_signals()
+        return self.restart_requested
+
+    def request_restart(self, *, before_shutdown: Callable[[], Awaitable[str | None]] | None = None) -> bool:
+        """Request restart, optionally acknowledging it and returning a notice token before closing transports."""
+        if self._stop_event is None or self.drain_stop_signals() or self._exit_intent not in (None, _ExitIntent.RESTART):
+            return False
+        if not self._embedded and sys.platform != 'win32' and threading.current_thread() is not threading.main_thread():
+            return False
+        if before_shutdown is not None and self._exit_intent is not None:
+            return False
+        if before_shutdown is not None:
+            self._before_restart = before_shutdown
+        self._exit_intent = _ExitIntent.RESTART
+        self._stop_event.set()
+        return True
+
+    def request_stop(self) -> None:
+        """Stop this application and override a pending ordinary restart."""
+        self._exit_intent = _ExitIntent.STOP
+        if self._stop_event is not None:
+            self._stop_event.set()
+
+    @property
+    def can_begin_update_handoff(self) -> bool:
+        """纯状态查询: 应用运行中、无退出意图且未锁存停机信号。"""
+        return self._stop_event is not None and self._exit_intent is None and not self._stop_signal
+
+    def poll_handoff_available(self) -> bool:
+        """摄入未决停机信号后, 判断更新交接是否仍可预约。"""
+        self.drain_stop_signals()
+        return self.can_begin_update_handoff
+
+    def begin_update_handoff(self) -> bool:
+        """Reserve exit ownership before changing the checkout."""
+        if not self.poll_handoff_available():
+            return False
+        self._exit_intent = _ExitIntent.UPDATE_PENDING
+        return True
+
+    def cancel_update_handoff(self) -> None:
+        """Release the reservation after a failed handoff and successful recovery."""
+        if self._exit_intent is _ExitIntent.UPDATE_PENDING:
+            self._exit_intent = None
+
+    def complete_update_handoff(self) -> bool:
+        """Exit so the ready updater supervisor can start the new process."""
+        if self._stop_event is None or self._exit_intent is not _ExitIntent.UPDATE_PENDING or self.drain_stop_signals():
+            return False
+        self._exit_intent = _ExitIntent.UPDATE_HANDOFF
+        self._stop_event.set()
+        return True
+
     # ===== 启动 =====
 
+    def run(self) -> None:
+        with self._signal_handlers:
+            if threading.current_thread() is threading.main_thread():
+                # The runner temporarily installs its own SIGINT handler.
+                self._signal_handlers.callback(signal.signal, signal.SIGINT, signal.getsignal(signal.SIGINT))
+            try:
+                asyncio.run(self._start())
+            except KeyboardInterrupt:
+                self.request_stop()
+            self._finish_process_exit()
+
     async def start(self):
+        """Run inside the caller's event loop and restore its signal state on return."""
+        with self._signal_handlers:
+            self._embedded = True
+            return await self._start()
+
+    async def _start(self):
         global _app
         _app = self
 
@@ -333,39 +482,123 @@ class Application(EventHandlerMixin):
         try:
             await self._stop_event.wait()
         except (KeyboardInterrupt, asyncio.CancelledError):
-            pass
+            self.request_stop()
         finally:
             await self.shutdown()
-        return self._restart_requested
+        return self.poll_restart_request()
 
-    def _install_signal_handlers(self):
-        """注册 SIGTERM/SIGINT 信号处理器"""
-        import signal
+    def _install_signal_handlers(self) -> None:
+        if threading.current_thread() is not threading.main_thread():
+            return
+        if self._embedded:
+            self._install_embedded_signal_handlers()
+        else:
+            self._install_wakeup_signal_handlers()
 
+    def _install_embedded_signal_handlers(self) -> None:
+        """在宿主事件循环上仅登记 SIGTERM/SIGINT, 不动进程级唤醒描述符。
+
+        嵌入运行时宿主可能已注册其它信号 (如 SIGUSR1 热重载) 或自己的唤醒描述符;
+        这里只按信号替换 SIGTERM/SIGINT 的 Python 处理器, 退出时还原, 保留宿主其余
+        信号的投递。
+        """
         loop = asyncio.get_running_loop()
 
-        def _handle(signame):
-            log.info(f'收到 {signame} 信号, 触发优雅关闭')
-            if self._stop_event and not self._stop_event.is_set():
-                self._stop_event.set()
+        def stop(signum):
+            log.info(f'收到 {signal.Signals(signum).name} 信号, 触发优雅关闭')
+            self.request_stop()
 
+        def handle(signum, frame):
+            self._stop_signal = True
+            loop.call_soon_threadsafe(stop, signum)
+
+        for sig in _STOP_SIGNALS:
+            previous = signal.signal(sig, handle)
+            self._signal_handlers.callback(signal.signal, sig, previous)
+
+    def _install_wakeup_signal_handlers(self) -> None:
+        loop = asyncio.get_running_loop()
+
+        def stop(signum):
+            log.info(f'收到 {signal.Signals(signum).name} 信号, 触发优雅关闭')
+            self.request_stop()
+
+        def handle(signum, frame):
+            self._stop_signal = True
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(stop, signum)
+
+        # CPython writes to this socket from its native signal handler, even
+        # when the main thread cannot run a Python handler or loop callback.
+        reader, writer = socket.socketpair()
+        self._signal_handlers.enter_context(reader)
+        self._signal_handlers.enter_context(writer)
+        reader.setblocking(False)
+        writer.setblocking(False)
+        self._signal_reader = reader
+        self._signal_handlers.callback(setattr, self, '_signal_reader', None)
+        old_fd = signal.set_wakeup_fd(writer.fileno(), warn_on_full_buffer=False)
+        self._signal_handlers.callback(signal.set_wakeup_fd, old_fd)
         for sig in (signal.SIGTERM, signal.SIGINT):
+            previous = signal.signal(sig, handle)
+            self._signal_handlers.callback(signal.signal, sig, previous)
+
+        if os.name == 'posix':
+            def remove_reader():
+                if not loop.is_closed():
+                    loop.remove_reader(reader)
+
+            def wake_for_stop():
+                if self.drain_stop_signals():
+                    remove_reader()
+                    self.request_stop()
+
+            loop.add_reader(reader, wake_for_stop)
+            self._signal_handlers.callback(remove_reader)
+
+    def _finish_process_exit(self, *, force: bool = False) -> None:
+        # A watchdog arriving during normal relaunch must leave it in charge.
+        # The main thread waits for a winning watchdog before restoring signals.
+        if not self._process_exit_lock.acquire(blocking=not force):
+            return
+        try:
+            if self._process_exit_claimed:
+                return
+            self._process_exit_claimed = True
+            launched = False
             try:
-                # POSIX: async-safe 注册
-                loop.add_signal_handler(sig, _handle, sig.name)
-            except (NotImplementedError, RuntimeError):
-                # Windows 不支持 add_signal_handler, 用 signal.signal 兜底
-                with contextlib.suppress(ValueError, OSError):
-                    signal.signal(sig, lambda s, f: loop.call_soon_threadsafe(_handle, signal.Signals(s).name))
+                if self.poll_restart_request():
+                    launched = relaunch(
+                        should_restart=self.poll_restart_request, notice_token=self._restart_notice_token, force=force,
+                    )
+            finally:
+                if force or launched:
+                    os._exit(0)
+        finally:
+            self._process_exit_lock.release()
+
+    def _disarm_watchdog(self) -> None:
+        with self._process_exit_lock:
+            self._process_exit_claimed = True
 
     # ===== 关闭 =====
 
     async def shutdown(self):
         log.info('正在关闭...')
 
-        # 整体关闭限时 10 秒, 超时强制退出 (重启时强制重新拉起)
-        force = relaunch if self._restart_requested else lambda: os._exit(0)
-        threading.Thread(target=lambda: (time.sleep(10), force()), daemon=True).start()
+        # If standalone cleanup stalls, the watchdog completes the pending exit.
+        if not self._embedded:
+            watchdog = threading.Timer(10, lambda: self._finish_process_exit(force=True))
+            watchdog.daemon = True
+            self._signal_handlers.callback(self._disarm_watchdog)
+            self._signal_handlers.callback(watchdog.cancel)
+            watchdog.start()
+
+        if self._before_restart is not None:
+            try:
+                self._restart_notice_token = await asyncio.wait_for(self._before_restart(), timeout=3)
+            except Exception:
+                log.warning('发送重启通知失败', exc_info=True)
 
         if self._plugin_manager:
             self._plugin_manager.stop_watcher()
@@ -464,10 +697,8 @@ class Application(EventHandlerMixin):
                 self._web_log_cb(log_type, entry)
 
     def _trigger_restart(self):
-        self._push_web_log('framework', {'content': '⏰ 定时重启触发'})
-        self._restart_requested = True
-        if self._stop_event:
-            self._stop_event.set()
+        if self.request_restart():
+            self._push_web_log('framework', {'content': '⏰ 定时重启触发'})
 
     @property
     def bot_registry(self):
