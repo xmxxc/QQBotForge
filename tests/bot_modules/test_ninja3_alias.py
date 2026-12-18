@@ -82,3 +82,12 @@ async def test_duplicate_alias_falls_through(ninja, monkeypatch):
 
     monkeypatch.setattr(type(store), 'project', duplicate)
     assert await ninja.say('白子', user='MEMBERA') == await ninja.say('不存在', user='MEMBERA')
+
+
+async def test_slash_management_commands_never_fall_through_to_a_password_query(ninja):
+    await ninja.setup(name='白子')
+    await grant(ninja)
+    for command in ('账号详情 白子', '忍3改密 白子', '账号列表'):
+        direct = await ninja.say(command, user='MEMBERA')
+        assert direct and SECRET not in direct
+        assert await ninja.say('/' + command, user='MEMBERA') == direct

@@ -102,18 +102,20 @@ async def owner_entry(event, _match):
     block=True,
     event_types=['GROUP_AT_MESSAGE_CREATE', 'GROUP_MESSAGE_CREATE', 'C2C_MESSAGE_CREATE'],
 )
-async def entry(event, _match):
+async def entry(event, match):
     if _instance is None:
         await event.reply('忍者必须死3 未加载，请联系主人')
         return
-    content = (event.content or '').strip()
+    # The dispatcher can match an alternate spelling, e.g. /账号详情.
+    # Parsing the original again could misroute a management command as a credential query.
+    content = match.group()
     group_action = {'忍3本群紧急模式': 'enter', '忍3退出本群紧急模式': 'exit', '忍3本群紧急状态': 'status'}.get(content)
     if group_action:
         await _instance.group_emergency_action(event, group_action)
     elif content.startswith(('忍3紧急模式', '忍3退出紧急模式', '忍3紧急状态')):
-        await _instance.emergency_command(event)
+        await _instance.emergency_command(event, content.split(maxsplit=1)[0])
     elif content.startswith(('忍3批量', '忍3改密', '忍3确认', '忍3重试', '忍3任务', '忍3取消', '忍3恢复', '忍3核验', '忍3放弃')):
-        await _instance.password_command(event)
+        await _instance.password_command(event, content)
     elif content.split(maxsplit=1)[0] == '账号详情':
         parts = content.split(maxsplit=1)
         await _instance.account_details.open(event, alias=parts[1] if len(parts) > 1 else None)
@@ -132,12 +134,12 @@ async def entry(event, _match):
     block=True,
     event_types=['GROUP_AT_MESSAGE_CREATE', 'GROUP_MESSAGE_CREATE', 'C2C_MESSAGE_CREATE'],
 )
-async def sync_entry(event, _match):
+async def sync_entry(event, match):
     if _instance is None:
         return
     if event.is_group and not (event.event_type == 'GROUP_AT_MESSAGE_CREATE' or event.is_at_self):
         return
-    command = event.content.strip().split(maxsplit=1)
+    command = match.group().split(maxsplit=1)
     if command[0] == '忍3同步密码':
         await _instance.password_sync.open(event, name=command[1] if len(command) == 2 else None)
     else:

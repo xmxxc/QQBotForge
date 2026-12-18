@@ -1035,7 +1035,7 @@ class Ninja3:
         # Accepted is not success: the summary reports each account separately.
         await self.management_reply(event, self.batch_summary(batch, detailed=private))
 
-    async def password_command(self, event):
+    async def password_command(self, event, content):
         if not self.is_owner(event):
             if self.emergency.active(event.appid):
                 return
@@ -1045,7 +1045,7 @@ class Ninja3:
             await self.reply(event, '请使用主人群聊或私聊')
             return
         bot = event.appid
-        pieces = (event.content or '').strip().split(maxsplit=1)
+        pieces = content.split(maxsplit=1)
         command, argument = pieces[0], pieces[1].strip() if len(pieces) > 1 else ''
         actor = 'qq:' + event.user_id
         try:

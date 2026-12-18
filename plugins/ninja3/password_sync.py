@@ -232,7 +232,7 @@ class PasswordSync:
                 return False
             raw = MessageUtils._AT_PATTERN.sub('', raw, count=1).lstrip() if MessageUtils._AT_PATTERN.match(raw) else raw
             raw = LEADING_TEXT_MENTION.sub('', raw, count=1)
-        match = INPUT.fullmatch(raw)
+        match = INPUT.fullmatch(raw.removeprefix('/'))
         session = None
         try:
             async with self.plugin.lock:

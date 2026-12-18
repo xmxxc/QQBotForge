@@ -364,6 +364,8 @@ async def test_reserved_input_and_new_password_reply_redact(configured, tmp_path
         await host.plugins.unload('ninja3')
         with caplog.at_level(logging.DEBUG):
             await input_event(host, f'@Bot 同步口令 {NEW}', group=GROUP, websocket=websocket)
+            await input_event(host, f'<@BOT> /同步口令 {NEW}', group=GROUP, websocket=websocket)
+            await input_event(host, f'/同步口令 {NEW}', websocket=websocket)
         await host.event('ordinary sync-test message', group=GROUP)
         assert await store._flush_all()
         rows = store.query('message', 'SELECT * FROM log ORDER BY id')
@@ -398,3 +400,14 @@ async def test_admin_sync_confirmation_shows_shared_account_count(configured):
     confirmation = str(host.texts())
     assert '1 个共享账号' in confirmation
     assert other not in confirmation and NEW not in confirmation and SECRET not in confirmation
+
+
+async def test_slash_sync_uses_the_bound_session(configured):
+    host = configured
+    prompt, = await host.say('/忍3同步密码 账号A', user=OWNER)
+    assert '同步口令' in prompt
+    await input_event(host, f'<@BOT> /同步口令 {NEW}', group=GROUP)
+    confirmation = button(host, '确认同步')
+    assert (await saved(host))['password'] == SECRET
+    await host.click(confirmation, user=OWNER, group=GROUP)
+    assert (await saved(host))['password'] == NEW
