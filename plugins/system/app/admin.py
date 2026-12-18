@@ -4,12 +4,13 @@ import asyncio
 import datetime
 import os
 import re
-import sys
+import threading
+import uuid
 from pathlib import Path
 
 from core.base.config import cfg
 from core.base.logger import PLUGIN, get_logger
-from core.base.restart import RESTART_RECOVERY_ENV, stop_child_processes
+from core.base.restart import RESTART_NOTICE_ENV
 from core.plugin._blacklist import get_blacklist_map, set_blacklist_map
 from core.plugin.decorators import handler, on_load
 
@@ -23,6 +24,7 @@ log = get_logger(PLUGIN, '系统管理')
 # 插件运行数据目录
 _PLUGIN_DIR = Path(__file__).resolve().parent.parent
 _RESTART_STATUS_FILE = _PLUGIN_DIR / 'data' / 'restart_status.json'
+_RESTART_STATUS_LOCK = threading.Lock()
 
 
 # ==================== 私信调试消息 ====================
@@ -78,8 +80,8 @@ async def send_dm(event, match):
 # ==================== 重启 ====================
 
 
-async def _save_restart_status(event):
-    data = {
+def _restart_status(event):
+    return {
         'restart_time': datetime.datetime.now().isoformat(),
         'completed': False,
         'message_id': event.message_id,
@@ -87,36 +89,55 @@ async def _save_restart_status(event):
         'user_id': event.user_id,
         'group_id': event.group_id if event.is_group else 'c2c',
     }
-    await asyncio.to_thread(save_json, _RESTART_STATUS_FILE, data)
 
 
-def _do_restart():
-    """通过应用生命周期执行重启，并在退出前写回数据库缓冲。"""
-    try:
-        from core.application import get_app
+def _write_restart_status(data, cancelled=None):
+    with _RESTART_STATUS_LOCK:
+        if cancelled is None or not cancelled.is_set():
+            save_json(_RESTART_STATUS_FILE, data)
 
-        app = get_app()
-        if app:
-            app._restart_requested = True
-            if app._stop_event:
-                app._stop_event.set()
-            return
-    except ImportError:
-        pass
-    # 应用实例不可用时直接替换当前进程
-    python = sys.executable
-    stop_child_processes()
-    env = os.environ.copy()
-    env[RESTART_RECOVERY_ENV] = '1'
-    os.execve(python, [python] + sys.argv, env)
+
+def _discard_restart_status(data):
+    with _RESTART_STATUS_LOCK:
+        if load_json(_RESTART_STATUS_FILE) == data:
+            _RESTART_STATUS_FILE.unlink(missing_ok=True)
 
 
 @handler(r'^重启$', name='重启', desc='重启机器人进程', owner_only=True)
 async def restart_bot(event, match):
-    await _save_restart_status(event)
-    await reply(event, f'<@{event.user_id}>\n🔄 正在重启...')
-    await asyncio.sleep(0.5)
-    _do_restart()
+    from core.application import get_app
+
+    async def refuse():
+        await reply(event, f'<@{event.user_id}>\n❌ 当前无法重启，应用未就绪或已有关闭或更新请求。')
+
+    async def acknowledge():
+        if not app.poll_restart_request():
+            await refuse()
+            return
+        data = _restart_status(event)
+        data['token'] = uuid.uuid4().hex
+        cancelled = threading.Event()
+        loop = asyncio.get_running_loop()
+        acknowledged = False
+        try:
+            await asyncio.to_thread(_write_restart_status, data, cancelled)
+            if not app.poll_restart_request():
+                await asyncio.to_thread(_discard_restart_status, data)
+                await refuse()
+                return
+            await reply(event, f'<@{event.user_id}>\n🔄 正在重启...')
+            if app.poll_restart_request():
+                acknowledged = True
+                return data['token']
+        finally:
+            if not acknowledged:
+                cancelled.set()
+                # Submitting directly keeps cleanup alive if shutdown cancels tasks.
+                loop.run_in_executor(None, _discard_restart_status, data)
+
+    app = get_app()
+    if app is None or not app.request_restart(before_shutdown=acknowledge):
+        await refuse()
 
 
 # ==================== 框架更新 ====================
@@ -195,10 +216,8 @@ async def update_framework(event, match):
     if not result.get('success'):
         return await reply(event, f'<@{event.user_id}>\n❌ 更新失败: {result.get("message", "未知错误")}')
 
-    await _save_restart_status(event)
+    await asyncio.to_thread(_write_restart_status, _restart_status(event))
     await reply(event, f'<@{event.user_id}>\n✅ {result.get("message", "更新成功")}\n🔄 正在重启...')
-    await asyncio.sleep(0.5)
-    _do_restart()
 
 
 # ==================== 重启完成检测 ====================
@@ -247,21 +266,32 @@ async def _send_restart_notice(data):
         log.warning(f'发送重启完成消息失败: {e}')
 
 
-@on_load
-async def _check_restart_status():
-    """启动时检查是否有未完成的重启状态"""
-    if not _RESTART_STATUS_FILE.is_file():
-        return
-    try:
-        data = await asyncio.to_thread(load_json, _RESTART_STATUS_FILE)
+def _take_restart_status(token):
+    with _RESTART_STATUS_LOCK:
+        data = load_json(_RESTART_STATUS_FILE)
         if data.get('completed', True):
-            return
+            return None
+
+        if 'token' in data and data['token'] != token:
+            _RESTART_STATUS_FILE.unlink(missing_ok=True)
+            return None
 
         # 先标记为已处理，避免下次启动重复通知
         data['completed'] = True
-        await asyncio.to_thread(save_json, _RESTART_STATUS_FILE, data)
+        save_json(_RESTART_STATUS_FILE, data)
+        return data
 
-        asyncio.create_task(_send_restart_notice(data))
+
+@on_load
+async def _check_restart_status():
+    """启动时检查是否有未完成的重启状态"""
+    token = os.environ.pop(RESTART_NOTICE_ENV, None)
+    if not _RESTART_STATUS_FILE.is_file():
+        return
+    try:
+        data = await asyncio.to_thread(_take_restart_status, token)
+        if data is not None:
+            asyncio.create_task(_send_restart_notice(data))
     except Exception as e:
         log.warning(f'检查重启状态失败: {e}')
 

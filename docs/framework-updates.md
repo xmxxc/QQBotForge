@@ -15,6 +15,8 @@
 
 顺序为（取得部署锁并接管遗留事务）→ 隔离 fetch → 严格后续关系和 personal 归属校验 → CI 与 GitHub tree 校验 → 冲突检查 → SQLite 在线备份 → 暂停插件监视 → `checkout --no-overwrite-ignore --detach`（关闭 hook 与 fsmonitor）→ 核对工作区 → 启动独立监护器（继承部署锁）并确认其就绪 → 停止旧应用 → 监护器启动目标版本。
 
+从备份完成到旧应用退出，更新器独占应用的重启决定权。后台、聊天和定时普通重启在此期间会被拒绝。SIGTERM 或 SIGINT 会取消旧应用的普通重启，即使应用事件循环还在清理。旧应用确认交接前收到停止信号时，更新器取消交接并恢复原提交。确认交接后，监护器仍按原协议在旧应用退出后启动候选版本。启用服务级自动恢复前，服务管理器与监护器需要共享能跨进程退出保留的停机决定，并在启动候选和回滚进程前核对该决定。
+
 CI 必须是目标 SHA 自己在 `personal` 上由 push 触发的 `.github/workflows/ci.yml`，最新 run 成功且该 run 的 GitHub Actions `check` 完成并成功。缺失、进行中、失败、API 不可用或响应无效一律拒绝。无 Git、不是项目 Git 根目录、同提交、倒退、分叉、目标不属于 personal、本地冲突、无法备份、应用未运行、监护器未就绪及并发更新也会拒绝。
 
 保留不冲突的暂存、未暂存、未跟踪和忽略文件。路径有交集时保守拒绝，不执行 reset、clean、stash 或强制覆盖；即使未预检出的冲突也由 Git checkout 拒绝。部署仓库中的所有 Git 命令都带 `-c core.hooksPath=<空目录> -c core.fsmonitor=false`，不会执行 post-checkout、reference-transaction 等 hook 或 fsmonitor；checkout 后核对 HEAD 等于目标，且除切换前已有的主人本地改动外，已跟踪文件与目标 tree 无差异，否则回到原提交并拒绝。非 Git、上传部署及缺失框架文件的启动脚本不再下载 ZIP 补全，请重新 Git 部署或拉取镜像。
@@ -78,3 +80,10 @@ GitHub 的 PR 列表查询和创建是独立请求，API 未提供按两端提�
 本仓库只提供编译后的 `web/dist`。旧 Update 模块不能显示 CI/差距且固定渲染镜像和上传控件，因此直接将 `web/dist/assets/Update.js` 改为可读 ES module，复用现有 Vue 运行时、请求客户端、CSS 和组件 scope ID；没有新增构建链或依赖。Node 渲染探针验证 pending CI 时禁用更新按钮及页面字段。
 
 插件市场继续沿用自身历史镜像设置，传输代码已移至 `_market/`；旧 Python 镜像配置读写方法仅作市场兼容，不参与框架更新。
+
+### 应用退出与受管启动的接口
+
+- 独立启动由 `Application.run()` 执行退出和进程替换。嵌入使用 `Application.start()` 或 `BotManager.start()`，宿主继续接收自己的信号，并负责按返回的重启意图决定是否替换进程。
+- 应用入口调用 `request_stop()` 或 `request_restart()`。更新器只在完成备份后调用 `begin_update_handoff()` 预留退出权。监护器就绪后调用 `complete_update_handoff()`，恢复原版本后调用 `cancel_update_handoff()`。做退出决定时使用 `poll_restart_request()` 或 `poll_handoff_available()` 接收已到达的停止信号。
+- POSIX 独立进程使用同 PID 的 `execve` 重启。在最终检查前，SIGTERM 和 SIGINT 会切回系统默认处理，使进程替换期间的停止信号仍能终止实例。Windows 独立进程会在新控制台启动替代进程，再关闭旧控制台并退出。关闭超时后，由看门狗按当前退出意图执行，已收到的停止请求优先于普通重启。
+- 受管分支应以部署锁和 `data/update_pending.json` 的事务与进程身份为准，等待更新器的候选确认，并在回滚后核对接管身份。启用自动恢复前，受管分支需在启动业务前完成事务检查，将明确停机记录交给启动、候选和回滚入口，并等待旧实例退出。

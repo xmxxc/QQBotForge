@@ -17,6 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from core.application import Application
 from web.tools._updater import framework, supervisor
 from web.tools._updater.framework import FrameworkUpdater
 from web.tools._updater.supervisor import supervise_update
@@ -72,12 +73,10 @@ def lock_held_elsewhere(root):
 
 def ready_app():
     ready = SimpleNamespace(transport='websocket', phase='ready')
-    return SimpleNamespace(
-        hook_manager=SimpleNamespace(connection_status=SimpleNamespace(statuses=[ready])),
-        _stop_event=asyncio.Event(),
-        _restart_requested=False,
-        plugin_manager=None,
-    )
+    app = Application()
+    app._stop_event = asyncio.Event()
+    app._hook_manager = SimpleNamespace(connection_status=SimpleNamespace(statuses=[ready]))
+    return app
 
 
 def stub_update(monkeypatch, updater, root, target):
@@ -98,18 +97,26 @@ CONFIRM_THEN_UPDATE = """
 import asyncio, json, pathlib, subprocess, sys, time
 from types import SimpleNamespace
 import web.tools._updater.framework as framework
+from core.application import Application
 from web.tools._updater.supervisor import deploy_lock_held
 root = pathlib.Path.cwd(); data = root / 'data'
 if json.loads((data / 'update_pending.json').read_text())['status'] == 'rolled_back':
     (data / 'old-started').touch(); sys.exit(0)
 up = framework.FrameworkUpdater(str(root))
 ready = SimpleNamespace(transport='websocket', phase='ready')
-app = SimpleNamespace(_stop_event=asyncio.Event(), plugin_manager=None, hook_manager=SimpleNamespace(connection_status=SimpleNamespace(statuses=[ready])))
+app = Application()
+app._stop_event = asyncio.Event()
+app._hook_manager = SimpleNamespace(connection_status=SimpleNamespace(statuses=[ready]))
 framework.get_app = lambda: app
 def slow_fetch():
-    # Give a lagging monitor time to act on the new claim.
     (data / 'claim-during-fetch').write_text(str(deploy_lock_held(root)))
-    time.sleep(0.6)
+    # Keep B→C's lock held through A→B's entire confirmation window.
+    deadline = time.monotonic() + 20
+    while not (data / 'observation-end').exists():
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+    until = float((data / 'observation-end').read_text())
+    time.sleep(max(0, until - time.monotonic()))
     (data / 'claim-after-wait').write_text(str(deploy_lock_held(root)))
     return sys.argv[1]
 up._fetch = slow_fetch
@@ -122,17 +129,40 @@ async def run():
     result = await up.update_to_version(sys.argv[1])
     (data / 'second-result.json').write_text(json.dumps(result))
 asyncio.run(run())
-time.sleep(1.5)
 """
 
 
-def test_old_monitor_cannot_undo_or_unlock_the_next_transaction(repo):
+def test_old_monitor_cannot_undo_or_unlock_the_next_transaction(repo, monkeypatch):
     """A→B confirmed, then B→C starts: the A→B monitor must not roll back to A or drop C's lock."""
     script = repo.data / 'child.py'
     script.write_text(CONFIRM_THEN_UPDATE)
-    assert supervise_update(repo.root, [sys.executable, str(script), repo.shas[2]], 'first', timeout=1) == 0
-    result = json.loads(wait_for(repo.data / 'second-result.json'))
-    time.sleep(1.5)  # outlive the old monitor's deadline
+    popen = subprocess.Popen
+    targets = []
+
+    def track_target(command, *args, **kwargs):
+        process = popen(command, *args, **kwargs)
+        if '--target' in command:
+            targets.append(process)
+        return process
+
+    monkeypatch.setattr(supervisor.subprocess, 'Popen', track_target)
+    timeout = 5
+    try:
+        assert supervise_update(repo.root, [sys.executable, str(script), repo.shas[2]], 'first', timeout=timeout) == 0
+        assert not (repo.data / 'old-started').exists(), 'candidate was rolled back before confirmation'
+        wait_for(repo.data / 'claim-during-fetch')
+        # The first deadline was set before supervise_update returned.
+        end = repo.data / 'observation-end'
+        temporary = end.with_suffix('.tmp')
+        temporary.write_text(str(time.monotonic() + timeout))
+        temporary.replace(end)
+        assert targets[0].wait(timeout=20) == 0
+    finally:
+        for target in targets:
+            if target.poll() is None:
+                target.kill()
+                target.wait(timeout=5)
+    result = json.loads((repo.data / 'second-result.json').read_text())
     assert result['success'] is True, result
     assert git(repo.root, 'rev-parse', 'HEAD') == repo.shas[2], 'old monitor rolled B→C back'
     assert (repo.data / 'claim-during-fetch').read_text() == 'True'
@@ -140,7 +170,7 @@ def test_old_monitor_cannot_undo_or_unlock_the_next_transaction(repo):
     state = json.loads(repo.pending.read_text())
     assert state['transaction'] != 'first'
     assert state['status'] == 'awaiting_restart'
-    assert not (repo.data / 'old-started').exists()
+    assert not (repo.data / 'old-started').exists(), 'old monitor started the rollback instance after confirmation'
 
 
 INTERLEAVE = """
@@ -286,8 +316,8 @@ def test_rollback_killed_by_sigkill_is_taken_over(repo, monkeypatch, point, entr
         assert json.loads(repo.pending.read_text())['status'] == 'rolled_back'
         assert git(repo.root, 'rev-parse', 'HEAD') == repo.shas[0]
         # Code on disk changed under the restarted process only when checkout had not happened yet.
-        assert app._restart_requested is (point == 'before_checkout')
-        app._stop_event.clear()  # the next update comes from the restarted process
+        assert app.restart_requested is (point == 'before_checkout')
+        stub_update(monkeypatch, updater, repo.root, repo.shas[2])  # a fresh application after restart
     result = asyncio.run(updater.update_to_version(repo.shas[2]))
     assert result['success'] is True, result
     assert git(repo.root, 'rev-parse', 'HEAD') == repo.shas[2]
@@ -348,7 +378,7 @@ def test_adopted_verification_without_ws_exits_before_rollback(repo, record_targ
     assert asyncio.run(FrameworkUpdater(str(repo.root), ws_timeout=0.3).verify_startup(app)) is False
     assert json.loads(repo.pending.read_text())['status'] == 'rolling_back'
     assert git(repo.root, 'rev-parse', 'HEAD') == repo.shas[1]
-    assert app._restart_requested is True and app._stop_event.is_set()
+    assert app.restart_requested is True and app._stop_event.is_set()
 
 
 def test_monitor_and_process_agree_on_transaction_variable():
@@ -428,7 +458,7 @@ def test_takeover_stops_target_tree_before_checkout(repo, monkeypatch, entry, po
         app = stub_update(monkeypatch, updater, repo.root, repo.shas[2])
         if entry == 'startup':
             assert asyncio.run(updater.verify_startup(app)) is False
-            app._stop_event.clear()
+            stub_update(monkeypatch, updater, repo.root, repo.shas[2])
         else:
             fd = updater._claim()
             os.close(fd)
@@ -468,7 +498,7 @@ def test_current_target_exits_before_rolling_back_its_own_code(repo):
     supervisor.transition(repo.root, 'first', ('awaiting_restart',), status='rolling_back', target_process=identity)
     app = ready_app()
     assert asyncio.run(FrameworkUpdater(str(repo.root)).verify_startup(app)) is False
-    assert app._restart_requested and app._stop_event.is_set()
+    assert app.restart_requested and app._stop_event.is_set()
     assert git(repo.root, 'rev-parse', 'HEAD') == repo.shas[1]
     assert json.loads(repo.pending.read_text())['status'] == 'rolling_back'
 

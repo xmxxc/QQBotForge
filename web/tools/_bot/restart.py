@@ -55,9 +55,8 @@ async def handle_restart(request: web.Request):
     try:
         app = get_app()
         if app:
-            app._restart_requested = True
-            if app._stop_event:
-                app._stop_event.set()
+            if not app.request_restart():
+                return web.json_response({'success': False, 'error': '应用正在启动、关闭或交接更新，无法重启'}, status=409)
             return web.json_response({'success': True, 'message': '正在重启...'})
     except ImportError:
         pass
