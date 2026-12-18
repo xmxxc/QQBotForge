@@ -158,6 +158,7 @@ class PasswordTasks:
         self.notify = notify
         self.on_change = on_change
         self.clock = clock
+        self._start_guards: dict[tuple[str, str], Callable[[sqlite3.Connection, bool], bool]] = {}
         self.workers: dict[tuple[str, str], asyncio.Task[None]] = {}
         # Decided outcomes whose durable write failed; keyed by task, bound to the executor token.
         self.held: dict[tuple[str, str], tuple[str, Record, bool]] = {}
@@ -400,6 +401,8 @@ class PasswordTasks:
         new_password: str | None = None,
         expect_digest: str | None = None,
         guard: Callable[[sqlite3.Connection], None] | None = None,
+        on_claim: Callable[[sqlite3.Connection, Record], None] | None = None,
+        start_guard: Callable[[sqlite3.Connection, bool], bool] | None = None,
     ) -> Record:
         """Default: an independent random password. ``new_password`` is an owner-specified value
         (callers must only pass it from a trusted entry); ``expect_digest`` pins the account version;
@@ -428,18 +431,54 @@ class PasswordTasks:
                 raise AccountChangedError('账号在选择后变化，请重新选择并确认')
             # Atomic claim + encrypted intent + durable pause. No network before commit.
             self._prepare(bot, task, json.loads(account_row), new_password)
+            if start_guard is not None:
+                task['emergency_scope'] = True
             self._save(conn, bot, task)
+            if on_claim is not None:
+                on_claim(conn, task)
             return task, True
 
         # The claim thread may finish after caller cancellation; it never sends HTTP.
         task, claimed = await self.store.atomic(claim)
         if claimed:
+            if start_guard is not None:
+                self._start_guards[bot, task['id']] = start_guard
             self._start(bot, task['id'])
         return self.public(task)
 
-    async def start_automatic(
-        self, bot: str, account: str, consume_due: Callable[[sqlite3.Connection, Record], str | None]
-    ) -> None:
+    def committed_credentials_match(self, bot, task, account):
+        """Check whether an already committed overlapping task still covers these credentials."""
+        try:
+            intent = self._intent(bot, task)
+        except TaskError:
+            return False
+        return account['login'] == intent['login'] and account['password'] == intent['new_password']
+
+    async def resume_interrupted_emergency(self, bot, key, *, guard, start_guard):
+        """Resume the same stored intent if restart happened before submission."""
+
+        def claim(conn):
+            task = self._read(conn, bot, key)
+            if (
+                self.closed
+                or not task.get('emergency_scope')
+                or not task['active']
+                or task['state'] != 'paused'
+                or task['remote'] != RemoteStatus.NOT_SUBMITTED
+                or task['error'] != 'interrupted'
+            ):
+                return False
+            guard(conn)
+            self._intent(bot, task)
+            task.update(state='prepared', runner=None, error='')
+            self._save(conn, bot, task)
+            return True
+
+        if await self.store.atomic(claim):
+            self._start_guards[bot, key] = start_guard
+            self._start(bot, key)
+
+    async def start_automatic(self, bot: str, account: str, consume_due: Callable[[sqlite3.Connection, Record], str | None]) -> None:
         """Consume a due trigger and claim its password task in the same transaction."""
 
         def claim(conn: sqlite3.Connection) -> str | None:
@@ -468,6 +507,7 @@ class PasswordTasks:
         def finished(done: asyncio.Task[None]) -> None:
             if self.workers.get((bot, key)) is done:
                 self.workers.pop((bot, key))
+                self._start_guards.pop((bot, key), None)
             if not done.cancelled():
                 done.exception()  # Retrieve without exposing exception/intent in default task logs.
 
@@ -524,28 +564,45 @@ class PasswordTasks:
         if task['cancel_requested'] or self.closed:
             raise SupersededError('改密已取消，账号保持暂停')
 
+    def _start_allowed(self, conn: sqlite3.Connection, bot: str, task: Record, *, submitting: bool = False) -> bool:
+        guard = self._start_guards.get((bot, task['id']))
+        if not task.get('emergency_scope') or (guard is not None and guard(conn, submitting)):
+            return True
+        task.update(state='released', active=False, error='emergency_scope_changed')
+        self._save(conn, bot, task)
+        return False
+
     async def _claim_run(self, bot: str, key: str, runner: str) -> Record:
         """Start linearization point: only a still-active, uncancelled, unclaimed prepared intent runs."""
 
-        def claim(conn: sqlite3.Connection) -> Record:
+        def claim(conn: sqlite3.Connection) -> Record | None:
             task = self._read(conn, bot, key)
             self._owned(task, None, 'prepared')
+            if not self._start_allowed(conn, bot, task):
+                return None
             task.update(state='preparing', runner=runner)
             self._save(conn, bot, task)
             return task
 
-        return dict(await self.store.atomic(claim))
+        task = await self.store.atomic(claim)
+        if task is None:
+            raise SupersededError('紧急改密确认范围已变化')
+        return dict(task)
 
     async def _before_submit(self, bot: str, key: str, runner: str) -> None:
         """Submit linearization point: release/retry/cancel/restart before this commit wins."""
 
-        def mark(conn: sqlite3.Connection) -> None:
+        def mark(conn: sqlite3.Connection) -> bool:
             task = self._read(conn, bot, key)
             self._owned(task, runner, 'preparing')
+            if not self._start_allowed(conn, bot, task, submitting=True):
+                return False
             task.update(state='submitting', remote=RemoteStatus.UNKNOWN)
             self._save(conn, bot, task)
+            return True
 
-        await self.store.atomic(mark)
+        if not await self.store.atomic(mark):
+            raise SupersededError('紧急改密确认范围已变化')
 
     async def _run(self, bot: str, key: str) -> None:
         runner = uuid4().hex
@@ -869,7 +926,7 @@ class PasswordTasks:
 
         def claim(conn: sqlite3.Connection) -> Record:
             task = self._settled(conn, bot, key)
-            if task['actor'] != actor:
+            if task['actor'] != actor or task.get('emergency_scope'):
                 raise TaskError('请由选择账号的主人重试')
             # A new attempt: the previous not_submitted/rejected result described an unchanged remote.
             # Clearing the executor token supersedes any late worker of the previous attempt.

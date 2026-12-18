@@ -26,6 +26,21 @@ async def wait_emergency(host):
     raise AssertionError('emergency runner did not finish')
 
 
+async def offer_global(host, command, *, label=None):
+    previous = len(host.sender.keyboards)
+    await host.event(command, user='owner-a')
+    assert len(host.sender.keyboards) == previous + 1
+    expected = label or ('确认退出' if command == '忍3退出紧急模式' else '确认开启')
+    confirm, cancel = host.sender.keyboards[-1][0]
+    assert (confirm['text'], cancel['text']) == (expected, '取消')
+    return confirm['data'], cancel['data']
+
+
+async def confirm_global(host, command, *, label=None):
+    confirm, _ = await offer_global(host, command, label=label)
+    await host.click(confirm, user='owner-a')
+
+
 async def private_messages(host):
     return [message[2] for message in host.sender.messages if message[1] == 'owner-a']
 
@@ -54,7 +69,7 @@ async def test_emergency_key_failure_is_not_submitted_and_reported_privately(cha
         host.key_file.unlink()
         host.tasks.cipher = type(host.tasks.cipher)(key_file)
 
-    await host.event('忍3紧急模式', user='owner-a')
+    await confirm_global(host, '忍3紧急模式')
     await wait_emergency(host)
     assert not host.center.requests
     assert await host.say('账号列表', user='MEMBERA') == []
@@ -73,7 +88,7 @@ async def test_emergency_key_failure_is_not_submitted_and_reported_privately(cha
     await host.event('忍3紧急状态', user='owner-a')
     assert '没有改（尚未提交） 2' in (await private_messages(host))[-1]
     assert await host.say('账号列表', user='MEMBERA') == []
-    await host.event('忍3退出紧急模式', user='owner-a')
+    await confirm_global(host, '忍3退出紧急模式')
     assert len(await host.say('账号 账号A', user='MEMBERA')) == 3
     assert not host.center.requests
 
@@ -95,7 +110,7 @@ async def test_emergency_unknown_result_stays_paused_and_points_to_current_verif
         return VerifyResult(False, ErrorCode.IDENTITY)
 
     host.tasks.verifier = verify
-    await host.event('忍3紧急模式', user='owner-a')
+    await confirm_global(host, '忍3紧急模式')
     await wait_emergency(host)
     assert host.center.changes == 1
     receipt = (await private_messages(host))[-1]
@@ -109,7 +124,7 @@ async def test_emergency_unknown_result_stays_paused_and_points_to_current_verif
     await host.event(f'忍3核验 {task}', user='owner-a')
     try:
         await asyncio.wait_for(entered.wait(), timeout=5)
-        await host.event('忍3退出紧急模式', user='owner-a')
+        await confirm_global(host, '忍3退出紧急模式')
         assert '仍在进行' in (await private_messages(host))[-1]
         assert (await host.ninja_api('GET', 'emergency'))[1]['data']['state'] == 'active'
         await host.event('忍3紧急状态', user='owner-a')
@@ -118,7 +133,7 @@ async def test_emergency_unknown_result_stays_paused_and_points_to_current_verif
     finally:
         release.set()
     await host.finished()
-    await host.event('忍3退出紧急模式', user='owner-a')
+    await confirm_global(host, '忍3退出紧急模式')
     assert (await host.ninja_api('GET', 'emergency'))[1]['data']['state'] == 'exited'
     await host.event('忍3紧急状态', user='owner-a')
     receipt = (await private_messages(host))[-1]
@@ -166,6 +181,9 @@ async def test_mixed_emergency_receipt_guides_recovery_without_exiting_or_resubm
     await host.plugins.reload('ninja3')
 
     await host.event('忍3紧急模式', user='owner-a', group='group-a')
+    assert '私聊' in (await private_messages(host))[-1]
+    assert (await host.ninja_api('GET', 'emergency'))[1]['data']['state'] == 'inactive'
+    await confirm_global(host, '忍3紧急模式')
     await wait_emergency(host)
     state = (await host.ninja_api('GET', 'emergency'))[1]['data']
     assert state['phase'] == 'complete'
@@ -220,7 +238,7 @@ async def test_general_preparation_failure_without_a_reason_keeps_a_safe_fallbac
         raise RuntimeError('synthetic-private-prepare-error')
 
     monkeypatch.setattr(host.tasks, 'confirm', fail)
-    await host.event('忍3紧急模式', user='owner-a')
+    await confirm_global(host, '忍3紧急模式')
     await wait_emergency(host)
     state = (await host.ninja_api('GET', 'emergency'))[1]['data']
     assert state['accounts'][0]['status'] == 'failed' and 'reason' not in state['accounts'][0]
@@ -230,7 +248,7 @@ async def test_general_preparation_failure_without_a_reason_keeps_a_safe_fallbac
     assert '需要确认（结果未能读取） 1' in receipt
     assert all(value not in receipt for value in ('synthetic-private-prepare-error', '密钥不可用', '忍3改密', '忍3核验'))
     assert await host.say('账号列表', user='MEMBERA') == []
-    await host.event('忍3退出紧急模式', user='owner-a')
+    await confirm_global(host, '忍3退出紧急模式')
     assert len(await host.say('账号 账号A', user='MEMBERA')) == 3
     assert not host.center.requests
 
@@ -238,7 +256,7 @@ async def test_general_preparation_failure_without_a_reason_keeps_a_safe_fallbac
 async def test_enter_persists_before_all_account_tasks_and_exit_restores_only_resolved_accounts(changing):
     host = changing
     second = await host.setup(name='账号B', login='16600000000', password='other-old')
-    await host.event('忍3紧急模式', user='owner-a')
+    await confirm_global(host, '忍3紧急模式')
     status, response = await host.ninja_api('GET', 'emergency')
     assert status == 200 and response['data']['state'] == 'active'
     assert await host.say('账号列表', user='MEMBERA') == []
@@ -249,7 +267,7 @@ async def test_enter_persists_before_all_account_tasks_and_exit_restores_only_re
     assert (await host.tasks.store.get('bot-a', 'accounts', second['id']))['password'] != 'other-old'
     assert not [message for message in host.sender.messages if message[:2] == ('bot-a', 'group-a')]
     assert any('紧急模式' in message for message in await private_messages(host))
-    await host.event('忍3退出紧急模式', user='owner-a')
+    await confirm_global(host, '忍3退出紧急模式')
     assert (await host.ninja_api('GET', 'emergency'))[1]['data']['state'] == 'exited'
     assert len(await host.say('账号 账号A', user='MEMBERA')) == 3
 
@@ -259,14 +277,16 @@ async def test_emergency_save_failure_is_fail_closed_until_a_later_owner_retry(c
     emergency = host.ninja().emergency
     real = emergency.store.atomic
 
-    async def fail(_action):
-        raise sqlite3.OperationalError('fake emergency write failure')
+    async def fail(action):
+        if action.__name__ == 'enter':
+            raise sqlite3.OperationalError('fake emergency write failure')
+        return await real(action)
 
     monkeypatch.setattr(emergency.store, 'atomic', fail)
-    await host.event('忍3紧急模式', user='owner-a')
+    await confirm_global(host, '忍3紧急模式')
     assert await host.say('账号列表', user='MEMBERA') == []
     monkeypatch.setattr(emergency.store, 'atomic', real)
-    await host.event('忍3紧急模式', user='owner-a')
+    await confirm_global(host, '忍3紧急模式')
     await wait_emergency(host)
     assert (await host.ninja_api('GET', 'emergency'))[1]['data']['state'] == 'active'
 
@@ -274,9 +294,9 @@ async def test_emergency_save_failure_is_fail_closed_until_a_later_owner_retry(c
 async def test_running_emergency_blocks_exit_and_restart_does_not_repeat_change(changing):
     host = changing
     host.center.block_path = CHANGE
-    await host.event('忍3紧急模式', user='owner-a')
+    await confirm_global(host, '忍3紧急模式')
     await host.center.entered.wait()
-    await host.event('忍3退出紧急模式', user='owner-a')
+    await confirm_global(host, '忍3退出紧急模式')
     assert any('仍在进行' in message for message in await private_messages(host))
     host.center.release.set()
     await wait_emergency(host)
@@ -288,7 +308,7 @@ async def test_running_emergency_blocks_exit_and_restart_does_not_repeat_change(
     await host.event('忍3紧急模式', user='owner-a')
     await wait_emergency(host)
     assert host.center.changes == changes
-    await host.event('忍3退出紧急模式', user='owner-a')
+    await confirm_global(host, '忍3退出紧急模式')
     assert (await host.ninja_api('GET', 'emergency'))[1]['data']['state'] == 'exited'
 
 
@@ -389,7 +409,7 @@ async def test_exit_reports_accounts_that_never_started(changing, monkeypatch):
     monkeypatch.setattr(mode, '_start', lambda _bot, _generation: True)
     await mode.enter('bot-a')
     await host.plugins.reload('ninja3')
-    await host.event('忍3退出紧急模式', user='owner-a')
+    await confirm_global(host, '忍3退出紧急模式')
     await host.event('忍3紧急状态', user='owner-a')
     receipt = (await private_messages(host))[-1]
     assert '没有改（还没开始） 1' in receipt
@@ -509,7 +529,6 @@ async def test_restart_clears_dead_runner_and_handles_handoff(changing, monkeypa
         current['phase'] = 'running'
         current['accounts'][0].pop('identity_version', None)
         current['accounts'][0].update(status='running', task=task['id'] if task else None)
-        current['accounts'][0].pop('identity_version', None)
         emergency._save(conn, 'bot-a', current)
 
     await emergency.store.atomic(handoff)
@@ -520,7 +539,7 @@ async def test_restart_clears_dead_runner_and_handles_handoff(changing, monkeypa
     assert normalized['phase'] == 'interrupted'
     assert all(item['status'] == ('running' if persist_task_id else 'pending') for item in normalized['accounts'])
     if after_restart == 'exit_selected':
-        await host.event('忍3退出紧急模式', user='owner-a')
+        await confirm_global(host, '忍3退出紧急模式')
         assert (await restarted.status('bot-a'))['state'] == 'exited'
         assert not host.center.requests
         return

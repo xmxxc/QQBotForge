@@ -25,7 +25,15 @@ from core.display import display_group, display_member, format_group, format_mem
 from core.plugin._blacklist import get_blacklist_map
 
 from . import group_admin, owner_commands
-from .emergency import ACCOUNT_CHANGED, ACCOUNT_REMOVED, INTENT_KEY_UNAVAILABLE, EmergencyError, EmergencyMode
+from .emergency import (
+    ACCOUNT_CHANGED,
+    ACCOUNT_REMOVED,
+    ACCOUNT_SCOPE_CHANGED,
+    INTENT_KEY_UNAVAILABLE,
+    EmergencyAccountsChangedError,
+    EmergencyError,
+    EmergencyMode,
+)
 from .password_batches import OUTCOMES, PasswordBatches
 from .password_rotation import DELIVERY_LEASE, PasswordRotation
 from .password_tasks import IntentKeyUnavailableError, PasswordTasks, TaskError
@@ -93,7 +101,7 @@ async def display_names(bot, value):
     identities = [(display_group, g) for g in groups] + [(display_member, m) for m in members]
     shown = []
     for start in range(0, len(identities), NAMES_BATCH):
-        shown.extend(await asyncio.gather(*(resolve(bot, native) for resolve, native in identities[start:start + NAMES_BATCH])))
+        shown.extend(await asyncio.gather(*(resolve(bot, native) for resolve, native in identities[start : start + NAMES_BATCH])))
     split = len(groups)
     return {'groups': dict(zip(groups, shown[:split], strict=True)), 'members': dict(zip(members, shown[split:], strict=True))}
 
@@ -136,8 +144,13 @@ class Ninja3:
         self.revisions = {}
         self.writes = {}
         self.notice_locks = {}
+        self.group_lifecycle = None
+        self.group_departures = {}
+        self.member_departures = {}
+        self.departed_groups = set()
         self.menus = {}  # Process-local references: reload invalidates every old menu.
         self.confirmations = owner_commands.Confirmations(self)  # Process-local too: reload invalidates pending buttons.
+        self.group_confirmations = owner_commands.Confirmations(self, prefix='n3:group')
         self.owner_commands = owner_commands.OwnerCommands(self)
         self.group_admin = group_admin.GroupAdmins(self)
         self.password_tasks = PasswordTasks(self.store, notify=self.password_receipt, on_change=self._task_changed, clock=clock)
@@ -170,6 +183,8 @@ class Ninja3:
     def close(self):
         self.active = False
         self.group_admin.close()
+        if self.group_lifecycle is not None:
+            self.group_lifecycle.cancel()
         self.rotation.stop.set()
         self.emergency.closed = True
         self.password_tasks.closed = True
@@ -458,9 +473,9 @@ class Ninja3:
         else:
             await self.owner_commands.run(event, name)
 
-    def account_paused(self, bot, account):
-        """Current durable task pause; future emergency checks must be ORed, never reset here."""
-        return self.password_tasks.is_paused(bot, account) or self.emergency.active(bot)
+    def account_paused(self, bot, account, *, group=None):
+        """A password task and either emergency scope can independently pause queries."""
+        return not self.emergency.current(bot, group) or self.password_tasks.is_paused(bot, account)
 
     async def password_receipt(self, bot, task):
         account = task['account']
@@ -472,6 +487,8 @@ class Ninja3:
         return await self.owner_private(bot, self.batch_summary(batch, detailed=True))
 
     async def emergency_receipt(self, bot, state):
+        if 'group' in state:
+            return await self.owner_private(bot, self.group_emergency_summary(state))
         return await self.owner_private(bot, self.emergency_summary(state))
 
     @staticmethod
@@ -520,18 +537,14 @@ class Ninja3:
             '请在主人菜单的「查看结果」逐个查看，或到后台「忍者必须死3」查看「紧急改密记录」。',
         ]
         if any(item.get('status') == 'not_submitted' and item.get('reason') == INTENT_KEY_UNAVAILABLE for item in items):
-            lines.append(
-                '有账号因改密暂不可用而尚未提交。请先按后台帮助恢复改密，再单独为该账号换密码。'
-            )
+            lines.append('有账号因改密暂不可用而尚未提交。请先按后台帮助恢复改密，再单独为该账号换密码。')
         if any(item.get('pending_save') for item in items):
             lines.append('请在后台对应账号的「查看详情」获取恢复命令。')
         verification = Counter(item['verification_status'] for item in items if 'verification_status' in item)
         if verification['available']:
             lines.append(f'服务端结果未知的账号中，当前可核验 {verification["available"]}，请在后台对应账号的「查看详情」获取核验命令。')
         if verification['key_unavailable']:
-            lines.append(
-                f'待原有改密设置恢复后核验 {verification["key_unavailable"]} 个账号。请按后台「查看详情」处理。'
-            )
+            lines.append(f'待原有改密设置恢复后核验 {verification["key_unavailable"]} 个账号。请按后台「查看详情」处理。')
         if any(status not in {'verified', 'verified_pending_save'} for status in verification):
             lines.append('服务端结果仍未知的账号，在结果明确前暂勿重新改密。')
         for key, label in (
@@ -564,10 +577,11 @@ class Ninja3:
         return await self.reply(event, content)
 
     async def emergency_command(self, event, command=None, *, expected=None, expected_accounts=None, allowed=None):
-        """Enter, inspect, or leave persistent emergency mode.
+        """Enter, inspect, or leave persistent global emergency mode.
 
-        Group invocations deliberately have no public acknowledgement.  A
-        non-owner is silent so the command cannot become a management oracle.
+        Enter, exit and interrupted continuation are two-step owner confirmations;
+        status is read-only. A non-owner is silent so the command cannot become a
+        management oracle.
         """
         if not self.is_owner(event):
             return
@@ -575,23 +589,319 @@ class Ninja3:
             return
         bot = event.appid
         command = command or (event.content or '').strip().split(maxsplit=1)[0]
+        if command == '忍3紧急状态':
+            await self._global_emergency_status(event, bot)
+        elif command in {'忍3紧急模式', '忍3退出紧急模式'}:
+            # The owner menu calls this adapter after consuming its own confirmation.
+            if expected is not None and allowed is not None and (command == '忍3退出紧急模式' or expected_accounts is not None):
+                try:
+                    message = await self._change_global_emergency(command == '忍3退出紧急模式', bot, expected, expected_accounts, allowed)
+                except EmergencyError as error:
+                    message = str(error)
+                await self._global_reply(event, message)
+                return
+            if event.is_group:
+                await self.owner_private(bot, f'请在与机器人的私聊中发送“{command}”，再确认操作。')
+                return
+            if not event.is_direct:
+                return
+            await self._global_emergency_action(event, 'exit' if command == '忍3退出紧急模式' else 'enter')
+
+    async def _global_reply(self, event, content, *, gate=None):
+        if event.is_group:
+            return await self.owner_private(event.appid, content)
+        return await self.reply(event, content, gate=gate)
+
+    async def _global_emergency_status(self, event, bot):
         try:
-            if command == '忍3紧急模式':
-                await self.emergency.enter(bot, expected=expected, expected_accounts=expected_accounts, allowed=allowed)
-                message = '紧急模式已开启，成员查询已暂停。请到后台「忍者必须死3」查看结果。'
-            elif command == '忍3紧急状态':
-                result = await self.emergency.status(bot)
-                status = {'active': '已开启', 'starting': '已开启', 'exited': '已退出'}.get(result['state'], '未开启')
-                message = f'紧急模式：{status}。\n{self.emergency_summary(result)}'
-            else:
-                await self.emergency.exit(bot, expected=expected, allowed=allowed)
-                message = '紧急模式已退出；未解决改密账号仍保持暂停，其他账号恢复查询。'
+            result = await self.emergency.status(bot)
+            status = {'active': '已开启', 'starting': '已开启', 'exited': '已退出'}.get(result['state'], '未开启')
+            message = f'紧急模式：{status}。\n{self.emergency_summary(result)}'
         except EmergencyError as error:
             message = str(error)
-        if event.is_group:
-            await self.owner_private(bot, message)
-        else:
-            await self.reply(event, message)
+        await self._global_reply(event, message)
+
+    async def _change_global_emergency(self, exiting, bot, expected, accounts, allowed):
+        if exiting:
+            await self.emergency.exit(bot, expected=expected, allowed=allowed)
+            return '紧急模式已退出；本群紧急模式和未解决的账号暂停仍独立生效。'
+        await self.emergency.enter(bot, expected=expected, expected_accounts=accounts, allowed=allowed)
+        return '紧急模式已开启，成员查询已暂停。发送“忍3紧急状态”查看处理进度。'
+
+    async def _global_emergency_action(self, event, action):
+        """Owner confirmation card adapter for the global text entry points."""
+        bot, actor = event.appid, event.raw_user_id
+
+        def authorized(click):
+            return (
+                self.active
+                and self.plugin_available(bot)
+                and click.appid == bot
+                and click.is_direct
+                and not click.is_group
+                and not click.is_channel
+                and click.raw_user_id == actor
+                and self.is_owner(click)
+            )
+
+        if not authorized(event):
+            return
+        try:
+            state = await self.emergency.status(bot)
+            transition = self.emergency.transition_state(state)
+            active = state['state'] in {'starting', 'active'}
+            if (action == 'exit' and not active) or (action == 'enter' and active and state['phase'] != 'interrupted'):
+                await self._global_emergency_status(event, bot)
+                return
+
+            async def snapshot():
+                if action == 'enter':
+                    return await self.emergency.review_entry(bot)
+                current = await self.emergency.status(bot)
+                return self.emergency.transition_state(current), None
+
+            initial = await snapshot()
+            if initial[0] != transition:
+                await self._global_reply(event, '全局紧急模式已变化，请重新操作')
+                return
+            if action == 'exit':
+                label = '退出全局紧急模式'
+                prompt = '退出后将解除全局暂停。本群紧急模式和未解决的账号暂停仍独立生效。'
+                confirm_label = '确认退出'
+            else:
+                continued = state['phase'] == 'interrupted'
+                label = '继续全局紧急改密' if continued else '开启全局紧急模式'
+                accounts = initial[1]
+                prompt = '全局查询仍暂停。' if continued else '开启后将暂停全部忍3成员查询。'
+                prompt += f'本次涉及 {len(accounts)} 个账号。'
+                if not self.password_change_ready(bot):
+                    prompt += '\n改密暂不可用。仍会暂停，请查看处理结果。'
+                confirm_label = '确认继续' if continued else '确认开启'
+
+            async def run(click, offered):
+                try:
+                    message = await self._change_global_emergency(action == 'exit', bot, *offered, lambda: authorized(click))
+                except EmergencyAccountsChangedError:
+                    await refresh(click)
+                    return
+                except EmergencyError as error:
+                    message = str(error)
+                    if action == 'exit':
+                        message += '\n' + self.emergency_summary(await self.emergency.status(bot))
+                if authorized(click):
+                    await self._global_reply(click, message, gate=lambda: authorized(click))
+
+            async def refresh(click, *, delivery_gate=None):
+                if not authorized(click):
+                    return
+                latest = await snapshot()
+                if action == 'enter' and latest[0] == transition and latest != initial:
+                    await self._global_reply(click, '账号范围已变化，请重新确认。')
+                    await self._global_emergency_action(click, action)
+                else:
+                    await self._global_reply(click, '全局紧急模式已变化，请重新操作')
+
+            async def unchanged():
+                return await snapshot() if authorized(event) else None
+
+            await self.confirmations.offer(
+                event,
+                prompt,
+                label=label,
+                state=unchanged,
+                run=run,
+                confirm_label=confirm_label,
+                emergency_action=True,
+                allowed=authorized,
+                on_changed=refresh,
+                fallback='请稍后重试',
+                expected_snapshot=initial,
+            )
+        except (EmergencyError, sqlite3.Error, OSError, RuntimeError, ValueError):
+            if authorized(event):
+                await self._global_reply(event, '全局紧急模式状态暂不可用，请稍后重试')
+
+    async def on_group_lifecycle(self, event):
+        """Observe native departures without treating QQ roles as permission."""
+        group = event.appid, event.group_openid
+        if event.event_type == 'GROUP_DEL_ROBOT':
+            self.group_departures[group] = uuid4().hex
+            self.departed_groups.add(group)
+        elif event.event_type == 'GROUP_ADD_ROBOT':
+            self.departed_groups.discard(group)
+        elif event.event_type == 'GROUP_MEMBER_REMOVE':
+            self.member_departures[(*group, event.member_openid)] = uuid4().hex
+
+    @staticmethod
+    def group_emergency_summary(state):
+        status = '已开启' if state['state'] in {'active', 'starting'} else '已退出' if state['state'] == 'exited' else '未开启'
+        counts = Counter(
+            '账号开放或共享范围变化，已跳过' if item.get('reason') == ACCOUNT_SCOPE_CHANGED else Ninja3.emergency_item_label(item, state['phase'])
+            for item in state['accounts']
+        )
+        progress = '，'.join(f'{label} {count}' for label, count in counts.items()) or '无账号'
+        if any(item.get('reason') == INTENT_KEY_UNAVAILABLE for item in state['accounts']):
+            progress += '。改密设置暂不可用，请联系主人'
+        if state['error'] == 'authority_lost':
+            progress += '。操作者资格或机器人在群状态已变化，未提交的请求已停止'
+        suffix = '。如需继续，请重新发送“忍3本群紧急模式”确认' if state['phase'] == 'interrupted' else ''
+        return f'本群紧急模式{status}。改密进度：{progress}{suffix}。'
+
+    async def group_emergency_gate(self, event):
+        bot, group, actor = event.appid, event.group_id, event.raw_user_id
+        if not group_admin.group_message(event):
+            return None
+        group_key = bot, group
+        actor_key = bot, group, actor
+
+        def departure_snapshot():
+            return (
+                *(self.group_departures.get(key) for key in (group_key, (bot, None))),
+                *(self.member_departures.get(key) for key in (actor_key, (bot, group, None), (bot, None, None), (bot, None, actor))),
+            )
+
+        initial_departures = departure_snapshot()
+        owner = self.is_owner(event)
+        try:
+            admin_gate = None if owner else await self.group_admin.emergency_gate(bot, group, actor)
+        except (BusinessError, sqlite3.Error, OSError, RuntimeError, ValueError):
+            return None
+
+        def authorized(click):
+            return (
+                self.active
+                and self.plugin_available(bot)
+                and click.appid == bot
+                and click.group_id == group
+                and click.raw_user_id == actor
+                and click.is_group
+                and not click.is_channel
+                and not group_admin.blocked(bot, group, actor)
+                and (self.is_owner(click) if owner else admin_gate())
+                and group_key not in self.departed_groups
+                and departure_snapshot() == initial_departures
+            )
+
+        return authorized if authorized(event) else None
+
+    async def group_emergency_action(self, event, action, *, menu_gate=None, authorized=None, expected=None):
+        """Use the same authorization at the card, confirmation and submission boundaries."""
+        bot, group = event.appid, event.group_id
+        if action not in {'enter', 'exit', 'status'}:
+            return
+        if authorized is None:
+            authorized = await self.group_emergency_gate(event)
+        if authorized is None or not authorized(event):
+            return
+
+        def deliverable(click):
+            return authorized(click) and (menu_gate is None or menu_gate(click))
+
+        try:
+            state = await self.emergency.status(bot, group=group)
+            transition = self.emergency.transition_state(state)
+            if expected is not None and transition != expected:
+                await self.reply(event, '本群紧急模式已变化，请重新打开菜单', gate=lambda: deliverable(event))
+                return
+            active = state['state'] in {'starting', 'active'}
+            if action == 'status' or (action == 'exit' and not active) or (action == 'enter' and active and state['phase'] != 'interrupted'):
+                await self.reply(event, self.group_emergency_summary(state), gate=lambda: deliverable(event))
+                return
+
+            async def snapshot():
+                if action == 'enter':
+                    return await self.emergency.review_entry(bot, group=group)
+                current = await self.emergency.status(bot, group=group)
+                return self.emergency.transition_state(current), None
+
+            initial = await snapshot()
+            if initial[0] != transition:
+                await self.reply(event, '本群紧急模式已变化，请重新操作', gate=lambda: deliverable(event))
+                return
+            if action == 'exit':
+                label = '退出本群紧急模式'
+                prompt = '退出后将解除本群暂停。全局紧急模式和未解决的账号暂停仍独立生效。'
+                confirm_label = '确认退出'
+            else:
+                continued = state['phase'] == 'interrupted'
+                label = '继续本群紧急改密' if continued else '开启本群紧急模式'
+                accounts = initial[1]
+                shared = sum(bool(groups) for _, _, groups in accounts)
+                prompt = '本群查询仍暂停。' if continued else '开启后将暂停本群成员查询。'
+                prompt += f'本次有 {len(accounts)} 个开放且启用的账号，其中 {shared} 个也在其他群使用。'
+                if shared:
+                    prompt += '改密后，其他群使用的旧密码也会失效。'
+                if not self.password_change_ready(bot):
+                    prompt += '\n改密暂不可用。本群仍会暂停，请查看处理结果。'
+                confirm_label = '确认继续' if continued else '确认开启'
+
+            async def run(click, offered):
+                try:
+                    if action == 'exit':
+                        await self.emergency.exit(bot, group=group, expected=offered[0], allowed=lambda: authorized(click))
+                        remaining = []
+                        if self.emergency.active(bot):
+                            remaining.append('全局紧急模式')
+                        paused = self.password_tasks.paused_accounts(bot)
+                        if paused is None or any(
+                            a['enabled'] and group in (a['open_groups'] or []) and a['id'] in paused
+                            for a in await self.store.project(bot, 'accounts', DIRECTORY)
+                        ):
+                            remaining.append('账号暂停')
+                        message = '本群紧急模式已退出。'
+                        if remaining:
+                            message += '仍生效：' + '、'.join(remaining) + '。'
+                    else:
+                        await self.emergency.enter(bot, group=group, expected=offered[0], expected_accounts=offered[1], allowed=lambda: authorized(click))
+                        message = '本群紧急模式已开启，成员查询已暂停。发送“忍3本群紧急状态”查看处理进度。'
+                except EmergencyAccountsChangedError:
+                    await refresh(click)
+                    return
+                except EmergencyError as error:
+                    message = str(error)
+                    if action == 'exit':
+                        message += '\n' + self.group_emergency_summary(await self.emergency.status(bot, group=group))
+                if authorized(click):
+                    await self.reply(click, message, gate=lambda: authorized(click))
+
+            async def refresh(click, *, delivery_gate=None):
+                if not authorized(click):
+                    return
+
+                def gate():
+                    return authorized(click) and (delivery_gate is None or delivery_gate())
+
+                latest = await snapshot()
+                if action == 'enter' and latest[0] == transition and latest != initial:
+                    await self.reply(click, '账号范围或共享情况已变化，请重新确认。', gate=gate)
+                    if gate():
+                        await self.group_emergency_action(
+                            click, action, menu_gate=menu_gate if delivery_gate is not None else None,
+                            authorized=authorized, expected=transition,
+                        )
+                else:
+                    await self.reply(click, '本群紧急模式已变化，请重新操作', gate=gate)
+
+            async def unchanged():
+                return await snapshot() if authorized(event) else None
+
+            await self.group_confirmations.offer(
+                event,
+                prompt,
+                label=label,
+                state=unchanged,
+                run=run,
+                confirm_label=confirm_label,
+                emergency_action=True,
+                allowed=authorized,
+                on_changed=refresh,
+                fallback='请在本群更新 QQ 后重试',
+                expected_snapshot=initial,
+                delivery_gate=(lambda: menu_gate(event)) if menu_gate is not None else None,
+            )
+        except (EmergencyError, sqlite3.Error, OSError, RuntimeError, ValueError):
+            if authorized(event):
+                await self.reply(event, '本群紧急模式状态暂不可用，请稍后重试', gate=lambda: deliverable(event))
 
     @staticmethod
     def password_summary(task):
@@ -714,10 +1024,7 @@ class Ninja3:
             else:
                 task = await self.password_tasks.get(bot, argument)
             # Group acknowledgement contains no detailed remote result or credentials.
-            content = (
-                '改密请求已记录，请在主人私聊或后台查看结果。'
-                if event.is_group else f'{self.password_summary(task)}\n任务编号 {task["id"]}'
-            )
+            content = '改密请求已记录，请在主人私聊或后台查看结果。' if event.is_group else f'{self.password_summary(task)}\n任务编号 {task["id"]}'
             await self.management_reply(event, content)
         except TaskError as error:
             await self.management_reply(event, PASSWORD_UNAVAILABLE if isinstance(error, IntentKeyUnavailableError) else str(error))
@@ -762,7 +1069,7 @@ class Ninja3:
     async def query(self, event, name=None, *, resource=None, page=0, menu=None):
         """``name=None`` lists the names; otherwise answers that account in this group."""
         bot, group, member = event.appid, event.group_id, event.raw_user_id
-        if not self.emergency.current(bot):
+        if not self.emergency.current(bot, group if event.is_group else None):
             if self.is_owner(event):
                 await self.owner_private(bot, '紧急模式已开启，成员查询暂停')
             return
@@ -787,9 +1094,7 @@ class Ninja3:
             if paused is None:
                 await self.reply(event, UNAVAILABLE)
                 return
-            directory = [
-                a for a in await self.store.project(bot, 'accounts', DIRECTORY) if a['enabled'] and group in (a['open_groups'] or [])
-            ]
+            directory = [a for a in await self.store.project(bot, 'accounts', DIRECTORY) if a['enabled'] and group in (a['open_groups'] or [])]
             accounts = [a for a in directory if a['id'] not in paused]
             if name is None and resource is None:
                 available = []
@@ -851,6 +1156,7 @@ class Ninja3:
             log.error(f'[{bot}] 账号查询暂不可用: {type(error).__name__}')
             await self.reply(event, '账号查询暂不可用，请联系主人')
             return
+
         # Final gate: after this plugin's last await and again after Sender's preparation.
         def gate():
             return self.current(event, revision, acl, decisions, menu, account_snapshot=[record])
@@ -897,7 +1203,7 @@ class Ninja3:
             self.unchanged(event.appid, revision)
             and self.plugin_available(event.appid)
             and self.access_provider() is acl
-            and self.emergency.current(event.appid)
+            and self.emergency.current(event.appid, event.group_id)
             and all(acl.decision_current(event.appid, d) for d in decisions)
             and (menu is None or self.menu_current(event, menu))
             and (not account_ids or self._accounts_current(event.appid, account_ids))
@@ -906,7 +1212,7 @@ class Ninja3:
 
     def _accounts_current(self, bot, account_ids):
         paused = self.password_tasks.paused_accounts(bot)
-        return self.emergency.current(bot) and paused is not None and not (set(account_ids) & paused)
+        return paused is not None and not (set(account_ids) & paused)
 
     @staticmethod
     def plugin_available(bot):
@@ -927,7 +1233,7 @@ class Ninja3:
             and self.plugin_available(event.appid)
             and event.is_group
             and not event.is_channel
-            and self.emergency.current(event.appid)
+            and self.emergency.current(event.appid, event.group_id)
             and menu['bot'] == event.appid
             and menu['group'] == event.group_id
             and menu['expires_at'] > self.clock()
@@ -944,7 +1250,7 @@ class Ninja3:
             'actions': [action for _, action in items],
         }
 
-        # Shared group menu: no creator identity or credentials are retained.
+        # Query selections are shared. Scoped management actions carry their own gate.
         def check():
             return self.menu_current(event, session) and current()
 
@@ -978,7 +1284,7 @@ class Ninja3:
                 return (
                     self.unchanged(bot, revision)
                     and self.plugin_available(bot)
-                    and self.emergency.current(bot)
+                    and self.emergency.current(bot, group)
                     and self.access_provider() is acl
                     and acl.active
                     and acl.generation == snapshot['generation']
@@ -987,11 +1293,21 @@ class Ninja3:
                     and (bot, CONSUMER) not in acl.scope_pending
                     and event.raw_user_id not in get_blacklist_map(bot, 'user')
                     and group not in get_blacklist_map(bot, 'group')
+                    and (emergency_allowed is None or emergency_allowed(event))
                 )
 
             items = [('账号列表', {'kind': 'list'})]
-            if self.is_owner(event):
-                items += [('修改密码', {'manage': '修改密码'}), ('紧急模式', {'manage': '紧急模式'}), ('主人菜单', {'manage': '主人菜单'})]
+            owner = self.is_owner(event)
+            emergency_allowed = await self.group_emergency_gate(event)
+            if owner:
+                items.append(('修改密码', {'manage': '修改密码'}))
+            if emergency_allowed is not None:
+                state = await self.emergency.status(bot, group=group)
+                items.append(('紧急模式', {
+                    'manage': '紧急模式', 'allowed': emergency_allowed, 'owner_only': owner, 'expected': self.emergency.transition_state(state),
+                }))
+            if owner:
+                items.append(('主人菜单', {'manage': '主人菜单'}))
             await self.offer(event, '忍者必须死3 菜单', items, current)
             return True
         except (BusinessError, RuntimeError, ValueError, sqlite3.Error, OSError):
@@ -1008,11 +1324,17 @@ class Ninja3:
             return
         action = menu['actions'][number - 1]
         if 'manage' in action:
-            if not self.is_owner(event):
+            emergency_allowed = action.get('allowed') if action['manage'] == '紧急模式' else None
+            if emergency_allowed is not None and not emergency_allowed(event):
+                message = '仅主人可以管理' if action['owner_only'] and not self.is_owner(event) else '菜单已失效，请重新发送：菜单'
+                await self.reply(event, message)
+                return
+            if emergency_allowed is None and not self.is_owner(event):
                 await self.reply(event, '仅主人可用' if action['manage'] == '主人菜单' else '仅主人可以管理')
                 return
             if action['manage'] == '主人菜单':
                 from core.application import get_app
+
                 app = get_app()
                 menu = app.module_manager.get('owner_menu') if app and app.module_manager else None
                 if menu:
@@ -1035,8 +1357,14 @@ class Ninja3:
             def gate():
                 return self.menu_current(event, menu) and self.is_owner(event) and self.scope_current(event, revision, acl, snapshot)
 
-            if action['manage'] == '紧急模式':
-                await self.reply(event, '请在主人私聊打开「主人菜单 → 忍3 → 紧急换密码」确认。', gate=gate)
+            if emergency_allowed is not None:
+                await self.group_emergency_action(
+                    event,
+                    'enter',
+                    authorized=emergency_allowed,
+                    expected=action['expected'],
+                    menu_gate=lambda click: self.menu_current(click, menu) and self.scope_current(click, revision, acl, snapshot),
+                )
             else:
                 await self.reply(event, action['manage'] + '尚未交付，当前不可用', gate=gate)
         else:
@@ -1053,7 +1381,7 @@ class Ninja3:
                 self.plugin_available(event.appid)
                 and self.access_provider() is acl
                 and acl.active
-                and self.emergency.current(event.appid)
+                and self.emergency.current(event.appid, event.group_id)
                 and (event.appid, CONSUMER) not in acl.scope_pending
                 and self.unchanged(event.appid, revision)
                 and opened
@@ -1072,7 +1400,7 @@ class Ninja3:
             and self.plugin_available(event.appid)
             and self.access_provider() is acl
             and acl.active
-            and self.emergency.current(event.appid)
+            and self.emergency.current(event.appid, event.group_id)
             and state is not None
             and acl.generation == snapshot['generation']
             and state['version'] == snapshot['version']
@@ -1127,11 +1455,11 @@ class Ninja3:
             ):
                 await self.group_admin.confirmations.click(event, admin_confirm[1] == 'ok', admin_confirm[2])
             return
+        group_scene = event.is_group and event.group_id and raw.get('scene') == 'group' and raw.get('chat_type', 1) == 1
+        direct_scene = event.is_direct and not event.group_id and raw.get('scene') == 'c2c' and raw.get('chat_type') == 2
         if not (
             raw.get('type') in {11, 12}
-            and raw.get('scene') == 'group'
-            and raw.get('chat_type', 1) == 1
-            and event.group_id
+            and (group_scene or direct_scene)
             and event.raw_user_id
             and raw.get('application_id', event.appid) == event.appid
             and not event.channel_id
@@ -1143,6 +1471,18 @@ class Ninja3:
         confirm = re.fullmatch(r'n3:(ok|no):([0-9a-f]{32})', event.content or '')
         if confirm:
             await self.confirmations.click(event, confirm[1] == 'ok', confirm[2])
+            return
+        group_confirm = re.fullmatch(r'n3:group:(ok|no):([0-9a-f]{32})', event.content or '')
+        if group_confirm:
+            if (
+                group_scene
+                and raw.get('application_id') == event.appid
+                and raw.get('group_openid') == event.group_id
+                and raw.get('group_member_openid') == event.raw_user_id
+            ):
+                await self.group_confirmations.click(event, group_confirm[1] == 'ok', group_confirm[2])
+            return
+        if not group_scene:
             return
         match = re.fullmatch(r'n3:([0-9a-f]{32}):([1-9][0-9]?)', event.content or '')
         if match:

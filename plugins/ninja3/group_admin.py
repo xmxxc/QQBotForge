@@ -89,6 +89,7 @@ class GroupAdmins:
         self.plugin = plugin
         self.generation = uuid4().hex
         self.source = self.subscription = None
+        self.authority_records = {}
         self.confirmations = owner_commands.Confirmations(plugin, prefix='n3:admin', menu=True, authorized=self.confirmation_actor)
 
     def attach(self):
@@ -139,8 +140,12 @@ class GroupAdmins:
                 await self.save(bot, group, record)
 
     async def save(self, bot, group, record):
+        key = bot, group
+        # Gate in-flight emergency submissions while the authorization write settles.
+        self.authority_records[key] = None
         with self.plugin.writing(bot):
             await self.plugin.store.put(bot, COLLECTION, group, record)
+        self.authority_records[key] = record
 
     async def verified(self, bot, group):
         source = self.attach()
@@ -285,6 +290,33 @@ class GroupAdmins:
             )
 
         return current_gate
+
+    async def emergency_gate(self, bot, group, actor):
+        """Bind a long-running operation to its grant, switch and member facts."""
+        stamp, _, source, proof = await self._authority(bot, group, actor, 'emergency')
+        key = bot, group
+
+        def current():
+            module = self.plugin.access_provider()
+            if not (
+                self.plugin.active and self.plugin.plugin_available(bot)
+                and module is not None and module.active and module.group_state() is source
+                and self.source is source and source.fact_current(proof)
+                and actor not in owner_ids(bot) and not blocked(bot, group, actor)
+            ):
+                return False
+            if key not in self.authority_records:
+                return True
+            record = self.authority_records[key]
+            if record is None:
+                return False
+            grant = record['members'].get(actor) or {}
+            return (
+                grant.get('active') is True and grant.get('version') == stamp.grant
+                and self.switches(record)['emergency'] == [True, stamp.switch]
+            )
+
+        return current
 
     async def _targets(self, bot, group, ids=None):
         records = await self.plugin.store.project(bot, 'groups', ('group', 'enabled', 'scope_version'))

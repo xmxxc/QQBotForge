@@ -14,7 +14,7 @@ from account_host import account_host as account_host  # noqa: F401
 from cryptography.fernet import Fernet
 from test_access_control import access_host as access_host  # noqa: F401
 from test_ninja3 import ninja as ninja  # noqa: F401
-from test_ninja3_emergency import private_messages, wait_emergency
+from test_ninja3_emergency import confirm_global, private_messages, wait_emergency
 from test_ninja3_password_tasks import OLD, FakeCenter, task_info
 from test_ninja3_password_tasks import changing as changing  # noqa: F401
 from test_ninja3_password_tasks import forbid_game_network as forbid_game_network  # noqa: F401
@@ -95,7 +95,7 @@ async def test_owner_can_verify_from_the_real_emergency_page_after_key_recovery(
         host.tasks.verifier = verifier
 
     host.tasks.verifier = verifier
-    await host.event('忍3紧急模式', user='owner-a', group='group-a')
+    await confirm_global(host, '忍3紧急模式')
     await wait_emergency(host)
     receipt = (await private_messages(host))[-1]
     assert (await host.ninja_api('GET', 'emergency', authenticated=False))[0] == 401

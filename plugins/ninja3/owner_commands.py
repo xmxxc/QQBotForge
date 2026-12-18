@@ -18,6 +18,7 @@ from . import service
 log = get_logger(PLUGIN, '忍者必须死3')
 COMMANDS = ('授权', '撤销', '拉黑', '解除拉黑', '为什么', '确认在群')
 CONFIRM_TTL = 300
+_UNSET = object()
 WHY = {
     'no_explicit_permission': '未授权，可发送“授权 @成员”',
     'expired': '授权已到期',
@@ -66,13 +67,34 @@ class Confirmations:
             if predicate(request):
                 del self.pending[token]
 
-    async def offer(self, event, prompt, *, label, state, run, business_group=None, fallback='可在后台授权管理页面操作', initiator='发起的主人'):
+    async def offer(
+        self,
+        event,
+        prompt,
+        *,
+        label,
+        state,
+        run,
+        business_group=None,
+        initiator='发起的主人',
+        fallback='可在后台授权管理页面操作',
+        confirm_label='确认',
+        emergency_action=False,
+        allowed=None,
+        on_changed=None,
+        expected_snapshot=_UNSET,
+        delivery_gate=None,
+    ):
         """``state`` returns a comparable snapshot; ``run`` receives the click and snapshot."""
         plugin = self.plugin
         now = plugin.clock()
         self.pending = {key: value for key, value in self.pending.items() if value['expires_at'] > now}
         try:
             snapshot = await state()
+            if expected_snapshot is not _UNSET and snapshot != expected_snapshot:
+                if on_changed is not None:
+                    await on_changed(event, delivery_gate=delivery_gate)
+                return
         except TargetStateChangedError:
             await plugin.reply(event, self.changed(label))
             return
@@ -87,20 +109,33 @@ class Confirmations:
             'snapshot': snapshot,
             'state': state,
             'run': run,
+            'emergency_action': emergency_action,
+            'allowed': allowed,
+            'on_changed': on_changed,
         }
         # The group allowlist is a UI restriction. Every click is authenticated below.
         permission = {'list': [event.raw_user_id]} if event.group_id else {}
         buttons = [
             [
-                {'text': '确认', 'type': 1, 'data': f'{self.prefix}:ok:{token}', **permission},
+                {'text': confirm_label, 'type': 1, 'data': f'{self.prefix}:ok:{token}', **permission},
                 {'text': '取消', 'type': 1, 'data': f'{self.prefix}:no:{token}', **permission},
             ]
         ]
+        def can_deliver():
+            return (allowed is None or allowed(event)) and (delivery_gate is None or delivery_gate())
+
+        send_options = {'gate': can_deliver} if allowed is not None or delivery_gate is not None else {}
         markdown = cfg.get_bot_setting(event.appid, 'message.use_markdown', True)
-        if markdown and await plugin.reply(event, f'{prompt}\n五分钟内有效，仅{initiator}可以确认', buttons=buttons) != 'failed':
-            return  # sent or unknown: the buttons may be live, never duplicate.
+        if markdown:
+            actor = '发起人' if allowed is not None else initiator
+            outcome = await plugin.reply(event, f'{prompt}\n五分钟内有效，仅{actor}可以确认', buttons=buttons, **send_options)
+            if outcome in {'stale', 'unavailable'}:
+                self.pending.pop(token, None)
+                return
+            if outcome != 'failed':
+                return  # sent or unknown: the buttons may be live, never duplicate.
         self.pending.pop(token, None)
-        await plugin.reply(event, f'按钮暂不可用，本次{label}未执行；{fallback}')
+        await plugin.reply(event, f'按钮暂不可用，本次{label}未执行；{fallback}', **send_options)
 
     async def click(self, event, accepted, token):
         plugin = self.plugin
@@ -113,7 +148,7 @@ class Confirmations:
             and request['bot'] == event.appid
             and request['group'] == event.group_id
             and request['owner'] == event.raw_user_id
-            and self.authorized(event, request)
+            and (request['allowed'](event) if request['allowed'] is not None else self.authorized(event, request))
         ):
             # Someone else's click never consumes the owner's request.
             await plugin.reply(event, '已失效')
@@ -123,7 +158,7 @@ class Confirmations:
         if not accepted:
             await plugin.reply(event, f'已取消{label}')
             return
-        if not self.menu and plugin.emergency.active(event.appid):
+        if not self.menu and not request['emergency_action'] and plugin.emergency.active(event.appid):
             await plugin.owner_private(event.appid, '紧急模式已开启，成员查询与授权操作暂停')
             return
         try:
@@ -137,7 +172,9 @@ class Confirmations:
             log.error(f'[{event.appid}] {label}确认失败: {type(error).__name__}')
             await plugin.reply(event, f'{label}未完成：授权或群状态暂不可用，请检查后台')
             return
-        if changed:
+        if changed and request['on_changed'] is not None:
+            await request['on_changed'](event)
+        elif changed:
             await plugin.reply(event, self.changed(label))
 
 
@@ -217,7 +254,9 @@ class OwnerCommands:
                 'facts': facts,
                 'proof': proof,
                 'member': member,
-                'who': await service.member_label(bot, member, next((m.get('username') or '' for m in event.mentions if isinstance(m, dict) and m.get('id') == member), '')),
+                'who': await service.member_label(
+                    bot, member, next((m.get('username') or '' for m in event.mentions if isinstance(m, dict) and m.get('id') == member), '')
+                ),
                 'where': await display_group(bot, group),
             }
             await getattr(self, METHODS[name])(target)
@@ -254,19 +293,30 @@ class OwnerCommands:
         if not plugin.is_owner(event):
             await plugin.reply(event, '仅主人可用')
             return
-        await getattr(self, METHODS[name])({
-            'event': event, 'group': group, 'member': member, 'acl': acl,
-            'facts': facts, 'proof': proof, 'confirmations': confirmations,
-            'who': await service.member_label(bot, member), 'where': await display_group(bot, group),
-        })
+        await getattr(self, METHODS[name])(
+            {
+                'event': event,
+                'group': group,
+                'member': member,
+                'acl': acl,
+                'facts': facts,
+                'proof': proof,
+                'confirmations': confirmations,
+                'who': await service.member_label(bot, member),
+                'where': await display_group(bot, group),
+            }
+        )
 
     async def confirm_present(self, t, command):
         """Use the owner's command in this group as in-group evidence; a member's message never is."""
         event, proof = t['event'], t['proof']
         if proof['usable'] and (proof['member'] or {}).get('status') == 'present':
             return proof
-        evidence = (f'主人在主人菜单选择“{command}”（消息 {event.message_id or "未知"}）'
-                    if 'group' in t else f'主人在本群发送“{command} @成员”（消息 {event.message_id or "未知"}）')
+        evidence = (
+            f'主人在主人菜单选择“{command}”（消息 {event.message_id or "未知"}）'
+            if 'group' in t
+            else f'主人在本群发送“{command} @成员”（消息 {event.message_id or "未知"}）'
+        )
         confirmed = await t['facts'].confirm_member(event.appid, t.get('group', event.group_id), t['member'], evidence=evidence[:1000])
         if not confirmed.get('reliable'):
             await self.plugin.reply(event, f'{command}待处理：成员在群事实未能确认，请稍后重试')
@@ -339,9 +389,19 @@ class OwnerCommands:
             stable = {
                 key: decision.get(key)
                 for key in (
-                    'allowed', 'reason', 'valid_until', 'sources', 'denies',
-                    'membership', 'cycle', 'role', 'fact_kind', 'version',
-                    'generation', 'function_revision', 'shared_revision',
+                    'allowed',
+                    'reason',
+                    'valid_until',
+                    'sources',
+                    'denies',
+                    'membership',
+                    'cycle',
+                    'role',
+                    'fact_kind',
+                    'version',
+                    'generation',
+                    'function_revision',
+                    'shared_revision',
                 )
             }
             fact = proof.get('member') or {}
@@ -353,9 +413,12 @@ class OwnerCommands:
                 'member_role': fact.get('member_role'),
             }
             if menu:
-                stable['menu_ready'] = (confirmations.plugin.ninja(bot) is plugin
-                                        and plugin.access_provider() is acl and acl.group_state() is facts
-                                        and not plugin.emergency.active(bot))
+                stable['menu_ready'] = (
+                    confirmations.plugin.ninja(bot) is plugin
+                    and plugin.access_provider() is acl
+                    and acl.group_state() is facts
+                    and not plugin.emergency.active(bot)
+                )
                 if not stable['menu_ready']:
                     raise TargetStateChangedError
                 stable['fact_revision'] = {key: proof.get(key) for key in ('generation', 'version', 'recovery_revision', 'writer_revision')}
@@ -377,9 +440,17 @@ class OwnerCommands:
                     member=member,
                     _expected_version=offered_state['version'],
                     _expected_valid_until=offered_state['valid_until'],
-                    _expected_fact={key: write_proof.get(key) for key in (
-                        'bot', 'group', 'generation', 'version', 'recovery_revision', 'writer_revision',
-                    )},
+                    _expected_fact={
+                        key: write_proof.get(key)
+                        for key in (
+                            'bot',
+                            'group',
+                            'generation',
+                            'version',
+                            'recovery_revision',
+                            'writer_revision',
+                        )
+                    },
                 )
             except ValueError as error:
                 if str(error) == '授权状态已变化':
@@ -400,7 +471,13 @@ class OwnerCommands:
             await self.plugin.reply(event, broad_hint if broad else f'{t["who"]}不在 {t["where"]} 的忍3拒绝名单中')
             return
         await acl.manage_access(
-            bot, service.CONSUMER, 'allow', function=service.FUNCTION, group=group, member=member, _expected_version=decision['version'],
+            bot,
+            service.CONSUMER,
+            'allow',
+            function=service.FUNCTION,
+            group=group,
+            member=member,
+            _expected_version=decision['version'],
         )
         log.info(f'[{bot}] 解除拉黑 group={group} member={member}')
         summary = f'已解除 {t["who"]}在 {t["where"]} 的忍3拉黑'
