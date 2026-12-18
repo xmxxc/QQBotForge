@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>受管运维</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body { font: 1rem/1.6 system-ui, sans-serif; margin: 0; }
+    main { max-width: 42rem; padding: 1.5rem; }
+    button { font: inherit; padding: .35rem .8rem; cursor: pointer; }
+    button:disabled { cursor: default; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>受管运维</h1>
+    <h2>停止机器人服务</h2>
+    <p>停机将影响此服务管理的所有机器人，后台也会断开。服务会保持停止，直到运维人员重新启动或下次正常开机。</p>
+    <button id="stop" type="button">停止机器人服务…</button>
+    <p id="result" role="status"></p>
+  </main>
+  <script>
+    const button = document.getElementById('stop');
+    const result = document.getElementById('result');
+
+    button.addEventListener('click', async () => {
+      if (button.disabled || !window.confirm('确定停止机器人服务？此服务管理的所有机器人将下线。')) {
+        return;
+      }
+
+      button.disabled = true;
+      result.textContent = '正在登记停机…';
+      try {
+        const response = await fetch('/api/bot/stop', {
+          method: 'POST',
+          mode: 'same-origin',
+          credentials: 'same-origin',
+          redirect: 'error',
+          signal: AbortSignal.timeout(15000),
+        });
+        const body = await response.json();
+        if (response.ok && body.success === true) {
+          result.textContent = '已登记停机，等待运维重新启动。';
+          return;
+        }
+        if (!response.ok && body.success === false) {
+          const detail = body.error || body.message || '';
+          if (response.status === 409) {
+            result.textContent = '停机功能不可用。' + detail;
+          } else if (response.status >= 500) {
+            result.textContent = '服务器报告停机登记出错。' + detail + '。请通过运维渠道核对服务状态。';
+          } else {
+            result.textContent = '服务器拒绝停机请求。' + detail;
+            button.disabled = false;
+          }
+          return;
+        }
+        throw new Error('Unexpected shutdown response');
+      } catch {
+        result.textContent = '无法确认停机结果。请先通过运维渠道核对服务状态。';
+      }
+    });
+  </script>
+</body>
+</html>
