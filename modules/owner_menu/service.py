@@ -370,7 +370,10 @@ class OwnerMenu:
             # 'recover' confirms every known group like the startup card's 'recover_all'.
             await self.recover(event, group, confirm=kind != 'rebuild')
         elif kind == 'access':
-            rows = [[(label, ('list', key, 0))] for label, key in [('成员列表', 'members'), ('授权列表', 'grants'), ('拉黑列表', 'denies'), ('未授权查询通知', 'notices')]]
+            rows = [
+                [('成员列表', ('list', 'members', 0)), ('授权列表', ('list', 'grants', 0))],
+                [('拉黑列表', ('list', 'denies', 0)), ('未授权查询通知', ('list', 'notices', 0))],
+            ]
             if self.ninja(bot):
                 admin_list, admin_settings = ('admins', 0), ('admin_switches',)
                 if not group:
@@ -542,12 +545,12 @@ class OwnerMenu:
             nav.append(('上一页', (kind, page - 1)))
         if (page + 1) * 4 < count:
             nav.append(('下一页', (kind, page + 1)))
-        if nav:
-            rows.append(nav)
+        # QQ allows five rows. Keep the fifth for all controls on a full page.
         if granting:
-            rows.append([('返回', ('admins', 0))])
+            nav.append(('返回', ('admins', 0)))
         else:
-            rows.extend([[('授权管理员', ('admin_add', 0))], back])
+            nav.extend([('授权管理员', ('admin_add', 0)), *back])
+        rows.append(nav)
         title = f'{where} · ' + ('选择授权成员' if granting else '管理员列表')
         if not entries:
             title += '\n当前没有可选成员' if granting else '\n本群暂无管理员'
