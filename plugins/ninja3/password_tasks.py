@@ -977,9 +977,11 @@ class PasswordTasks:
             raise TaskError('仅尚未提交或远端明确拒绝的任务可以重试或放弃；未知结果保持暂停')
         return task
 
-    async def cancel(self, bot: str, key: str) -> Record:
+    async def cancel(self, bot: str, key: str, *, selection_guard: Callable[[Record], None] | None = None) -> Record:
         def mark(conn: sqlite3.Connection) -> tuple[Record, bool]:
             task = self._read(conn, bot, key)
+            if selection_guard is not None:
+                selection_guard(task)
             if task['cancel_requested'] or task['state'] == 'completed':
                 return task, False
             task['cancel_requested'] = True

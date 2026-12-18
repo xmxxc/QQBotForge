@@ -82,6 +82,7 @@ class Confirmations:
         emergency_action=False,
         allowed=None,
         on_changed=None,
+        before_cancel=None,
         on_cancel=None,
         expected_snapshot=_UNSET,
         delivery_gate=None,
@@ -115,6 +116,7 @@ class Confirmations:
             'allowed': allowed,
             'on_changed': on_changed,
             'after': after,
+            'before_cancel': before_cancel,
             'on_cancel': on_cancel,
         }
         # The group allowlist is a UI restriction. Every click is authenticated below.
@@ -161,6 +163,17 @@ class Confirmations:
         del self.pending[token]
         label = request['label']
         if not accepted:
+            # Commit any pending selection before acknowledging; on_cancel is for follow-up UI.
+            if request['before_cancel'] is not None:
+                try:
+                    await request['before_cancel']()
+                except TargetStateChangedError:
+                    await plugin.reply(event, self.changed(label))
+                    return
+                except (ValueError, RuntimeError, sqlite3.Error, OSError) as error:
+                    log.error(f'[{event.appid}] {label}取消失败: {type(error).__name__}')
+                    await plugin.reply(event, f'{label}取消未完成，请检查后台')
+                    return
             await plugin.reply(event, f'已取消{label}')
             if request['after'] is not None:
                 await request['after'](event)

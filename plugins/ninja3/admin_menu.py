@@ -242,6 +242,18 @@ class AdminMenu:
             await validate()
             return {'authority': stamp}
 
+        async def cancel():
+            gate = await validate()
+
+            # Repeated cards can share one selection. A confirmation on another
+            # card must not turn this click into a stop request for a live job.
+            def selection_guard(current):
+                if (current['state'], current.get('admin_group'), current['actor']) != ('selected', group, actor) or not gate():
+                    raise TargetStateChangedError
+
+            jobs = plugin.password_batches if batch else plugin.password_tasks
+            await jobs.cancel(bot, job['id'], selection_guard=selection_guard)
+
         async def run(click, _snapshot):
             gate = await validate()
 
@@ -270,6 +282,8 @@ class AdminMenu:
                     if started['id'] != job['id']:
                         await plugin.reply(click, '该账号已有未结束的改密任务')
                         return
+                if started['state'] == 'cancelled':
+                    raise TargetStateChangedError
                 await self.receipt(click, plan, started['id'])
             except TaskError:
                 await plugin.reply(click, '改密暂未完成，请重新打开管理员菜单')
@@ -281,6 +295,7 @@ class AdminMenu:
             label=label,
             state=state,
             run=run,
+            before_cancel=cancel,
             business_group=group,
             initiator='发起人',
             fallback='请重新打开管理员菜单',

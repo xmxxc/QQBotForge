@@ -464,11 +464,13 @@ class PasswordBatches:
 
     # ---------- cancellation and shutdown ----------
 
-    async def cancel(self, bot: str, key: str, *, guard=None) -> Record:
+    async def cancel(self, bot: str, key: str, *, guard=None, selection_guard: Callable[[Record], None] | None = None) -> Record:
         def mark(conn: sqlite3.Connection) -> Record:
             if guard is not None:
                 guard(conn)
             batch = self._read(conn, bot, key)
+            if selection_guard is not None:
+                selection_guard(batch)
             if batch['state'] in {'selected', 'running'}:
                 self._unstarted(batch).update(state='cancelled', cancel_requested=True, sealed_password=None)
                 self._save(conn, bot, batch)
