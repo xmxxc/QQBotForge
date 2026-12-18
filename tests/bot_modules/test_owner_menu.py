@@ -14,6 +14,7 @@ from test_ninja3_password_tasks import changing as changing  # noqa: F401
 from test_ninja3_password_tasks import forbid_game_network as forbid_game_network  # noqa: F401
 
 from core.message.keyboard import build_keyboard
+from plugins.ninja3.storage import ROTATION_COLLECTION
 
 ROOT = Path(__file__).absolute().parents[2]
 
@@ -160,7 +161,7 @@ async def test_account_rotation_switches_and_qq_button_format(menu, group):
     assert '另一个 Bot 的账号' not in str(messages)
     assert '账号A' in str(messages) and '账号B' in str(messages)
     messages += await press(h, '选择 1', group=group)
-    assert '定时改密：关闭' in str(messages) and '查密后延时改密：关闭' in str(messages)
+    assert '定时改密：关闭（每周五 03:00，北京时间）' in str(messages) and '查密后延时改密：关闭' in str(messages)
     buttons = h.sender.keyboards[-1]
     assert_button_permissions(buttons, {'type': 0, 'specify_user_ids': ['owner-a']} if group else {'type': 2})
     wire = build_keyboard(buttons, 'bot-a')['content']['rows']
@@ -169,10 +170,22 @@ async def test_account_rotation_switches_and_qq_button_format(menu, group):
             assert entry['action']['type'] == 1
             assert re.fullmatch(r'om:[0-9a-f]{32}:[0-9]{1,2}', entry['action']['data'])
 
+    turn_on = button(h, '开启定时改密')
     messages += await press(h, '开启定时改密', group=group)
-    assert '先到后台填写有效的五段 cron' in str(messages)
-    assert (await h.ninja_api('GET', path))[1]['data']['cron_enabled'] is False
+    assert '定时改密：开启（每周五 03:00，北京时间）' in str(messages)
+    assert (await h.ninja_api('GET', path))[1]['data']['cron_enabled'] is True
+    store = h.ninja().store
+    enabled = await store.get('bot-a', ROTATION_COLLECTION, account['id'])
+    assert enabled['settings'] == {'cron_enabled': True, 'cron': '0 3 * * 5'}
+    await h.click(turn_on, user='owner-a', group=group)
+    assert await store.get('bot-a', ROTATION_COLLECTION, account['id']) == enabled
+    messages += await press(h, '关闭定时改密', group=group)
+    disabled = await store.get('bot-a', ROTATION_COLLECTION, account['id'])
+    assert disabled['settings'] == {'cron_enabled': False, 'cron': '0 3 * * 5'}
     assert (await h.ninja_api('PATCH', path, {'cron': '0 4 * * *', 'timezone': 'UTC', 'delay_minutes': 37}))[0] == 200
+    await press(h, '返回', group=group)
+    messages += await press(h, '选择 1', group=group)
+    assert '定时改密：关闭（0 4 * * *，UTC）' in str(messages)
     messages += await press(h, '开启定时改密', group=group)
     messages += await press(h, '开启查密后延时改密', group=group)
     messages += await press(h, '关闭定时改密', group=group)
@@ -184,7 +197,7 @@ async def test_account_rotation_switches_and_qq_button_format(menu, group):
     assert (await h.ninja_api('GET', path))[1]['data']['after_query_enabled'] is False
     other = (await h.ninja_api('GET', f'accounts/{second["id"]}/rotation'))[1]['data']
     assert not other['cron_enabled'] and not other['after_query_enabled']
-    for value in ('fake-rotation-login', 'fake-rotation-password', account['id'], '0 4 * * *'):
+    for value in ('fake-rotation-login', 'fake-rotation-password', account['id']):
         assert value not in str((messages, h.sender.keyboards))
 
 
@@ -198,17 +211,44 @@ async def test_account_rotation_switch_merges_with_concurrent_web_patch(menu):
     turn_on = button(h, '开启定时改密')
 
     updated, _ = await asyncio.gather(
-        h.ninja_api('PATCH', path, {'cron': '30 6 * * *', 'timezone': 'Asia/Tokyo', 'delay_minutes': 31, 'after_query_enabled': True}),
+        h.ninja_api('PATCH', path, {'delay_minutes': 31, 'after_query_enabled': True}),
         h.click(turn_on, user='owner-a'),
     )
     assert updated[0] == 200
     assert (await h.ninja_api('GET', path))[1]['data'] == {
-        'cron_enabled': True, 'cron': '30 6 * * *', 'timezone': 'Asia/Tokyo',
+        'cron_enabled': True, 'cron': '0 4 * * *', 'timezone': 'Asia/Shanghai',
         'after_query_enabled': True, 'delay_minutes': 31, 'pending_at': None,
     }
     assert (await h.ninja_api('PATCH', path, {'cron_enabled': False}))[0] == 200
     await h.click(turn_on, user='owner-a')
     assert (await h.ninja_api('GET', path))[1]['data']['cron_enabled'] is True
+
+
+@pytest.mark.parametrize('changes', [{'cron': '30 6 * * *'}, {'timezone': 'Asia/Tokyo'}])
+async def test_rotation_activation_rejects_a_schedule_changed_in_web(menu, changes):
+    h = menu
+    account = await h.setup()
+    path = f'accounts/{account["id"]}/rotation'
+    await rotation_accounts(h, group='')
+    await press(h, '选择 1', group='')
+    turn_on = button(h, '开启定时改密')
+    assert (await h.ninja_api('PATCH', path, changes))[0] == 200
+    await h.click(turn_on, user='owner-a')
+    assert '请重新选择账号' in str(h.texts())
+    assert not (await h.ninja_api('GET', path))[1]['data']['cron_enabled']
+
+
+async def test_rotation_menu_shows_invalid_schedule_and_refuses_to_enable(menu):
+    h = menu
+    account = await h.setup()
+    original = {'settings': {'cron_enabled': False, 'cron': '@daily', 'timezone': 'Asia/Tokyo', 'delay_minutes': 42}}
+    await h.ninja().store.put('bot-a', ROTATION_COLLECTION, account['id'], original)
+    await rotation_accounts(h, group='')
+    shown = str(await press(h, '选择 1', group=''))
+    assert '定时改密：关闭（@daily，Asia/Tokyo）' in shown and '检查定时改密设置' in shown
+    clicked = str(await press(h, '开启定时改密', group=''))
+    assert '检查定时改密设置' in clicked and '设置已保存' not in clicked
+    assert await h.ninja().store.get('bot-a', ROTATION_COLLECTION, account['id']) == original
 
 
 @pytest.mark.parametrize('change', ['other_owner', 'removed_owner', 'other_bot', 'other_group', 'other_scene', 'disabled', 'deleted'])
@@ -283,6 +323,20 @@ async def test_rotation_write_button_without_identity_binding_requires_new_card(
     await h.click(rows[0][0]['data'], user='owner-a')
     assert '菜单状态已变化' in str(h.texts())
     assert not (await h.ninja_api('GET', f'accounts/{account["id"]}/rotation'))[1]['data']['after_query_enabled']
+
+
+async def test_rotation_card_created_before_schedule_display_cannot_enable(menu):
+    from plugins.ninja3.password_tasks import account_digest
+
+    h = menu
+    account = await h.setup()
+    await rotation_accounts(h, group='')
+    _, rows, _, _ = await h.menu().card('bot-a', 'owner-a', '', 'group-a', '历史设置卡', [
+        [('开启定时改密', ('rotation_set', account['id'], 0, 'cron_enabled', True, account_digest(account['id'])))],
+    ])
+    await h.click(rows[0][0]['data'], user='owner-a')
+    assert '请重新选择账号' in str(h.texts())
+    assert not (await h.ninja_api('GET', f'accounts/{account["id"]}/rotation'))[1]['data']['cron_enabled']
 
 
 async def test_rotation_card_survives_password_change_and_non_identity_web_edits(menu, changing):
