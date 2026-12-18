@@ -24,8 +24,7 @@ from core.base.logger import PLUGIN, get_logger
 from core.display import display_group, display_member, format_group, format_member
 from core.plugin._blacklist import get_blacklist_map
 
-from . import admin_menu, group_admin, owner_commands, password_sync
-from .account_details import AccountDetails
+from . import group_admin, owner_commands
 from .emergency import (
     ACCOUNT_CHANGED,
     ACCOUNT_REMOVED,
@@ -145,6 +144,11 @@ def text(value, label, *, required=False):
 
 class Ninja3:
     def __init__(self, path, *, access_provider=None, sender_provider=None, clock=time.time):
+        # These views use owner_commands, which also imports this service.
+        from .account_details import AccountDetails
+        from .admin_menu import AdminMenu
+        from .password_sync import PasswordSync
+
         self.store = ExtensionStore(path)
         self.lock = asyncio.Lock()
         self.active = True
@@ -163,8 +167,8 @@ class Ninja3:
         self.group_confirmations = owner_commands.Confirmations(self, prefix='n3:group')
         self.owner_commands = owner_commands.OwnerCommands(self)
         self.group_admin = group_admin.GroupAdmins(self)
-        self.admin_menu = admin_menu.AdminMenu(self)
-        self.password_sync = password_sync.PasswordSync(self)
+        self.admin_menu = AdminMenu(self)
+        self.password_sync = PasswordSync(self)
         self.password_tasks = PasswordTasks(self.store, notify=self.password_receipt, on_change=self._task_changed, clock=clock)
         self.password_batches = PasswordBatches(self.store, self.password_tasks, notify=self.password_batch_receipt, clock=clock)
         self.emergency = EmergencyMode(self.store, self.password_tasks, notify=self.emergency_receipt, clock=clock)
@@ -1703,7 +1707,9 @@ class Ninja3:
             and event.group_id not in get_blacklist_map(event.appid, 'group')
         ):
             return
-        sync = password_sync.CALLBACK.fullmatch(event.content or '')
+        from .password_sync import CALLBACK
+
+        sync = CALLBACK.fullmatch(event.content or '')
         if sync:
             actor_field = 'group_member_openid' if group_scene else 'user_openid'
             if (
