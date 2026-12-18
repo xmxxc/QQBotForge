@@ -298,7 +298,11 @@ def stop_target(root, transaction):
     transition(root, transaction, ('rolling_back',), phase='checking_out')
 
 
-def run_target(root, transaction, command):
+def supervised_stop_requested(root):
+    return os.environ.get('ELAINABOT_SUPERVISED') == '1' and (Path(root) / 'data/supervision.stop').exists()
+
+
+def run_target(root, transaction, command, *, rollback_lock=None):
     """Persist identity before executing any target code (including imports).
 
     The state mutex fences a late child against takeover even when its parent
@@ -307,10 +311,21 @@ def run_target(root, transaction, command):
     """
     with state_mutex(root):
         state = read_state(root)
-        if state.get('transaction') != transaction or state.get('status') != 'awaiting_ws' or state.get('phase') != 'starting_target':
+        if state.get('transaction') != transaction or supervised_stop_requested(root):
             return 0
-        state.update(target_process=_identity(), phase='verifying')
+        if rollback_lock is None:
+            if state.get('status') != 'awaiting_ws' or state.get('phase') != 'starting_target':
+                return 0
+            state.update(target_process=_identity(), phase='verifying')
+        else:
+            if state.get('status') != 'rolled_back':
+                return 0
+            state.update(target_process=_identity(), target_members=[])
         _write(Path(root) / 'data/update_pending.json', state)
+    if rollback_lock is not None:
+        os.close(rollback_lock)
+    if supervised_stop_requested(root):
+        return 0
     os.execvpe(command[0], command, os.environ)
 
 
@@ -333,7 +348,7 @@ def supervise_update(base_dir, command, transaction, timeout=90.0, lock_fd=None)
     owns_child = True
     try:
         state = read_state(root)
-        if state.get('transaction') != transaction or state.get('status') != 'awaiting_restart':
+        if state.get('transaction') != transaction or state.get('status') != 'awaiting_restart' or supervised_stop_requested(root):
             return 0
         if any(not re.fullmatch('[0-9a-f]{40}', str(state.get(k))) for k in ('old_sha', 'target_sha')):
             raise RuntimeError('更新提交状态无效')
@@ -368,9 +383,13 @@ def supervise_update(base_dir, command, transaction, timeout=90.0, lock_fd=None)
                 if observed.get('transaction') != transaction or observed.get('status') != 'awaiting_ws':
                     owns_child = False  # confirmed (or not ours): nothing left to do
                     return 0
+                if supervised_stop_requested(root):
+                    return 0
                 time.sleep(0.1)
         except OSError:
             pass  # Failing even to launch the target must still roll back.
+        if supervised_stop_requested(root):
+            return 0
         # Commit the decision before acting; a late confirmation wins.
         if not transition(root, transaction, ('awaiting_ws',), status='rolling_back', message='WS 验证失败，正在回滚', phase='stopping_target'):
             owns_child = False
@@ -380,10 +399,18 @@ def supervise_update(base_dir, command, transaction, timeout=90.0, lock_fd=None)
             child.wait(timeout=5)
         if not finish_rollback(root, transaction, '新版本启动失败或 WS 超时，已回滚原提交并重启；数据库备份已保留'):
             return 1
+        env.pop(TRANSACTION_ENV)
+        # The rollback child carries the lock through its own identity write,
+        # even if this monitor dies immediately after Popen.
+        child = subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), '--rollback-target', str(root), transaction, str(lock_fd), *command],
+            cwd=root,
+            env=env,
+            start_new_session=True,
+            pass_fds=(lock_fd,),
+        )
         os.close(lock_fd)
         lock_fd = None
-        env.pop(TRANSACTION_ENV)
-        child = subprocess.Popen(command, cwd=root, env=env, start_new_session=True)
         return child.wait()
     finally:
         try:
@@ -402,6 +429,8 @@ def supervise_update(base_dir, command, transaction, timeout=90.0, lock_fd=None)
 def main():
     if sys.argv[1] == '--target':
         raise SystemExit(run_target(sys.argv[2], sys.argv[3], sys.argv[4:]))
+    if sys.argv[1] == '--rollback-target':
+        raise SystemExit(run_target(sys.argv[2], sys.argv[3], sys.argv[5:], rollback_lock=int(sys.argv[4])))
     base, parent_pid, parent_created, transaction, timeout, lock_fd, *command = sys.argv[1:]
     Path(__file__).with_suffix('.ready').write_text(transaction, encoding='utf-8')
     # Bind to a process identity, not a PID that may have been recycled.
