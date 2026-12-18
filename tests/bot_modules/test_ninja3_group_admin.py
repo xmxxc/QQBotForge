@@ -60,6 +60,17 @@ async def toggle(h, permission, enabled):
         assert await service.set_switch(owner(), GROUP, permission, enabled, switches[permission][1], service.generation)
 
 
+async def test_slash_grants_keep_native_mentions_and_confirmation(configured):
+    h = configured
+    assert '确认授权管理员' in str(await h.say('/授权管理员', user=OWNER, mentions=[FIRST]))
+    assert '已完成授权管理员' in str(await click(h, button(h, '确认')))
+    await toggle(h, 'member_query', True)
+    assert '仅主人可用' in str(await h.say('/授权管理员', user=FIRST, mentions=[SECOND]))
+    assert '请发送' in str(await h.say('/授权 额外文字', user=FIRST, mentions=[MEMBER]))
+    assert '群内公开可见' in str(await h.say('/授权', user=FIRST, mentions=[MEMBER]))
+    assert '已授权' in str(await h.say('/授权', user=OWNER, mentions=[SECOND]))
+
+
 async def test_admin_role_lifecycle_query_independence_and_replay(configured):
     from plugins.ninja3.owner_commands import TargetStateChangedError
 

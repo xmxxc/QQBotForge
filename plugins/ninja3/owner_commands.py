@@ -241,7 +241,7 @@ class OwnerCommands:
             await plugin.reply(event, '仅主人可以授权' if grant else f'仅主人可以使用“{name} @成员”')
             return
         member = mention_target(event)
-        if (event.content or '').strip() != name or member is None:
+        if (event.content or '').strip().removeprefix('/') != name or member is None:
             # Display names and typed IDs are never identities; only the native mention payload is.
             await plugin.reply(event, '请发送“授权”并 @ 一位要授权的成员' if grant else f'请发送“{name}”并 @ 一位成员')
             return

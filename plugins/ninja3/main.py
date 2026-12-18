@@ -86,13 +86,13 @@ async def unload():
     block=True,
     event_types=['GROUP_AT_MESSAGE_CREATE', 'GROUP_MESSAGE_CREATE', 'C2C_MESSAGE_CREATE'],
 )
-async def owner_entry(event, _match):
+async def owner_entry(event, match):
     if event.event_type == 'GROUP_MESSAGE_CREATE' and not any(
         isinstance(mention, dict) and mention.get('is_you') is True and mention.get('bot') is True for mention in event.mentions
     ):
         return
     if _instance is not None:
-        await _instance.owner_command(event, (event.content or '').strip().split(maxsplit=1)[0])
+        await _instance.owner_command(event, match.group().split(maxsplit=1)[0])
 
 
 @handler(

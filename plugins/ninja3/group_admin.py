@@ -631,7 +631,7 @@ class GroupAdmins:
             return
         target = owner_commands.mention_target(event)
         bot_mentioned = any(isinstance(item, dict) and item.get('is_you') is True and item.get('bot') is True for item in event.mentions)
-        if (event.content or '').strip() != name or not target or not bot_mentioned or event.is_at_all:
+        if (event.content or '').strip().removeprefix('/') != name or not target or not bot_mentioned or event.is_at_all:
             await plugin.reply(event, f'请发送“{name}”并 @ 一位成员')
             return
         try:
