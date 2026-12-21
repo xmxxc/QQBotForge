@@ -84,7 +84,7 @@ async def test_admin_role_lifecycle_query_independence_and_replay(configured):
         assert await click(h, ok, user=user, group=group, bot=bot) == ['已失效']
     assert '已完成' in str(await click(h, ok))
     assert await click(h, ok) == ['已失效']
-    assert SECRET not in str(await h.say('账号 账号A', user=FIRST))
+    assert (await h.say('账号 账号A', user=FIRST))[-1] == SECRET
     assert await h.say('授权管理员', user=OWNER, mentions=[FIRST]) == ['该成员已是本群管理员']
     stamp = await admins(h).authorize(BOT, GROUP, FIRST, 'single')
     older_revoke = await role(h, grant=False, confirm=False)
@@ -787,22 +787,19 @@ async def test_admin_query_cards_only_list_visible_accounts_and_return_to_menu(c
 
     h = configured
     await role(h)
-    await h.setup(name='未授权账号')
+    await h.setup(name='另一个本群账号')
     await h.setup(group='group-b', name='其他群账号')
     assert (await h.ninja_api('PATCH', f'accounts/{h.primary["id"]}', {'open_groups': [GROUP, 'group-b']}))[0] == 200
     for permission in PERMISSIONS:
         await toggle(h, permission, False)
-    assert '账号列表' not in str(await h.say('', user=FIRST))
-    assert '账号A' not in str(await h.say('账号详情 账号A', user=FIRST))
-    status, body = await acl_request(
-        h, {'operation': 'grant', 'function': 'query', 'group': GROUP, 'member': FIRST, 'resources': [h.primary['id']]}
-    )
-    assert status == 200, body
+    assert not (await h.access.access_snapshot(BOT, 'ninja3'))['grants']
+    assert (await h.say('账号A', user=FIRST))[-2:] == ['fake-login', SECRET]
+    assert SECRET not in str(await h.say('账号A', user=FIRST, group='group-b'))
     await h.say('', user=FIRST)
     assert [[b['text'] for b in row] for row in h.sender.keyboards[-1]] == [['账号列表', '账号详情']]
     for step in ('账号列表', '账号详情'):
         directory = await click(h, button(h, step), user=FIRST)
-        assert '账号A' in str(directory) and '未授权账号' not in str(directory) and '其他群账号' not in str(directory)
+        assert '账号A' in str(directory) and '另一个本群账号' in str(directory) and '其他群账号' not in str(directory)
         assert all(b['list'] == [FIRST] for row in h.sender.keyboards[-1] for b in row)
         action = button(h, '账号A')
         assert '已失效' in str(await click(h, action, user=SECOND))
@@ -817,15 +814,17 @@ async def test_admin_query_cards_only_list_visible_accounts_and_return_to_menu(c
         assert (await click(h, action, user=FIRST))[-2:] == ['fake-login', SECRET]
         assert '管理员菜单' in str(await click(h, button(h, '返回'), user=FIRST))
     assert '账号详情 · 账号A' in str(await h.say('账号详情 账号A', user=FIRST))
-    assert '未授权账号' not in str(await h.say('账号详情 未授权账号', user=FIRST))
+    assert SECRET not in str(await h.say('账号详情 其他群账号', user=FIRST))
+    assert not (await h.access.access_snapshot(BOT, 'ninja3'))['grants']
 
 
 async def test_admin_query_details_pagination_and_revoked_cards(configured):
-    from test_ninja3 import grant
-
     h = configured
+    status, body = await acl_request(
+        h, {'operation': 'grant', 'function': 'query', 'group': GROUP, 'member': FIRST, 'resources': [h.primary['id']]}
+    )
+    assert status == 200, body
     await role(h)
-    await grant(h, FIRST)
     for i in range(6):
         await h.setup(name=f'附加账号{i}')
     await h.say('忍3', user=FIRST)
@@ -836,19 +835,43 @@ async def test_admin_query_details_pagination_and_revoked_cards(configured):
     await click(h, select, user=FIRST)
     view = button(h, '查看账密')
     assert '2/2' in str(await click(h, button(h, '返回'), user=FIRST))
-    await h.access.manage_access(BOT, 'ninja3', 'revoke', function='query', group=GROUP, member=FIRST)
-    assert '账号列表' not in str(await h.say('忍3', user=FIRST))
+    await h.say('账号列表', user=FIRST)
+    text_list = button(h, '账号A')
+    await role(h, grant=False)
+    assert (await h.say('账号A', user=FIRST))[-1] == SECRET
+    assert SECRET not in str(await click(h, text_list, user=FIRST))
+    assert SECRET not in str(await h.say('附加账号5', user=FIRST))
     assert '附加账号5' not in str(await click(h, select, user=FIRST))
     assert SECRET not in str(await click(h, view, user=FIRST))
+    await role(h)
+    assert SECRET not in str(await click(h, text_list, user=FIRST))
 
 
-@pytest.mark.parametrize('change', ['admin', 'query', 'emergency'])
-async def test_admin_query_rechecks_access_before_delivery(configured, monkeypatch, change):
-    from test_ninja3 import grant
+async def test_admin_query_ignores_expired_join_basis_without_writing_sources(configured):
+    from test_ninja3_join import Frames, auto, autos, new_session, owner_rebuild, settle
 
     h = configured
+    frames = Frames(h)
+    member = 'MEMBERJ'
+    await auto(h)
+    await settle(h, frames.feed('GROUP_MEMBER_ADD', member))
+    (source,) = await autos(h)
+    await new_session(h, frames)
+    await owner_rebuild(h, FIRST, SECOND, MEMBER, OWNER, member)
+    assert (await h.state.fact(BOT, GROUP, member))['join'] is None
+    assert SECRET not in str(await h.say('账号A', user=member))
+    await role(h, member)
+    assert (await h.say('账号A', user=member))[-1] == SECRET
+    assert '管理员身份' in str(await h.say('为什么', user=OWNER, mentions=[member]))
+    assert await autos(h) == [source]
+    await role(h, member, grant=False)
+    assert SECRET not in str(await h.say('账号A', user=member))
+
+
+@pytest.mark.parametrize('change', ['admin', 'deny', 'emergency', 'during_send'])
+async def test_admin_query_rechecks_access_before_delivery(configured, monkeypatch, change):
+    h = configured
     await role(h)
-    await grant(h, FIRST)
     await h.say('', user=FIRST)
     await click(h, button(h, '账号列表'), user=FIRST)
     view = button(h, '账号A')
@@ -861,16 +884,21 @@ async def test_admin_query_rechecks_access_before_delivery(configured, monkeypat
         await asyncio.gather(*h.ninja().emergency.runners.values())
         assert '账号列表' not in str(await h.say('忍3', user=FIRST))
         assert '查询暂停' in str(await click(h, view, user=FIRST))
+    elif change == 'deny':
+        await h.access.manage_access(BOT, 'ninja3', 'deny', function='query', group=GROUP, member=FIRST)
+        assert SECRET not in str(await click(h, view, user=FIRST))
+        assert SECRET not in str(await h.say('账号A', user=FIRST))
     else:
+        revoke_role = await role(h, grant=False, confirm=False)
         original = h.ninja().rotation.prepare_delivery
 
         async def revoke(*args):
             token = await original(*args)
-            await h.access.manage_access(BOT, 'ninja3', 'revoke', function='query', group=GROUP, member=FIRST)
+            await click(h, revoke_role)
             return token
 
         monkeypatch.setattr(h.ninja().rotation, 'prepare_delivery', revoke)
-        result = await click(h, view, user=FIRST)
+        result = await h.say('账号A', user=FIRST)
         assert '授权刚刚变化' in str(result) and SECRET not in str(result)
 
 
@@ -887,7 +915,7 @@ async def test_dedicated_admin_menu_matches_every_switch_combination(configured)
     assert '管理员菜单' not in str(await h.say('', user=FIRST, at_bot=False))
     labels = PERMISSIONS | {'emergency': '开启本群紧急模式'}
     for flags in product((False, True), repeat=len(PERMISSIONS)):
-        rows = []
+        rows = [['账号列表', '账号详情']]
         for permission, enabled in zip(PERMISSIONS, flags, strict=True):
             await toggle(h, permission, enabled)
         for permissions in (('single', 'batch'), ('sync', 'member_query'), ('emergency',)):
@@ -896,10 +924,7 @@ async def test_dedicated_admin_menu_matches_every_switch_combination(configured)
                 rows.append(row)
         reply = (await h.say('', user=FIRST))[0]
         assert '忍3 · 管理员菜单' in reply
-        if rows:
-            assert [[b['text'] for b in row] for row in h.sender.keyboards[-1]] == rows
-        else:
-            assert '本群暂未开放管理功能' in reply
+        assert [[b['text'] for b in row] for row in h.sender.keyboards[-1]] == rows
 
 
 @pytest.mark.parametrize('event_type', ['GROUP_AT_MESSAGE_CREATE', 'GROUP_MESSAGE_CREATE'])
