@@ -557,6 +557,8 @@ class OwnerCommands:
             bot, group, t['member'], evidence=evidence[:1000], expected_version=proof['version'],
             member_role=row.get('member_role') if proof['usable'] else None, join_recovery_allowed=owner_current,
         )
+        if not owner_current():
+            return
         if result.get('reason') or result.get('status') != 'present':
             await self.plugin.reply(event, '确认在群待处理：成员在群事实未能确认，请稍后重试')
             return

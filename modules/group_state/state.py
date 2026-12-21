@@ -1117,9 +1117,16 @@ class GroupState:
             if observation_error is not None:
                 raise observation_error
             return event
-        if any(identity in get_blacklist_map(event.appid, 'user') for identity in (event.user_id, event.raw_user_id)) or event.group_id in get_blacklist_map(
-            event.appid, 'group'
-        ):
+        def owner_current():
+            owners = (cfg.get_bot_config(event.appid) or {}).get('owner_ids', [])
+            blocked = get_blacklist_map(event.appid, 'user')
+            return (
+                self.active and event.user_id in owners
+                and event.user_id not in blocked and event.raw_user_id not in blocked
+                and event.group_id not in get_blacklist_map(event.appid, 'group')
+            )
+
+        if not owner_current():
             return None
         sender = self.sender_provider(event.appid)
         if sender is None:
@@ -1129,7 +1136,7 @@ class GroupState:
                 raise observation_error
             words = text.split()
             if words == ['群状态', '恢复']:
-                operation, result = 'rebuild', {'ready': await self.rebuild(event.appid)}
+                operation, result = 'rebuild', {'ready': await self.rebuild(event.appid, join_recovery_allowed=owner_current)}
             elif len(words) == 3 and words[1] == '刷新':
                 operation, result = 'refresh', await self.refresh(event.appid, words[2])
             elif len(words) == 3 and words[1] == '名册':
@@ -1142,8 +1149,11 @@ class GroupState:
                     raise ValueError('人工确认须为成员事实对象')
                 operation = 'confirm'
                 result = await self.confirm_member(
-                    event.appid, data.get('group'), data.get('member'), evidence=data.get('evidence'), member_role=data.get('member_role')
+                    event.appid, data.get('group'), data.get('member'), evidence=data.get('evidence'), member_role=data.get('member_role'),
+                    join_recovery_allowed=owner_current,
                 )
+                if not owner_current():
+                    return None
             elif len(words) == 1:
                 operation, result = 'overview', await self.snapshot(event.appid)
             else:
