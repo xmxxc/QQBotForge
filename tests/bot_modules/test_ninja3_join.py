@@ -525,6 +525,9 @@ async def test_reloads_restart_and_new_session_require_owner_confirmation(ninja,
     # An explicit owner's grant still remains a separate source.
     assert await host.say('授权', user='owner-a', mentions=['MEMBERJ']) == ['已授权 显示名（…BERJ）在 未知群（…up-a） 查询忍3开放账号，长期有效']
     assert_listed(await host.say('账号列表', user='MEMBERJ'))
+    await host.state.confirm_member('bot-a', 'group-a', 'MEMBERJ', evidence='owner confirmed after baseline')
+    assert (await host.access.evaluate('bot-a', 'ninja3', 'query', 'group-a', 'MEMBERJ', action='invoke'))['join_recovered']
+    assert_listed(await host.say('账号列表', user='MEMBERJ'))
 
 
 @pytest.fixture

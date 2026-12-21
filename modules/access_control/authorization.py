@@ -982,12 +982,12 @@ class Authorization(AccessControl):
                         deadlines.append(max(float('inf') if g['expires_at'] is None else g['expires_at'] for g in viewing))
                     deadline = min(deadlines)
                     result.update(allowed=True, reason='explicit', valid_until=None if deadline == float('inf') else deadline)
-                    if confirmed_cycle and not join and any(g['basis'] == 'native_join' for g in current):
+                    if confirmed_cycle and not join and any(g.get('basis') == 'native_join' for g in current):
                         result.update(join_recovered=True, fact_kind='confirmed_join')
                 else:
                     result['reason'] = 'expired' if grants and not current else 'no_explicit_permission' if verified or grants else 'membership_unverified'
                     if (consumer, function) == ('ninja3', 'query') and not confirmed_cycle and any(
-                        g['basis'] == 'native_join' and g['cycle'] == row.get('cycle') and g not in grants
+                        g.get('basis') == 'native_join' and g['cycle'] == row.get('cycle') and g not in grants
                         and (g['expires_at'] is None or self.clock() < g['expires_at']) for g in matching
                     ):
                         result['join_recovery_pending'] = True
