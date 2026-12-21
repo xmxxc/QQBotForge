@@ -7,9 +7,15 @@ are substituted; nothing calls a Hook or the grant path directly.
 """
 
 import asyncio
+import os
 import re
+import shutil
 import sqlite3
+import subprocess
+import sys
 import threading
+from contextlib import closing
+from pathlib import Path
 
 import pytest
 from account_host import account_host as account_host  # noqa: F401
@@ -18,6 +24,8 @@ from test_access_control import access_host as access_host  # noqa: F401
 from test_access_control import request
 from test_ninja3 import SECRET
 from test_ninja3 import ninja as ninja  # noqa: F401
+from test_owner_menu import menu as menu  # noqa: F401
+from test_owner_menu import press, private_group
 
 CREDENTIALS = ['名称：账号A', 'fake-login', SECRET]
 REFUSED = ['你暂无查询权限，已记录给主人']
@@ -483,7 +491,7 @@ async def test_leave_during_the_source_write_retires_it_and_rule_off_waits_for_i
 
 @pytest.mark.parametrize('gap', ['reload_group_state', 'restart_modules', 'new_session'])
 @pytest.mark.parametrize('verification', ['platform', 'owner'])
-async def test_reloads_restart_and_new_session_never_revive_an_automatic_source(ninja, gap, verification):
+async def test_reloads_restart_and_new_session_require_owner_confirmation(ninja, gap, verification):
     host, frames = ninja, Frames(ninja)
     await host.setup()
     await auto(host)
@@ -509,10 +517,144 @@ async def test_reloads_restart_and_new_session_never_revive_an_automatic_source(
     await owner_rebuild(host, 'MEMBERJ')
     proof = await host.state.fact('bot-a', 'group-a', 'MEMBERJ')
     assert proof['usable'] and proof['member']['cycle'] == source['cycle'] and proof['join'] is None
-    assert await autos(host) == [source] and await host.say('账号列表', user='MEMBERJ') == REFUSED
-    # Only the owner's own grant restores access, as a separate owner source.
+    assert await autos(host) == [source]
+    if verification == 'owner':
+        assert_listed(await host.say('账号列表', user='MEMBERJ'))
+    else:
+        assert await host.say('账号列表', user='MEMBERJ') == REFUSED
+    # An explicit owner's grant still remains a separate source.
     assert await host.say('授权', user='owner-a', mentions=['MEMBERJ']) == ['已授权 显示名（…BERJ）在 未知群（…up-a） 查询忍3开放账号，长期有效']
     assert_listed(await host.say('账号列表', user='MEMBERJ'))
+
+
+@pytest.fixture
+def restore_join_databases(monkeypatch):
+    """On a fresh interpreter, seed SQLite before each extension is enabled."""
+    previous = os.environ.get('QQBOTFORGE_JOIN_RESTART_DB')
+    if not previous:
+        return None
+    from modules.group_state.reader import MembershipReader
+
+    async def present(self, bot, group, member):
+        return {'state': 'present', 'member_role': 'member', 'reason': ''}
+
+    monkeypatch.setattr(MembershipReader, 'member', present)
+    copytree = shutil.copytree
+    files = {'group_state': 'group-state.db', 'access_control': 'access-control.db', 'ninja3': 'ninja3.db'}
+
+    def restore(src, dst, *args, **kwargs):
+        result = copytree(src, dst, *args, **kwargs)
+        if name := files.get(Path(dst).name):
+            data = Path(dst) / 'data'
+            data.mkdir(exist_ok=True)
+            shutil.copyfile(Path(previous) / name, data / name)
+        return result
+
+    monkeypatch.setattr(shutil, 'copytree', restore)
+    return Path(previous)
+
+
+def save_join_databases(host, destination):
+    for store in (host.state.store, host.access.store, host.ninja().store):
+        with closing(sqlite3.connect(store.path)) as source, closing(sqlite3.connect(destination / Path(store.path).name)) as saved:
+            source.backup(saved)
+
+
+async def test_join_recovers_in_fresh_process(restore_join_databases, menu, tmp_path, request):
+    h = menu
+    member = 'MEMBERJ'
+    if restore_join_databases:
+        (source,) = await autos(h)
+        assert not await h.ninja().group_admin.identity('bot-a', 'group-a', member)
+        assert (await h.state.fact('bot-a', 'group-a', member))['join'] is None
+        assert await h.say('账号列表', user=member) == REFUSED
+        if os.environ['QQBOTFORGE_JOIN_RESTART_STEP'] == '1':
+            await private_group(h)
+            await press(h, '群状态', group='')
+            assert '恢复已完成' in str(await press(h, '全部确认在群并恢复', group=''))
+        else:
+            reply = await h.say('确认在群', user='owner-a', mentions=[member])
+            assert '已确认' in str(reply)
+        assert await h.say('账号A', user=member) == CREDENTIALS
+        assert await autos(h) == [source]
+        save_join_databases(h, restore_join_databases)
+        return
+
+    await h.setup()
+    await auto(h)
+    frames = Frames(h)
+    await settle(h, frames.feed('GROUP_MEMBER_ADD', member))
+    assert await h.say('账号A', user=member) == CREDENTIALS
+    seed = tmp_path / 'persistent'
+    seed.mkdir()
+    save_join_databases(h, seed)
+    for restart in ('1', '2'):
+        result = await asyncio.to_thread(
+            subprocess.run, [sys.executable, '-m', 'pytest', '-q', request.node.nodeid],
+            env={**os.environ, 'QQBOTFORGE_JOIN_RESTART_DB': str(seed), 'QQBOTFORGE_JOIN_RESTART_STEP': restart},
+            capture_output=True, text=True, timeout=60,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+
+
+async def test_failed_bulk_recovery_only_restores_allowed_original_sources(menu, monkeypatch):
+    from core.plugin._blacklist import get_blacklist_map, set_blacklist_map
+
+    h, bot, group = menu, 'bot-a', 'group-a'
+    frames = Frames(h)
+    await h.setup()
+    await auto(h)
+    await h.access.declare(bot, 'isolated', owner='plugin:isolated', functions={'query': {'kind': 'explicit', 'groups': [group]}})
+    await h.access.manage_access(bot, 'isolated', 'join_rule', function='query', group=group, enabled=True)
+    targets = ('MEMBERJ', 'revoked', 'left', 'rejoined', 'denied', 'blocked', 'expired')
+    for member in targets:
+        await settle(h, frames.feed('GROUP_MEMBER_ADD', member))
+    await h.say('普通消息', user='ungranted')
+    await h.access.manage_access(bot, 'ninja3', 'revoke', function='query', group=group, member='revoked')
+    await h.access.manage_access(bot, 'ninja3', 'deny', function='query', group=group, member='denied')
+    (expired,) = await autos(h, 'expired')
+    await h.access.manage_access(bot, 'ninja3', 'expiry', function='query', group=group, member='expired', source=expired['id'], expires_at=1)
+    await auto(h, enabled=False)
+    for member in ('left', 'rejoined'):
+        await settle(h, frames.feed('GROUP_MEMBER_REMOVE', member))
+    await settle(h, frames.feed('GROUP_MEMBER_ADD', 'rejoined'))
+    snapshot = await h.access.access_snapshot(bot, 'ninja3')
+    await new_session(h, frames)
+    await settle(h)
+    original = h.state.confirm_member
+    calls = []
+
+    async def fail_second(*args, **kwargs):
+        calls.append(args)
+        if len(calls) == 2:
+            assert SECRET not in str(await h.say('账号A', user='MEMBERJ'))
+            raise OSError('simulated partial confirmation')
+        return await original(*args, **kwargs)
+
+    async def bulk():
+        await private_group(h)
+        await press(h, '群状态', group='')
+        return await press(h, '全部确认在群并恢复', group='')
+
+    users = get_blacklist_map(bot, 'user')
+    try:
+        set_blacklist_map(bot, 'user', {**users, 'blocked': 'synthetic'})
+        with monkeypatch.context() as fault:
+            fault.setattr(h.state, 'confirm_member', fail_second)
+            assert '恢复未完成' in str(await bulk())
+        assert SECRET not in str(await h.say('账号A', user='MEMBERJ'))
+        await owner_rebuild(h, *targets, 'ungranted')
+        assert SECRET not in str(await h.say('账号A', user='MEMBERJ'))
+        for _ in range(2):
+            assert '恢复已完成' in str(await bulk())
+            assert await h.say('账号A', user='MEMBERJ') == CREDENTIALS
+            for member in (*targets[1:], 'ungranted'):
+                assert SECRET not in str(await h.say('账号A', user=member))
+            assert not (await h.access.evaluate(bot, 'isolated', 'query', group, 'MEMBERJ', action='invoke'))['allowed']
+        after = await h.access.access_snapshot(bot, 'ninja3')
+        assert after['grants'] == snapshot['grants'] and after['revocations'] == snapshot['revocations']
+    finally:
+        set_blacklist_map(bot, 'user', users)
 
 
 async def test_old_session_callback_finishing_late_cannot_make_its_source_usable(ninja, monkeypatch):

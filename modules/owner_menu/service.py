@@ -4,6 +4,7 @@ import json
 import re
 import sqlite3
 import time
+from hashlib import sha256
 from uuid import uuid4
 
 from core.application import get_app
@@ -361,14 +362,20 @@ class OwnerMenu:
             names = {'groups': {group: await display_group(bot, group)}}
             title += '\n' + recovery_line(recovery, recovery['pause']) + '\n' + group_line(row, names)
             title += '\n仅包含已记录成员；恢复基线影响此 Bot 的所有已知群'
-            await self.show(event, group, title, [[('本群状态', ('state',)), ('刷新', ('refresh',))], [('恢复基线', ('rebuild',))], [('全部确认在群并恢复', ('recover',))], [back[0]]])
+            scope, stamp = self.recovery_scope(snapshot)
+            title += '\n' + scope
+            recover = ('recover', stamp)
+            await self.show(event, group, title, [[('本群状态', ('state',)), ('刷新', ('refresh',))], [('恢复基线', ('rebuild',))], [('全部确认在群并恢复', recover)], [back[0]]])
         elif kind == 'refresh':
             await self.module('group_state').refresh(bot, group)
             await self.dispatch(event, group, ('state',), await self.module('group_state').snapshot(bot))
         elif kind in {'rebuild', 'recover', 'recover_all'}:
             # The baseline is Bot-wide and re-verifies every group, so a group card's
             # 'recover' confirms every known group like the startup card's 'recover_all'.
-            await self.recover(event, group, confirm=kind != 'rebuild')
+            if kind != 'rebuild' and tuple(action[1:]) != (self.recovery_scope(snapshot)[1],):
+                await self.reply(event, '已记录成员范围变化，请重新打开群状态确认范围')
+                return
+            await self.recover(event, group, confirm=kind != 'rebuild', snapshot=snapshot)
         elif kind == 'access':
             rows = [
                 [('成员列表', ('list', 'members', 0)), ('授权列表', ('list', 'grants', 0))],
@@ -1316,13 +1323,29 @@ class OwnerMenu:
         await self.show(event, group, '\n'.join(lines), rows, tips=tips,
                         send_check=(lambda: self.group_delivery(event, ninja, revision)) if event.group_id else None)
 
-    async def recover(self, event, group, *, confirm):
+    @staticmethod
+    def recovery_scope(snapshot):
+        from modules.group_state.state import member_departed
+
+        groups = sorted(
+            (group['group'], sorted((row['member'], row.get('cycle'), member_departed(row)) for row in group['members'].values()))
+            for group in snapshot['groups']
+        )
+        count = sum(len(members) for _, members in groups)
+        skipped = sum(departed for _, members in groups for _, _, departed in members)
+        scope = f'全部确认范围：此 Bot 所有已知群的 {count - skipped} 条在群待确认记录，排除 {skipped} 条已退群记录。'
+        stamp = sha256(json.dumps((snapshot['generation'], groups)).encode()).hexdigest()
+        return scope, stamp
+
+    async def recover(self, event, group, *, confirm, snapshot=None):
         from modules.group_state.state import member_departed
         from modules.group_state.text import REASONS
         facts, bot = self.module('group_state'), event.appid
-        snapshot = await facts.snapshot(bot)
+        if snapshot is None:
+            snapshot = await facts.snapshot(bot)
         groups = [g['group'] for g in snapshot['groups']]
         count, failed, total, skipped, reason = 0, 0, 0, 0, ''
+        batch = uuid4().hex if confirm else None
         try:
             if confirm:
                 # Read all pages before any write; fixed IDs never grow during execution.
@@ -1331,35 +1354,38 @@ class OwnerMenu:
                 targets = {group: [r['member'] for r in rows if not member_departed(r)] for group, rows in records.items()}
                 skipped = sum(member_departed(r) for rows in records.values() for r in rows)
                 total = sum(len(ids) for ids in targets.values())
-                for group in groups:
-                    if records[group] != await self.known(bot, group):
+                for target_group in groups:
+                    if records[target_group] != await self.known(bot, target_group):
                         raise ValueError('已记录成员范围变化')
-                for group, members in targets.items():
+                latest = await facts.snapshot(bot)
+                if self.recovery_scope(latest)[1] != self.recovery_scope(snapshot)[1]:
+                    raise ValueError('已记录成员范围变化')
+                for target_group, members in targets.items():
                     for member in members:
                         if not self.is_owner(event) or not self.active or facts is not self.module('group_state'):
                             raise ValueError('主人或模块状态变化')
-                        current = await facts.members(bot, group, limit=1)
-                        if any(current[k] != versions[group][k] for k in ('version', 'generation')):
+                        current = await facts.members(bot, target_group, limit=1)
+                        if any(current[k] != versions[target_group][k] for k in ('version', 'generation')):
                             raise ValueError('已记录成员范围变化')
                         result = await facts.confirm_member(
-                            bot, group, member, evidence=f'主人在主人菜单批量确认（消息 {event.message_id or "未知"}）',
-                            expected_version=versions[group]['version'],
+                            bot, target_group, member, evidence=f'主人在主人菜单批量确认（消息 {event.message_id or "未知"}）',
+                            expected_version=versions[target_group]['version'], join_recovery_batch=batch,
                         )
                         if result.get('source') != 'owner_confirmed' or result.get('status') != 'present' or result.get('reason'):
                             failed += 1
                             raise ValueError('成员确认未完成')
                         count += 1
-                        current = await facts.members(bot, group, limit=1)
+                        current = await facts.members(bot, target_group, limit=1)
                         if any(current[k] != result[k] for k in ('version', 'generation')):
                             raise ValueError('已记录成员范围变化')
-                        versions[group] = current
-                for group in groups:
-                    current = await facts.members(bot, group, limit=1)
-                    if any(current[k] != versions[group][k] for k in ('version', 'generation')):
+                        versions[target_group] = current
+                for target_group in groups:
+                    current = await facts.members(bot, target_group, limit=1)
+                    if any(current[k] != versions[target_group][k] for k in ('version', 'generation')):
                         raise ValueError('已记录成员范围变化')
             if not self.is_owner(event) or facts is not self.module('group_state'):
                 raise ValueError('主人或模块状态变化')
-            success = await facts.rebuild(bot)
+            success = await facts.rebuild(bot, join_recovery_batch=batch, expected_confirmations=total) if confirm else await facts.rebuild(bot)
             recovery = (await facts.snapshot(bot))['recovery']
             ready = success and recovery['ready'] and not recovery['pause']
             reason = REASONS.get(recovery['pause'] or recovery['reason'], recovery['pause'] or recovery['reason'])
@@ -1369,7 +1395,9 @@ class OwnerMenu:
             reason = str(error) if isinstance(error, ValueError) else type(error).__name__
         scope = '（恢复范围为此 Bot 的所有已知群）'
         if confirm:
-            await self.reply(event, f'已确认 {count} 人，' + (f'跳过已退群 {skipped} 人，' if skipped else '') + ('恢复已完成' if ready else f'恢复未完成；失败 {failed} 项：{reason or "状态仍待核验"}') + scope)
+            result = '恢复已完成' if ready else f'恢复未完成；未完成 {max(failed, total)} 项：{reason or "状态仍待核验"}'
+            detail = '\n同一入群周期内仍有效的忍3自动查密授权已按原范围恢复。' if ready else '\n本次批量确认尚未恢复忍3自动查密授权，请重新确认并恢复。'
+            await self.reply(event, f'已确认 {count} 人，' + (f'跳过已退群 {skipped} 人，' if skipped else '') + result + scope + detail)
         elif ready:
             await self.reply(event, '恢复基线已完成' + scope)
         else:
@@ -1378,7 +1406,9 @@ class OwnerMenu:
             unverified = await self.unverified(bot, groups)
             text = (f'恢复基线未完成：{unverified} 名成员无法通过平台核验（平台无权限），已转为待核验。'
                     '请点【全部确认在群并恢复】，由主人确认未退群的已记录成员后恢复') if unverified else f'恢复基线未完成：{reason or "状态仍待核验"}'
-            await self.show(event, group, text + scope, [[('全部确认在群并恢复', ('recover_all',))]])
+            snapshot = await facts.snapshot(bot)
+            confirmation_scope, stamp = self.recovery_scope(snapshot)
+            await self.show(event, group, text + scope + '\n' + confirmation_scope, [[('全部确认在群并恢复', ('recover_all', stamp))]])
 
     async def unverified(self, bot, groups):
         from modules.group_state.state import member_departed
@@ -1417,7 +1447,10 @@ class OwnerMenu:
             if not address:
                 self.ctx.log.info('主人菜单恢复推送不可用: no_c2c_address')
                 continue
-            content, buttons, token, _ = await self.card(bot, actor, '', '', '待恢复群：\n'+'\n'.join(names)+'\n只确认未退群的已记录成员；退群成员请单人确认；恢复影响此 Bot 所有已知群', [[('全部确认在群并恢复', ('recover_all',))]])
+            scope, stamp = self.recovery_scope(snapshot)
+            title = '待恢复群：\n' + '\n'.join(names) + '\n' + scope
+            recover = ('recover_all', stamp)
+            content, buttons, token, _ = await self.card(bot, actor, '', '', title, [[('全部确认在群并恢复', recover)]])
             def check(actor=actor):
                 return self.active and actor in (cfg.get_bot_config(bot) or {}).get('owner_ids', []) and actor not in get_blacklist_map(bot, 'user')
             try:

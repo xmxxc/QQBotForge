@@ -2,6 +2,8 @@
 
 状态：作者本地预实施，待独立审查。父规格 #71，依赖 #72。
 
+忍3查密的恢复路径由 [ADR 0002](0002-owner-confirmed-join-recovery.md) 补充。下文仍定义原生入群依据及其他消费方的默认行为。
+
 ## 背景
 
 群状态把可信、顺序成立的 `GROUP_MEMBER_ADD` 记为 `status=pending`、`reliable=false`（`join_requires_verification`）；授权模块的明确来源要求成员凭据 `usable` 且 `status=present`。实际 Bot 没有成员查询权限，入群事件是唯一自动依据。直接把入群事件改成“可靠在群”会让所有消费方的群／成员／角色策略、全员报告和身份绑定同时扩权，也会被误读为主人确认、平台单人查询或完整名册。
