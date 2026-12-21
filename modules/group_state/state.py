@@ -523,7 +523,9 @@ class GroupState:
         await self._notify(bot, group, 'member_confirmed' if manual else 'member_verified')
         return self._member_result(bot, group, published, published['version'])
 
-    async def confirm_member(self, bot, native_group, member, *, evidence, member_role=None, expected_version=None, join_recovery_batch=None):
+    async def confirm_member(
+        self, bot, native_group, member, *, evidence, member_role=None, expected_version=None, join_recovery_batch=None, join_recovery_allowed=None,
+    ):
         identifier(native_group)
         identifier(member)
         if not isinstance(evidence, str) or not evidence.strip() or len(evidence) > 1000:
@@ -563,6 +565,7 @@ class GroupState:
                 and self.recovery.get_status(bot).revision == revision
                 and self.join_epochs.get(bot, 0) == epoch
                 and not (bot in self.rebuild_locks and self.rebuild_locks[bot].locked())
+                and (join_recovery_allowed is None or join_recovery_allowed())
             ):
                 key = native_group, member
                 if join_recovery_batch is None and self._ready(bot):
@@ -982,7 +985,7 @@ class GroupState:
         group['members'][data['member']] = result
         return result
 
-    async def rebuild(self, bot, *, join_recovery_batch=None, expected_confirmations=0):
+    async def rebuild(self, bot, *, join_recovery_batch=None, expected_confirmations=0, join_recovery_allowed=None):
         async with self.rebuild_locks.setdefault(bot, asyncio.Lock()):
             if not self.active or self.notifications.busy(bot):
                 return False
@@ -1036,6 +1039,7 @@ class GroupState:
             if (
                 not good or accepted_batch != expected_confirmations or list(state['groups']) != groups
                 or self.pending_writes.get(bot) or self.notifications.busy(bot)
+                or join_recovery_allowed is not None and not join_recovery_allowed()
             ):
                 return False
             # The checkpoint also rejects events/connection transitions during queries; an HTTP

@@ -546,9 +546,16 @@ class OwnerCommands:
         evidence = f'主人在主人菜单选择“确认在群”（消息 {event.message_id or "未知"}）' if 'group' in t else (
             f'主人在本群发送“确认在群 @成员”（消息 {event.message_id or "未知"}）'
         )
+
+        def owner_current():
+            acl = self.plugin.access_provider()
+            return bool(self.plugin.active and acl is t['acl'] and acl.active and acl.group_state() is facts and self.plugin.is_owner(event))
+
+        if not owner_current():
+            return
         result = await facts.confirm_member(
             bot, group, t['member'], evidence=evidence[:1000], expected_version=proof['version'],
-            member_role=row.get('member_role') if proof['usable'] else None,
+            member_role=row.get('member_role') if proof['usable'] else None, join_recovery_allowed=owner_current,
         )
         if result.get('reason') or result.get('status') != 'present':
             await self.plugin.reply(event, '确认在群待处理：成员在群事实未能确认，请稍后重试')

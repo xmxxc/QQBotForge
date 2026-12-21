@@ -660,6 +660,28 @@ async def test_failed_bulk_recovery_only_restores_allowed_original_sources(menu,
         set_blacklist_map(bot, 'user', users)
 
 
+async def test_bulk_recovery_rechecks_owner_before_establishing_baseline(menu, monkeypatch):
+    h, member = menu, 'MEMBERJ'
+    frames = Frames(h)
+    await h.setup()
+    await auto(h)
+    await settle(h, frames.feed('GROUP_MEMBER_ADD', member))
+    await h.modules.reload('group_state')
+    await private_group(h)
+    await press(h, '群状态', group='')
+    original = h.state.refresh
+
+    async def remove_owner(*args, **kwargs):
+        result = await original(*args, **kwargs)
+        monkeypatch.setattr(h.menu(), 'is_owner', lambda _: False)
+        return result
+
+    monkeypatch.setattr(h.state, 'refresh', remove_owner)
+    assert '恢复未完成' in str(await press(h, '全部确认在群并恢复', group=''))
+    assert not (await h.state.snapshot('bot-a'))['recovery']['ready']
+    assert SECRET not in str(await h.say('账号A', user=member))
+
+
 async def test_old_session_callback_finishing_late_cannot_make_its_source_usable(ninja, monkeypatch):
     host, frames = ninja, Frames(ninja)
     await host.setup()

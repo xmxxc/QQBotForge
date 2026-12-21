@@ -1344,8 +1344,12 @@ class OwnerMenu:
         if snapshot is None:
             snapshot = await facts.snapshot(bot)
         groups = [g['group'] for g in snapshot['groups']]
-        count, failed, total, skipped, reason = 0, 0, 0, 0, ''
+        count, total, skipped, reason = 0, 0, 0, ''
         batch = uuid4().hex if confirm else None
+
+        def owner_current():
+            return self.active and self.is_owner(event) and facts is self.module('group_state')
+
         try:
             if confirm:
                 # Read all pages before any write; fixed IDs never grow during execution.
@@ -1362,7 +1366,7 @@ class OwnerMenu:
                     raise ValueError('已记录成员范围变化')
                 for target_group, members in targets.items():
                     for member in members:
-                        if not self.is_owner(event) or not self.active or facts is not self.module('group_state'):
+                        if not owner_current():
                             raise ValueError('主人或模块状态变化')
                         current = await facts.members(bot, target_group, limit=1)
                         if any(current[k] != versions[target_group][k] for k in ('version', 'generation')):
@@ -1372,7 +1376,6 @@ class OwnerMenu:
                             expected_version=versions[target_group]['version'], join_recovery_batch=batch,
                         )
                         if result.get('source') != 'owner_confirmed' or result.get('status') != 'present' or result.get('reason'):
-                            failed += 1
                             raise ValueError('成员确认未完成')
                         count += 1
                         current = await facts.members(bot, target_group, limit=1)
@@ -1383,19 +1386,23 @@ class OwnerMenu:
                     current = await facts.members(bot, target_group, limit=1)
                     if any(current[k] != versions[target_group][k] for k in ('version', 'generation')):
                         raise ValueError('已记录成员范围变化')
-            if not self.is_owner(event) or facts is not self.module('group_state'):
+            if not owner_current():
                 raise ValueError('主人或模块状态变化')
-            success = await facts.rebuild(bot, join_recovery_batch=batch, expected_confirmations=total) if confirm else await facts.rebuild(bot)
+            if confirm:
+                success = await facts.rebuild(
+                    bot, join_recovery_batch=batch, expected_confirmations=total, join_recovery_allowed=owner_current,
+                )
+            else:
+                success = await facts.rebuild(bot)
             recovery = (await facts.snapshot(bot))['recovery']
             ready = success and recovery['ready'] and not recovery['pause']
             reason = REASONS.get(recovery['pause'] or recovery['reason'], recovery['pause'] or recovery['reason'])
         except (ValueError, RuntimeError, sqlite3.Error, OSError) as error:
             ready = False
-            failed = max(failed, total-count)
             reason = str(error) if isinstance(error, ValueError) else type(error).__name__
         scope = '（恢复范围为此 Bot 的所有已知群）'
         if confirm:
-            result = '恢复已完成' if ready else f'恢复未完成；未完成 {max(failed, total)} 项：{reason or "状态仍待核验"}'
+            result = '恢复已完成' if ready else f'恢复未完成；未完成确认 {total - count} 项，{reason or "状态仍待核验"}'
             detail = '\n同一入群周期内仍有效的忍3自动查密授权已按原范围恢复。' if ready else '\n本次批量确认尚未恢复忍3自动查密授权，请重新确认并恢复。'
             await self.reply(event, f'已确认 {count} 人，' + (f'跳过已退群 {skipped} 人，' if skipped else '') + result + scope + detail)
         elif ready:
