@@ -520,17 +520,17 @@ class OwnerCommands:
         if is_open and not self.plugin.emergency.current(bot, group):
             await self.plugin.reply(event, f'{head} 的忍3账号查询当前因紧急模式暂停')
             return
-        if is_open and self.plugin.query_allowed(decision):
-            if decision['reason'] == 'verified_authority':
-                directory = await self.plugin.queryable_directory(bot, group, member)
-                if not directory:
-                    await self.plugin.reply(event, f'{head} 拥有忍3管理员查密资格，当前没有可查询的账号')
-                    return
-                basis = '当前本群忍3管理员身份'
+        if is_open and decision['allowed'] and decision['reason'] == 'verified_authority':
+            directory = await self.plugin.queryable_directory(bot, group, member)
+            if directory:
+                await self.plugin.reply(event, f'{head} 可以查询忍3账号：当前本群忍3管理员身份')
             else:
-                basis = '入群自动授权' if all(s.get('basis') == 'native_join' for s in decision['sources'] if s['status'] == 'active') else '主人授权'
-                until = decision['valid_until']
-                basis += '，长期有效' if until is None else '，有效至 ' + time.strftime('%Y-%m-%d %H:%M', time.localtime(until))
+                await self.plugin.reply(event, f'{head} 拥有忍3管理员查密资格，当前没有可查询的账号')
+            return
+        if decision['allowed'] and is_open and decision['reason'] == 'explicit':
+            basis = '入群自动授权' if all(s.get('basis') == 'native_join' for s in decision['sources'] if s['status'] == 'active') else '主人授权'
+            until = decision['valid_until']
+            basis += '，长期有效' if until is None else '，有效至 ' + time.strftime('%Y-%m-%d %H:%M', time.localtime(until))
             await self.plugin.reply(event, f'{head} 可以查询忍3账号：{basis}')
             return
         reasons = [] if is_open else ['本群未开放忍3账号查询']
