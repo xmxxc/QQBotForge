@@ -1264,6 +1264,9 @@ class Ninja3:
                 await self.reply(event, CHANGED)
                 return
             contents = self.credentials(record)
+        except owner_commands.TargetStateChangedError:
+            await self.reply(event, CHANGED)
+            return
         except BusinessError as error:
             if alias:
                 return False

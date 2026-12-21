@@ -868,6 +868,20 @@ async def test_admin_query_ignores_expired_join_basis_without_writing_sources(co
     assert SECRET not in str(await h.say('账号A', user=member))
 
 
+async def test_text_directory_retries_if_admin_is_replaced_during_card_setup(configured, monkeypatch):
+    h = configured
+    await role(h)
+    original_gate = h.ninja().admin_menu.gate
+
+    async def replace_authority(event, stamp):
+        await role(h, grant=False)
+        await role(h)
+        return await original_gate(event, stamp)
+
+    monkeypatch.setattr(h.ninja().admin_menu, 'gate', replace_authority)
+    assert '授权刚刚变化' in str(await h.say('账号列表', user=FIRST))
+
+
 @pytest.mark.parametrize('change', ['admin', 'deny', 'emergency', 'during_send'])
 async def test_admin_query_rechecks_access_before_delivery(configured, monkeypatch, change):
     h = configured

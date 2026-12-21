@@ -522,6 +522,9 @@ class OwnerCommands:
             return
         if is_open and decision['allowed'] and decision['reason'] == 'verified_authority':
             directory = await self.plugin.queryable_directory(bot, group, member)
+            if not acl.decision_current(bot, decision):
+                await self.plugin.reply(event, f'{head} 的查密资格刚刚变化，请再问一次')
+                return
             if directory:
                 await self.plugin.reply(event, f'{head} 可以查询忍3账号：当前本群忍3管理员身份')
             else:
