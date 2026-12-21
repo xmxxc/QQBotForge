@@ -964,18 +964,20 @@ class Authorization(AccessControl):
             else:
                 verified = proof['usable'] and row.get('status') == 'present'
                 join = proof.get('join')
+                confirmed_cycle = proof.get('confirmed_join_cycle') if (consumer, function) == ('ninja3', 'query') and verified else None
+                matching = [
+                    g for g in state['grants']
+                    if self._source_matches_function(state, g, function) and g['group'] == group and g['member'] == member
+                ]
 
                 def counts(grant):
                     if grant.get('basis') == 'native_join':
-                        # Never revived by later verification: only while its own join basis is current.
-                        return bool(join) and grant['cycle'] == join['cycle'] and (grant.get('join') or {}).get('event_id') == join['event_id']
+                        return grant['cycle'] == confirmed_cycle or (
+                            bool(join) and grant['cycle'] == join['cycle'] and grant['join']['event_id'] == join['event_id']
+                        )
                     return verified and grant['cycle'] == row.get('cycle')
 
-                grants = [
-                    g
-                    for g in state['grants']
-                    if self._source_matches_function(state, g, function) and g['group'] == group and g['member'] == member and counts(g)
-                ]
+                grants = [grant for grant in matching if counts(grant)]
                 if not verified:
                     result['fact_kind'] = 'native_join'
                 current = [g for g in grants if g['expires_at'] is None or self.clock() < g['expires_at']]
@@ -988,8 +990,15 @@ class Authorization(AccessControl):
                         deadlines.append(max(float('inf') if g['expires_at'] is None else g['expires_at'] for g in viewing))
                     deadline = min(deadlines)
                     result.update(allowed=True, reason='explicit', valid_until=None if deadline == float('inf') else deadline)
+                    if confirmed_cycle and not join and any(g.get('basis') == 'native_join' for g in current):
+                        result.update(join_recovered=True, fact_kind='confirmed_join')
                 else:
                     result['reason'] = 'expired' if grants and not current else 'no_explicit_permission' if verified or grants else 'membership_unverified'
+                    if (consumer, function) == ('ninja3', 'query') and not confirmed_cycle and any(
+                        g.get('basis') == 'native_join' and g['cycle'] == row.get('cycle') and g not in grants
+                        and (g['expires_at'] is None or self.clock() < g['expires_at']) for g in matching
+                    ):
+                        result['join_recovery_pending'] = True
         if result['allowed'] and not self.decision_current(bot, result):
             result.update(allowed=False, reason='state_changed')
         return result
@@ -1058,5 +1067,7 @@ class Authorization(AccessControl):
             source = self.group_state()
             if decision.get('fact_kind') == 'native_join':
                 return bool(source and getattr(source, 'join_current', None) and source.join_current(decision['fact']))
+            if decision.get('fact_kind') == 'confirmed_join':
+                return bool(source and source.confirmed_join_current(decision['fact']))
             return bool(source and source.fact_current(decision['fact']))
         return True

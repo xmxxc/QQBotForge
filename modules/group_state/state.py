@@ -83,6 +83,10 @@ class GroupState:
         self.pending_writes = {}
         # Native join bases are current only within one rebuild epoch per Bot.
         self.join_epochs = {}
+        # Confirmation receipts live only in this instance and never survive a
+        # rebuild attempt unless that attempt successfully establishes its baseline.
+        self.pending_join_confirmations = {}
+        self.confirmed_join_cycles = {}
         # Set by connect(); a partial connect leaves later ones None.
         self.notifications = self.recovery = self.connection_subscription = None
 
@@ -519,7 +523,9 @@ class GroupState:
         await self._notify(bot, group, 'member_confirmed' if manual else 'member_verified')
         return self._member_result(bot, group, published, published['version'])
 
-    async def confirm_member(self, bot, native_group, member, *, evidence, member_role=None, expected_version=None):
+    async def confirm_member(
+        self, bot, native_group, member, *, evidence, member_role=None, expected_version=None, join_recovery_batch=None, join_recovery_allowed=None,
+    ):
         identifier(native_group)
         identifier(member)
         if not isinstance(evidence, str) or not evidence.strip() or len(evidence) > 1000:
@@ -535,6 +541,9 @@ class GroupState:
         record = group['members'].setdefault(member, {'member': member, 'member_role': None, 'bot': None})
         previous = copy.deepcopy(record)
         record.update(reliable=False, status='pending', reason='confirming')
+        revision = self.recovery.get_status(bot).revision
+        epoch = self.join_epochs.get(bot, 0)
+        confirmation = uuid4().hex
         fact = {
             'member_role': member_role,
             'reliable': True,
@@ -545,10 +554,25 @@ class GroupState:
             'evidence': evidence,
             'state': 'present',
             'confirmation_generation': self.generation,
-            'confirmation_revision': self.recovery.get_status(bot).revision,
+            'confirmation_revision': revision,
+            'confirmation_id': confirmation,
         }
         try:
-            return await self._commit_member(bot, state, native_group, member, fact, previous=previous, manual=True)
+            result = await self._commit_member(bot, state, native_group, member, fact, previous=previous, manual=True)
+            if (
+                not result.get('reason')
+                and result.get('confirmation_id') == confirmation
+                and self.recovery.get_status(bot).revision == revision
+                and self.join_epochs.get(bot, 0) == epoch
+                and not (bot in self.rebuild_locks and self.rebuild_locks[bot].locked())
+                and (join_recovery_allowed is None or join_recovery_allowed())
+            ):
+                key = native_group, member
+                if join_recovery_batch is None and self._ready(bot):
+                    self.confirmed_join_cycles.setdefault(bot, {})[key] = result['cycle']
+                else:
+                    self.pending_join_confirmations.setdefault(bot, {})[key] = (confirmation, join_recovery_batch)
+            return result
         except BaseException as error:
             if reason := self._abandon(state, group, version, error, 'confirmation'):
                 record.update(status='historical', reason=reason)
@@ -724,6 +748,7 @@ class GroupState:
         paused = self._pause_reason(bot)
         usable = bool(public and not paused and (row['reliable'] if member and row else public['reliable'] if not member else False))
         join = self._join(bot, group, row) if row and not paused else None
+        confirmed_cycle = self.confirmed_join_cycles.get(bot, {}).get((group, member))
         return {
             'bot': bot,
             'group': group,
@@ -735,6 +760,10 @@ class GroupState:
             'usable': usable,
             'reason': '' if usable else paused or 'unverified',
             'join': join,
+            'confirmed_join_cycle': confirmed_cycle if (
+                usable and row and row['status'] == 'present' and not member_departed(row)
+                and row['cycle'] == confirmed_cycle and (public.get('bot_state') or {}).get('in_group') is not False
+            ) else None,
             'member': row,
             'group_state': public,
         }
@@ -746,6 +775,14 @@ class GroupState:
     def join_current(self, proof):
         """Like ``fact_current`` for a proof whose member is backed only by its native join basis."""
         return isinstance(proof, dict) and bool(proof.get('join')) and self._fresh(proof)
+
+    def confirmed_join_current(self, proof):
+        """A recovered source also needs the owner-confirmed cycle in this baseline."""
+        cycle = proof.get('confirmed_join_cycle')
+        return bool(
+            cycle and self.fact_current(proof)
+            and self.confirmed_join_cycles.get(proof['bot'], {}).get((proof['group'], proof['member_id'])) == cycle
+        )
 
     def _fresh(self, proof):
         if proof.get('generation') != self.generation:
@@ -948,7 +985,7 @@ class GroupState:
         group['members'][data['member']] = result
         return result
 
-    async def rebuild(self, bot):
+    async def rebuild(self, bot, *, join_recovery_batch=None, expected_confirmations=0, join_recovery_allowed=None):
         async with self.rebuild_locks.setdefault(bot, asyncio.Lock()):
             if not self.active or self.notifications.busy(bot):
                 return False
@@ -956,6 +993,10 @@ class GroupState:
             self.recovery.invalidate(bot, reason='rebuilding')
             # Continuity before this rebuild is unproven: earlier native join bases never return.
             self.join_epochs[bot] = self.join_epochs.get(bot, 0) + 1
+            pending = self.pending_join_confirmations.pop(bot, {})
+            self.confirmed_join_cycles.pop(bot, None)
+            confirmed = {}
+            accepted_batch = 0
             checkpoint = self.recovery.get_status(bot)
             unsettled = [
                 status
@@ -978,6 +1019,13 @@ class GroupState:
                     if record.get('status') != 'left' and not current_manual:
                         await self.verify_member(bot, native_group, member)
                         good = good and state['groups'][native_group]['members'][member]['reliable']
+                    elif current_manual and not member_departed(record):
+                        key = native_group, member
+                        confirmation, batch = pending.get(key, (None, None))
+                        if confirmation and record.get('confirmation_id') == confirmation and (batch is None or batch == join_recovery_batch):
+                            confirmed[key] = record['cycle']
+                            if batch is not None:
+                                accepted_batch += 1
             failed = []
             for status in unsettled:
                 if status.revision > self.connection_attempted.get((bot, status.transport), 0):
@@ -988,7 +1036,11 @@ class GroupState:
                     # Our callback failed on it (a running one keeps notifications busy and fails the
                     # check below); the refresh above re-notified every group after it.
                     failed.append(status)
-            if not good or list(state['groups']) != groups or self.pending_writes.get(bot) or self.notifications.busy(bot):
+            if (
+                not good or accepted_batch != expected_confirmations or list(state['groups']) != groups
+                or self.pending_writes.get(bot) or self.notifications.busy(bot)
+                or join_recovery_allowed is not None and not join_recovery_allowed()
+            ):
                 return False
             # The checkpoint also rejects events/connection transitions during queries; an HTTP
             # receipt bumps no revision, so check it in the same step as establishing.
@@ -996,6 +1048,7 @@ class GroupState:
                 return False
             for status in failed:
                 self._settle_connection(status)
+            self.confirmed_join_cycles[bot] = confirmed
             return True
 
     async def http(self, request):
@@ -1064,9 +1117,16 @@ class GroupState:
             if observation_error is not None:
                 raise observation_error
             return event
-        if any(identity in get_blacklist_map(event.appid, 'user') for identity in (event.user_id, event.raw_user_id)) or event.group_id in get_blacklist_map(
-            event.appid, 'group'
-        ):
+        def owner_current():
+            owners = (cfg.get_bot_config(event.appid) or {}).get('owner_ids', [])
+            blocked = get_blacklist_map(event.appid, 'user')
+            return (
+                self.active and event.user_id in owners
+                and event.user_id not in blocked and event.raw_user_id not in blocked
+                and event.group_id not in get_blacklist_map(event.appid, 'group')
+            )
+
+        if not owner_current():
             return None
         sender = self.sender_provider(event.appid)
         if sender is None:
@@ -1076,7 +1136,7 @@ class GroupState:
                 raise observation_error
             words = text.split()
             if words == ['群状态', '恢复']:
-                operation, result = 'rebuild', {'ready': await self.rebuild(event.appid)}
+                operation, result = 'rebuild', {'ready': await self.rebuild(event.appid, join_recovery_allowed=owner_current)}
             elif len(words) == 3 and words[1] == '刷新':
                 operation, result = 'refresh', await self.refresh(event.appid, words[2])
             elif len(words) == 3 and words[1] == '名册':
@@ -1089,8 +1149,11 @@ class GroupState:
                     raise ValueError('人工确认须为成员事实对象')
                 operation = 'confirm'
                 result = await self.confirm_member(
-                    event.appid, data.get('group'), data.get('member'), evidence=data.get('evidence'), member_role=data.get('member_role')
+                    event.appid, data.get('group'), data.get('member'), evidence=data.get('evidence'), member_role=data.get('member_role'),
+                    join_recovery_allowed=owner_current,
                 )
+                if not owner_current():
+                    return None
             elif len(words) == 1:
                 operation, result = 'overview', await self.snapshot(event.appid)
             else:

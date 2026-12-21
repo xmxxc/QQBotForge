@@ -267,7 +267,9 @@ class OwnerCommands:
                 await plugin.reply(event, f'{name}待处理：群状态模块未启用')
                 return
             proof = await facts.fact(bot, group, member)
-            if proof['reason'] in service.PAUSED:
+            if proof['reason'] in service.PAUSED and not (
+                name in {'确认在群', '为什么'} and proof['reason'] == 'recovery_required' and proof['member']
+            ):
                 again = '重新授权' if grant else '重新发送'
                 await plugin.reply(event, f'{name}待处理：群状态恢复未完成，请先发送“群状态 恢复”，完成后{again}')
                 return
@@ -307,7 +309,9 @@ class OwnerCommands:
             await plugin.reply(event, '群状态模块未启用')
             return
         proof = await facts.fact(bot, group, member)
-        if proof['reason'] in service.PAUSED:
+        if proof['reason'] in service.PAUSED and not (
+            name in {'确认在群', '为什么'} and proof['reason'] == 'recovery_required' and proof['member']
+        ):
             await plugin.reply(event, '待处理：群状态恢复未完成')
             return
         if name == '授权' and not proof.get('member'):
@@ -532,6 +536,8 @@ class OwnerCommands:
             return
         if decision['allowed'] and is_open and decision['reason'] == 'explicit':
             basis = '入群自动授权' if all(s.get('basis') == 'native_join' for s in decision['sources'] if s['status'] == 'active') else '主人授权'
+            if decision.get('join_recovered'):
+                basis = '原有入群自动授权已通过主人确认恢复' if basis == '入群自动授权' else '主人授权及已恢复的入群自动授权'
             until = decision['valid_until']
             basis += '，长期有效' if until is None else '，有效至 ' + time.strftime('%Y-%m-%d %H:%M', time.localtime(until))
             await self.plugin.reply(event, f'{head} 可以查询忍3账号：{basis}')
@@ -540,16 +546,44 @@ class OwnerCommands:
         if is_open and decision['allowed']:
             reasons.append(WHY['no_explicit_permission'])
         elif not decision['allowed'] and not (decision['reason'] == 'scope_disabled' and not is_open):
-            reasons.append(WHY.get(decision['reason'], decision['reason']))
+            reasons.append(
+                '原有入群自动授权等待主人重新确认在群'
+                if decision.get('join_recovery_pending') else WHY.get(decision['reason'], decision['reason'])
+            )
         await self.plugin.reply(event, f'{head} 不能查询忍3账号：' + '；'.join(reasons))
 
     async def confirm(self, t):
-        if t['proof']['usable'] and (t['proof']['member'] or {}).get('status') == 'present':
-            await self.plugin.reply(t['event'], f'{t["who"]}在 {t["where"]} 的在群事实已确认，无需重复')
+        event, proof, facts = t['event'], t['proof'], t['facts']
+        bot, group = event.appid, t.get('group', event.group_id)
+        head = f'{t["who"]}在 {t["where"]}'
+        row = proof['member'] or {}
+        if proof.get('confirmed_join_cycle'):
+            await self.plugin.reply(event, f'{head} 的在群事实已确认，无需重复')
             return
-        if await self.confirm_present(t, '确认在群') is not None:
-            log.info(f'[{t["event"].appid}] 确认在群 group={t["event"].group_id} member={t["member"]}')
-            await self.plugin.reply(t['event'], f'已确认 {t["who"]}在 {t["where"]}')
+        evidence = f'主人在主人菜单选择“确认在群”（消息 {event.message_id or "未知"}）' if 'group' in t else (
+            f'主人在本群发送“确认在群 @成员”（消息 {event.message_id or "未知"}）'
+        )
+
+        def owner_current():
+            acl = self.plugin.access_provider()
+            return bool(self.plugin.active and acl is t['acl'] and acl.active and acl.group_state() is facts and self.plugin.is_owner(event))
+
+        if not owner_current():
+            return
+        result = await facts.confirm_member(
+            bot, group, t['member'], evidence=evidence[:1000], expected_version=proof['version'],
+            member_role=row.get('member_role') if proof['usable'] else None, join_recovery_allowed=owner_current,
+        )
+        if not owner_current():
+            return
+        if result.get('reason') or result.get('status') != 'present':
+            await self.plugin.reply(event, '确认在群待处理：成员在群事实未能确认，请稍后重试')
+            return
+        log.info(f'[{bot}] 确认在群 group={group} member={t["member"]}')
+        message = f'已确认 {head}'
+        if not result.get('reliable'):
+            message += '，请恢复群状态基线后再查询'
+        await self.plugin.reply(event, message)
 
 
 METHODS = {'授权': 'grant', '撤销': 'revoke', '拉黑': 'deny', '解除拉黑': 'allow', '为什么': 'explain', '确认在群': 'confirm'}

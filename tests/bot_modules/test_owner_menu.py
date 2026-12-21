@@ -734,6 +734,7 @@ async def test_recovery_partial_failure_honest_result(menu, monkeypatch, failure
 async def test_startup_push_once_and_fallback(menu, monkeypatch, caplog, outcome):
     h = menu
     await members(h, 2)
+    await h.say('普通消息', user='owner-a')
     if outcome != 'no_address':
         await h.event('忍3', user='owner-a')
         h.texts()
