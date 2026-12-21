@@ -880,10 +880,16 @@ class Authorization(AccessControl):
             await self._persist(bot, consumer, current)
         return report
 
-    async def evaluate(self, bot, consumer, function, group, member, resource='', *, action='view', framework_allowed=True):
-        return await self._evaluate(bot, consumer, function, group, member, resource, action=action, framework_allowed=framework_allowed)
+    async def evaluate(self, bot, consumer, function, group, member, resource='', *, action='view', framework_allowed=True, verified_authority=None):
+        """A trusted consumer may supply a synchronous gate for its own verified role."""
+        return await self._evaluate(
+            bot, consumer, function, group, member, resource,
+            action=action, framework_allowed=framework_allowed, verified_authority=verified_authority,
+        )
 
-    async def _evaluate(self, bot, consumer, function, group, member, resource='', *, action='view', framework_allowed=True, proof=None):
+    async def _evaluate(
+        self, bot, consumer, function, group, member, resource='', *, action='view', framework_allowed=True, proof=None, verified_authority=None,
+    ):
         if action not in {'invoke', 'view'}:
             raise ValueError('动作须为 invoke/view')
         state = await self._scope(bot, consumer)
@@ -953,6 +959,8 @@ class Authorization(AccessControl):
                 result.update(allowed=member in configured['members'], reason='member_policy')
             elif configured['kind'] == 'role':
                 result.update(allowed=row.get('member_role') in configured['roles'], reason='role_policy')
+            elif proof['usable'] and row.get('status') == 'present' and verified_authority is not None and verified_authority():
+                result.update(allowed=True, reason='verified_authority', authority_gate=verified_authority)
             else:
                 verified = proof['usable'] and row.get('status') == 'present'
                 join = proof.get('join')
@@ -1043,6 +1051,8 @@ class Authorization(AccessControl):
         if decision.get('member') in get_blacklist_map(bot, 'user') or decision.get('group') in get_blacklist_map(bot, 'group'):
             return False
         if state['functions'][decision['function']]['kind'] == 'owner' and decision['member'] not in (cfg.get_bot_config(bot) or {}).get('owner_ids', []):
+            return False
+        if decision.get('reason') == 'verified_authority' and not decision['authority_gate']():
             return False
         if 'fact' in decision:
             source = self.group_state()

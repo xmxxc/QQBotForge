@@ -1097,6 +1097,16 @@ class Ninja3:
 
     # ---------- member queries ----------
 
+    @staticmethod
+    def query_allowed(decision):
+        return decision['allowed'] and decision['reason'] in {'explicit', 'verified_authority'}
+
+    async def query_decision(self, acl, bot, group, member, resource='', *, action='invoke', authority=None):
+        return await acl.evaluate(
+            bot, CONSUMER, FUNCTION, group, member, resource, action=action,
+            **({'verified_authority': authority} if authority is not None else {}),
+        )
+
     async def queryable_accounts(self, bot, group, member):
         """Account IDs the member can actually query now, mirroring ``query``.
 
@@ -1115,10 +1125,11 @@ class Ninja3:
         except BusinessError:
             return None
         opened = await self.store.get(bot, 'groups', group)
-        if not opened or not opened['enabled']:
+        if not opened or not opened['enabled'] or not self.emergency.current(bot, group):
             return None
-        invoke = await acl.evaluate(bot, CONSUMER, FUNCTION, group, member, action='invoke')
-        if not (invoke['allowed'] and invoke['reason'] == 'explicit'):
+        authority = await self.group_admin.query_authority(bot, group, member)
+        invoke = await self.query_decision(acl, bot, group, member, authority=authority)
+        if not self.query_allowed(invoke):
             return None
         paused = self.password_tasks.paused_accounts(bot)
         if paused is None:
@@ -1128,8 +1139,8 @@ class Ninja3:
         ]
         available, decisions = [], [invoke]
         for account in accounts:
-            view = await acl.evaluate(bot, CONSUMER, FUNCTION, group, member, account['id'], action='view')
-            if view['allowed'] and view['reason'] == 'explicit':
+            view = await self.query_decision(acl, bot, group, member, account['id'], action='view', authority=authority)
+            if self.query_allowed(view):
                 available.append(account)
                 decisions.append(view)
         return (available, acl, decisions) if available else None
@@ -1169,8 +1180,9 @@ class Ninja3:
                 return (self.unchanged(bot, revision) and self.access_provider() is acl
                         and self.plugin_available(bot) and self.emergency.current(bot, group))
 
-            invoke = await acl.evaluate(bot, CONSUMER, FUNCTION, group, member, action='invoke')
-            if not (invoke['allowed'] and invoke['reason'] == 'explicit'):
+            authority = await self.group_admin.query_authority(bot, group, member)
+            invoke = await self.query_decision(acl, bot, group, member, authority=authority)
+            if not self.query_allowed(invoke):
                 if alias:
                     if invoke['reason'] in {'scope_disabled', 'resource_disabled'} or not refusal_gate():
                         return False
@@ -1188,10 +1200,13 @@ class Ninja3:
                 return
             accounts = [a for a in directory if a['id'] not in paused]
             if name is None and resource is None:
+                if invoke['reason'] == 'verified_authority':
+                    await self.admin_menu.open_query(event, 'list')
+                    return
                 available = []
                 for account in accounts:
-                    view = await acl.evaluate(bot, CONSUMER, FUNCTION, group, member, account['id'], action='view')
-                    if view['allowed'] and view['reason'] == 'explicit':
+                    view = await self.query_decision(acl, bot, group, member, account['id'], action='view', authority=authority)
+                    if self.query_allowed(view):
                         available.append(account)
                         decisions.append(view)
                 if not self.current(event, revision, acl, decisions, menu, account_ids=[a['id'] for a in accounts]):
@@ -1231,8 +1246,8 @@ class Ninja3:
                     message = '该账号暂不可查询，请稍后再试'
                 await self.reply(event, message)
                 return
-            view = await acl.evaluate(bot, CONSUMER, FUNCTION, group, member, account['id'], action='view')
-            if not (view['allowed'] and view['reason'] == 'explicit'):
+            view = await self.query_decision(acl, bot, group, member, account['id'], action='view', authority=authority)
+            if not self.query_allowed(view):
                 if alias:
                     if view['reason'] in {'scope_disabled', 'resource_disabled'} or not refusal_gate():
                         return False
@@ -1249,6 +1264,9 @@ class Ninja3:
                 await self.reply(event, CHANGED)
                 return
             contents = self.credentials(record)
+        except owner_commands.TargetStateChangedError:
+            await self.reply(event, CHANGED)
+            return
         except BusinessError as error:
             if alias:
                 return False
@@ -1439,9 +1457,12 @@ class Ninja3:
             else:
                 if not querying:
                     return False
-                invoke = await acl.evaluate(bot, CONSUMER, FUNCTION, group, actor, action='invoke')
-                if not (invoke['allowed'] and invoke['reason'] == 'explicit'):
+                authority = await self.group_admin.query_authority(bot, group, actor)
+                invoke = await self.query_decision(acl, bot, group, actor, authority=authority)
+                if not self.query_allowed(invoke):
                     return False
+                if invoke['reason'] == 'verified_authority':
+                    return await self.admin_menu.open(event)
 
             def current():
                 if owner:

@@ -316,6 +316,21 @@ class GroupAdmins:
         if current != stamp or not plugin.unchanged(bot, revision):
             raise owner_commands.TargetStateChangedError
 
+        return self._authority_gate(stamp, source, proof, revision)
+
+    async def query_authority(self, bot, group, actor):
+        """Identity alone is sufficient for query, independent of management switches."""
+        revision = self.plugin.revision(bot)
+        try:
+            stamp, _, source, proof = await self._authority(bot, group, actor, '')
+        except service.BusinessError:
+            return None
+        return self._authority_gate(stamp, source, proof, revision)
+
+    def _authority_gate(self, stamp, source, proof, revision):
+        plugin = self.plugin
+        bot, group, actor = stamp.bot, stamp.group, stamp.actor
+
         def current_gate(*, during_write=False):
             module = plugin.access_provider()
             # The sync transaction owns the one write that advances this revision.
@@ -505,7 +520,8 @@ class GroupAdmins:
                 await self.save(bot, group, record)
                 if not granting:
                     self.discard(bot, group, actor=member)
-            await self.plugin.reply(click, f'已完成{label}：{where} · {who}')
+            query = '身份有效时可查询本群开放账号。' if granting else '查密按当前仍有效的普通成员授权判断。'
+            await self.plugin.reply(click, f'已完成{label}：{where} · {who}\n{query}')
 
         await self.confirmations.offer(
             event, f'确认{label}：{where} · {who}？', label=label, state=state, run=run, business_group=group, fallback='请重新打开主人菜单或发送命令'

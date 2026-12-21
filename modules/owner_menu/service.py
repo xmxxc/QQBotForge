@@ -338,7 +338,10 @@ class OwnerMenu:
                 if str(error) == '授权状态已变化':
                     raise TargetStateChangedError from error
                 raise
-            await self.reply(click, f'已撤销 {await display_member(bot, member)}在 {await display_group(bot, group)} 的忍3查询授权')
+            message = f'已撤销 {await display_member(bot, member)}在 {await display_group(bot, group)} 的忍3查询授权'
+            if await ninja.group_admin.identity(bot, group, member) is not None:
+                message += '\n该成员仍保有本群忍3管理员身份，查密仍受开放范围、拒绝和暂停限制。'
+            await self.reply(click, message)
 
         await self.confirmations.offer(
             event, f'确认撤销 {await display_member(bot, member)}在 {await display_group(bot, group)} 的当前忍3查询授权？',

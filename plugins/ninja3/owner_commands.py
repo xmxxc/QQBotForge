@@ -385,12 +385,15 @@ class OwnerCommands:
         event, acl, member = t['event'], t['acl'], t['member']
         bot, group = event.appid, t.get('group', event.group_id)
         snapshot = await acl.access_snapshot(bot, service.CONSUMER)
-        if not any(g['group'] == group and g['member'] == member for g in snapshot['grants']):
-            await self.plugin.reply(event, f'{t["who"]}在 {t["where"]} 没有忍3查询授权，无需撤销')
-            return
-        await acl.manage_access(bot, service.CONSUMER, 'revoke', function=service.FUNCTION, group=group, member=member)
-        log.info(f'[{bot}] 撤销授权 group={group} member={member}')
-        await self.plugin.reply(event, f'已撤销 {t["who"]}在 {t["where"]} 的忍3查询授权')
+        if any(g['group'] == group and g['member'] == member for g in snapshot['grants']):
+            await acl.manage_access(bot, service.CONSUMER, 'revoke', function=service.FUNCTION, group=group, member=member)
+            log.info(f'[{bot}] 撤销授权 group={group} member={member}')
+            message = f'已撤销 {t["who"]}在 {t["where"]} 的忍3查询授权'
+        else:
+            message = f'{t["who"]}在 {t["where"]} 没有忍3查询授权，无需撤销'
+        if await self.plugin.group_admin.identity(bot, group, member) is not None:
+            message += '\n该成员仍保有本群忍3管理员身份，查密仍受开放范围、拒绝和暂停限制。'
+        await self.plugin.reply(event, message)
 
     async def deny(self, t):
         event, acl, facts, member = t['event'], t['acl'], t['facts'], t['member']
@@ -509,10 +512,24 @@ class OwnerCommands:
     async def explain(self, t):
         event, acl, member = t['event'], t['acl'], t['member']
         bot, group = event.appid, t.get('group', event.group_id)
-        decision = await acl.evaluate(bot, service.CONSUMER, service.FUNCTION, group, member, action='invoke')
+        authority = await self.plugin.group_admin.query_authority(bot, group, member)
+        decision = await self.plugin.query_decision(acl, bot, group, member, authority=authority)
         opened = await self.plugin.store.get(bot, 'groups', group)
         is_open = bool(opened and opened['enabled'])
         head = f'{t["who"]}在 {t["where"]}'
+        if is_open and not self.plugin.emergency.current(bot, group):
+            await self.plugin.reply(event, f'{head} 的忍3账号查询当前因紧急模式暂停')
+            return
+        if is_open and decision['allowed'] and decision['reason'] == 'verified_authority':
+            directory = await self.plugin.queryable_directory(bot, group, member)
+            if not acl.decision_current(bot, decision):
+                await self.plugin.reply(event, f'{head} 的查密资格刚刚变化，请再问一次')
+                return
+            if directory:
+                await self.plugin.reply(event, f'{head} 可以查询忍3账号：当前本群忍3管理员身份')
+            else:
+                await self.plugin.reply(event, f'{head} 拥有忍3管理员查密资格，当前没有可查询的账号')
+            return
         if decision['allowed'] and is_open and decision['reason'] == 'explicit':
             basis = '入群自动授权' if all(s.get('basis') == 'native_join' for s in decision['sources'] if s['status'] == 'active') else '主人授权'
             until = decision['valid_until']

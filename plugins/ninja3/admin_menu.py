@@ -85,8 +85,7 @@ class AdminMenu:
             if await self.admins.identity(bot, group, actor) is None:
                 return False
             if command == '账号详情':
-                stamp, _, _, _ = await self.admins._authority(bot, group, actor, '')
-                await self.query_card(event, stamp, await self.gate(event, stamp), 'details', 0, alias=alias)
+                await self.open_query(event, 'details', alias=alias)
                 return True
             if command in {'紧急模式', '本群紧急模式'} and alias is None:
                 state = await plugin.emergency.status(bot, group=group)
@@ -113,6 +112,10 @@ class AdminMenu:
         except (TargetStateChangedError, TaskError, sqlite3.Error, OSError, RuntimeError, ValueError):
             await plugin.reply(event, '本群管理权限或状态已变化，请重新打开管理员菜单')
         return True
+
+    async def open_query(self, event, step, *, alias=None):
+        stamp, _, _, _ = await self.admins._authority(event.appid, event.group_id, event.raw_user_id, '')
+        await self.query_card(event, stamp, await self.gate(event, stamp), step, 0, alias=alias)
 
     async def select(self, event, action, menu=None):
         stamp, step, value = action
@@ -168,7 +171,7 @@ class AdminMenu:
             await plugin.reply(event, '本群管理权限或状态已变化，请重新打开管理员菜单')
 
     async def query_directory(self, event, menu=None):
-        """Management rights never grant read access to credentials."""
+        """Use the same authorization and delivery checks as text queries."""
         plugin = self.plugin
         bot, group, actor = self.context(event).values()
         revision = plugin.revision(bot)
