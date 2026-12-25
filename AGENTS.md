@@ -1,5 +1,11 @@
 ## Agent skills
 
+### Dual QQ verification
+
+When verifying a QQBot update with two real QQ accounts via agent-desktop,
+use [qqbot-dual-qq](.agents/skills/qqbot-dual-qq/SKILL.md). The skill does
+not grant permission to send messages, change roles or deploy.
+
 ### Branches
 
 `main` maintains the reusable framework; `personal` adds self-use extensions.
