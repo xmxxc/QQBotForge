@@ -14,13 +14,13 @@ async def test_history_navigation_survives_reuse_refresh_and_reload(menu):
     await h.say('主人菜单', user='owner-a')
     data = button(h, '群状态')
     await h.click(data, user='owner-a', group='group-a')
-    assert '已记录成员' in str(h.texts())
+    assert '请确认记录中的' in str(h.texts())
     await h.say('主人菜单', user='owner-a')
     assert await h.modules.reload('owner_menu')
     h.menu().clock = lambda: 10**12
     for _ in range(2):
         await h.click(data, user='owner-a', group='group-a')
-        assert '已记录成员' in str(h.texts())
+        assert '请确认记录中的' in str(h.texts())
 
 
 async def test_old_revoke_uses_current_target_and_requires_confirmation(menu):

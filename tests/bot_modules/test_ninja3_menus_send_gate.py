@@ -98,7 +98,7 @@ async def test_rejected_buttons_fallback_rechecks_after_sender_preparation(ninja
     wire.marker = '按钮暂不可用'
     await run(host, wire, change, account, clock, lambda: host.say('账号列表', user='MEMBERA'))
     rejected, *rest = wire.sent
-    assert 'keyboard' in rejected and '1. 账号A' in str(rejected)
+    assert 'keyboard' in rejected and '账号A' in str(rejected['keyboard']) and '1. 账号A' not in str(rejected)
     texts = [str(p) for p in rest if 'fake keyboard rejected' not in str(p)]  # api_error template, if configured
     assert len(texts) == 1, texts
     if change == 'control':

@@ -8,7 +8,6 @@ are substituted; nothing calls a Hook or the grant path directly.
 
 import asyncio
 import os
-import re
 import shutil
 import sqlite3
 import subprocess
@@ -35,14 +34,9 @@ DENIED = ['你暂无查询权限']
 UNAVAILABLE = ['账号查询暂不可用，请联系主人']
 
 
-def assert_listed(reply, names=('账号A',)):
-    """Check the paginated directory while ignoring its dynamic menu token."""
-    assert len(reply) == 1
-    lines = reply[0].splitlines()
-    page = re.fullmatch(r'本群开放账号（(\d+)/(\d+)）：', lines[0])
-    assert page and (int(page[1]), int(page[2])) == (1, (len(names) + 5) // 6)
-    assert lines[1 : 1 + len(names)] == [f'{index}. {name}' for index, name in enumerate(names, 1)]
-    assert len(lines) == 1 + len(names)
+def assert_listed(host, reply, names=('账号A',)):
+    assert reply == ['账号列表\n点账号后，账号和密码会发到群里。']
+    assert [b['text'] for row in host.sender.keyboards[-1] for b in row] == list(names)
 
 
 class Frames:
@@ -172,7 +166,7 @@ async def test_trusted_join_grants_this_cycle_leave_revokes_and_rejoin_is_a_new_
         ['query'],
     )
     assert proof['member']['status'] == 'pending' and not proof['usable']
-    assert_listed(await host.say('账号列表', user='MEMBERJ'))
+    assert_listed(host, await host.say('账号列表', user='MEMBERJ'))
     assert await host.say('账号 账号A', user='MEMBERJ') == CREDENTIALS
     # Accounts opened later in this group are covered by the same continuous source.
     status, _ = await host.ninja_api(
@@ -203,7 +197,7 @@ async def test_trusted_join_grants_this_cycle_leave_revokes_and_rejoin_is_a_new_
     await settle(host, rejoin)
     (again,) = await autos(host)
     assert again['id'] != source['id'] and again['cycle'] != source['cycle'] and again['join']['event_id'] == f'event-{rejoin}'
-    assert_listed(await host.say('账号列表', user='MEMBERJ'), ('账号A', '账号B'))
+    assert_listed(host, await host.say('账号列表', user='MEMBERJ'), ('账号A', '账号B'))
     # The owner's revocation stands; re-delivering that join adds nothing back.
     await host.access.manage_access('bot-a', 'ninja3', 'revoke', function='query', group='group-a', member='MEMBERJ', source=again['id'])
     assert await host.say('账号列表', user='MEMBERJ') == REFUSED
@@ -230,7 +224,7 @@ async def test_auto_grant_stays_in_its_bot_group_and_consumer_and_never_lifts_de
     await settle(host, frames.feed('GROUP_MEMBER_ADD', 'MEMBERJ'))
     (source,) = await autos(host)
     assert source['group'] == 'group-a'
-    assert_listed(await host.say('账号列表', user='MEMBERJ'))
+    assert_listed(host, await host.say('账号列表', user='MEMBERJ'))
     assert await host.say('账号列表', user='MEMBERJ', group='group-b') == REFUSED
     assert await host.say('账号列表', user='MEMBERJ', bot='bot-b') == REFUSED
     # Other consumers and other policy kinds gain nothing from the join basis.
@@ -252,7 +246,7 @@ async def test_auto_grant_stays_in_its_bot_group_and_consumer_and_never_lifts_de
     await host.access.manage_access('bot-a', 'ninja3', 'deny', function='query', group='group-a', member='MEMBERJ')
     assert await host.say('账号列表', user='MEMBERJ') == DENIED
     await host.access.manage_access('bot-a', 'ninja3', 'allow', function='query', group='group-a', member='MEMBERJ')
-    assert_listed(await host.say('账号列表', user='MEMBERJ'))
+    assert_listed(host, await host.say('账号列表', user='MEMBERJ'))
 
 
 @pytest.mark.parametrize('case', ['missing_event_id', 'missing_timestamp', 'missing_member', 'same_second', 'late', 'conflicting_duplicate', 'new_session'])
@@ -274,7 +268,7 @@ async def test_untrusted_or_unordered_joins_never_grant(ninja, case):
         first = frames.feed('GROUP_MEMBER_ADD', 'MEMBERK')
         await settle(host, first)
         assert await autos(host, 'MEMBERK')
-        assert_listed(await host.say('账号列表', user='MEMBERK'))
+        assert_listed(host, await host.say('账号列表', user='MEMBERK'))
         await settle(host, frames.feed('GROUP_MEMBER_ADD', 'MEMBERJ', event_id=f'event-{first}'))
     else:
         # A new session before the owner rebuilds: continuity is unknown.
@@ -501,7 +495,7 @@ async def test_reloads_restart_and_new_session_require_owner_confirmation(ninja,
     assert await host.modules.reload('access_control')
     host.access = host.modules.get('access_control')
     await host.plugins.reload('ninja3')
-    assert_listed(await host.say('账号列表', user='MEMBERJ'))
+    assert_listed(host, await host.say('账号列表', user='MEMBERJ'))
     if gap == 'new_session':
         await new_session(host, frames)
     else:
@@ -519,15 +513,15 @@ async def test_reloads_restart_and_new_session_require_owner_confirmation(ninja,
     assert proof['usable'] and proof['member']['cycle'] == source['cycle'] and proof['join'] is None
     assert await autos(host) == [source]
     if verification == 'owner':
-        assert_listed(await host.say('账号列表', user='MEMBERJ'))
+        assert_listed(host, await host.say('账号列表', user='MEMBERJ'))
     else:
         assert await host.say('账号列表', user='MEMBERJ') == REFUSED
     # An explicit owner's grant still remains a separate source.
     assert await host.say('授权', user='owner-a', mentions=['MEMBERJ']) == ['已授权 显示名（…BERJ）在 未知群（…up-a） 查询忍3开放账号，长期有效']
-    assert_listed(await host.say('账号列表', user='MEMBERJ'))
+    assert_listed(host, await host.say('账号列表', user='MEMBERJ'))
     await host.state.confirm_member('bot-a', 'group-a', 'MEMBERJ', evidence='owner confirmed after baseline')
     assert (await host.access.evaluate('bot-a', 'ninja3', 'query', 'group-a', 'MEMBERJ', action='invoke'))['join_recovered']
-    assert_listed(await host.say('账号列表', user='MEMBERJ'))
+    assert_listed(host, await host.say('账号列表', user='MEMBERJ'))
 
 
 @pytest.fixture
@@ -574,7 +568,7 @@ async def test_join_recovers_in_fresh_process(restore_join_databases, menu, tmp_
         if os.environ['QQBOTFORGE_JOIN_RESTART_STEP'] == '1':
             await private_group(h)
             await press(h, '群状态', group='')
-            assert '恢复已完成' in str(await press(h, '全部确认在群并恢复', group=''))
+            assert '个群已恢复' in str(await press(h, '全部确认在群并恢复', group=''))
         else:
             reply = await h.say('确认在群', user='owner-a', mentions=[member])
             assert '已确认' in str(reply)
@@ -649,7 +643,7 @@ async def test_failed_bulk_recovery_only_restores_allowed_original_sources(menu,
         await owner_rebuild(h, *targets, 'ungranted')
         assert SECRET not in str(await h.say('账号A', user='MEMBERJ'))
         for _ in range(2):
-            assert '恢复已完成' in str(await bulk())
+            assert '个群已恢复' in str(await bulk())
             assert await h.say('账号A', user='MEMBERJ') == CREDENTIALS
             for member in (*targets[1:], 'ungranted'):
                 assert SECRET not in str(await h.say('账号A', user=member))
@@ -721,7 +715,7 @@ async def test_owner_rule_narrowed_in_authorization_survives_queries_and_reloads
     await auto(host)
     assert await host.say('账号列表', user='MEMBERJ') == REFUSED
     await settle(host, frames.feed('GROUP_MEMBER_ADD', 'MEMBERK'))
-    assert_listed(await host.say('账号列表', user='MEMBERK'))
+    assert_listed(host, await host.say('账号列表', user='MEMBERK'))
     # Narrowing the policy scope in authorization leaves no dormant source for a later reopening.
     await host.access.manage_access('bot-a', 'ninja3', 'policy', function='query', policy={'kind': 'explicit', 'groups': []})
     await settle(host, frames.feed('GROUP_MEMBER_ADD', 'MEMBERN'))
@@ -750,7 +744,7 @@ async def test_rule_off_alone_waits_for_a_started_write_and_stops_later_joins(ni
     snapshot = await host.access.access_snapshot('bot-a', 'ninja3')
     assert snapshot['join_rules'] == [] and source['join']['event_id'] == f'event-{first}'
     # Established like an owner source (revocable in authorization); no join after rule-off adds one.
-    assert_listed(await host.say('账号列表', user='MEMBERJ'))
+    assert_listed(host, await host.say('账号列表', user='MEMBERJ'))
     await settle(host, frames.feed('GROUP_MEMBER_ADD', 'MEMBERK'))
     assert not await autos(host, 'MEMBERK') and await host.say('账号列表', user='MEMBERK') == REFUSED
 

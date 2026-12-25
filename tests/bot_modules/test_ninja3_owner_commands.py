@@ -38,7 +38,7 @@ async def acl_state(host, member='MEMBERA'):
 
 
 async def offer_deny(host, member='MEMBERA'):
-    assert await command(host, '拉黑', member) == [f'确认拉黑 {MEMBER}？\n五分钟内有效，仅发起的主人可以确认']
+    assert await command(host, '拉黑', member) == [f'确认拉黑 {MEMBER}？\n限发起人确认，5 分钟内有效。']
     ok, cancel = buttons(host)
     assert (ok['text'], cancel['text']) == ('确认', '取消')
     assert ok['data'].startswith('n3:ok:') and cancel['data'].startswith('n3:no:')
@@ -105,7 +105,7 @@ async def test_deny_cancel_button(ninja):
     host = ninja
     await host.setup()
     ok, cancel = await offer_deny(host)
-    assert await click(host, cancel) == ['已取消拉黑']
+    assert await click(host, cancel) == ['已取消']
     assert await click(host, ok) == ['已失效']
     assert (await acl_state(host))[1] == []
 
@@ -440,7 +440,7 @@ async def test_menu_buttons_still_work_alongside_confirmations(ninja):
     await grant(host)
     await offer_deny(host)
     replies = await host.say('', user='MEMBERA')
-    assert '忍者必须死3 菜单' in replies[0]
+    assert '忍3 · 查密' in replies[0]
     assert await click(host, buttons(host)[0]['data'], user='MEMBERA') != ['已失效']
 
 

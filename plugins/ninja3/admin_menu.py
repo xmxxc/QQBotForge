@@ -2,8 +2,6 @@
 
 import sqlite3
 
-from core.display import display_group
-
 from . import group_admin as authority
 from . import service
 from .owner_commands import TargetStateChangedError, mention_target
@@ -41,10 +39,11 @@ class AdminMenu:
                 and opened['enabled']
                 and any(row['enabled'] and group in row['open_groups'] for row in await plugin.store.project(bot, 'accounts', service.DIRECTORY))
             )
-            where = await display_group(bot, group)
-            title = f'忍3 · 管理员菜单\n当前群：{where}\n{plugin.group_emergency_summary(state)}'
+            title = '忍3 · 管理员菜单'
+            if active:
+                title += '\n' + plugin.group_emergency_summary(state)
             if plugin.emergency.active(bot):
-                title += '\n全局紧急模式仍生效，成员查密和授权暂停。'
+                title += '\n全局紧急模式已开启，查密和授权已暂停。'
             rows = []
             query_gate = None
             if available and not paused:
@@ -110,7 +109,7 @@ class AdminMenu:
         except service.BusinessError as error:
             await plugin.reply(event, str(error))
         except (TargetStateChangedError, TaskError, sqlite3.Error, OSError, RuntimeError, ValueError):
-            await plugin.reply(event, '本群管理权限或状态已变化，请重新打开管理员菜单')
+            await plugin.reply(event, '菜单已失效，再发一次“管理员菜单”吧。')
         return True
 
     async def open_query(self, event, step, *, alias=None):
@@ -168,7 +167,7 @@ class AdminMenu:
         except (TaskError, service.BusinessError) as error:
             await plugin.reply(event, str(error))
         except (TargetStateChangedError, sqlite3.Error, OSError, RuntimeError, ValueError):
-            await plugin.reply(event, '本群管理权限或状态已变化，请重新打开管理员菜单')
+            await plugin.reply(event, '菜单已失效，再发一次“管理员菜单”吧。')
 
     async def query_directory(self, event, menu=None):
         """Use the same authorization and delivery checks as text queries."""
@@ -187,7 +186,7 @@ class AdminMenu:
     async def query_card(self, event, stamp, gate, step, value, *, menu=None, alias=None):
         accounts, query_gate = await self.query_directory(event, menu)
         if not accounts:
-            await self.plugin.reply(event, '本群暂无可查询账号，请重新打开管理员菜单', gate=gate)
+            await self.plugin.reply(event, '本群暂时没有能查的账号。', gate=gate)
             return
 
         def current():
@@ -200,18 +199,17 @@ class AdminMenu:
                     page = index // 6
                     break
             else:
-                await self.plugin.reply(event, '本群没有可查询的匹配账号', gate=current)
+                await self.plugin.reply(event, '没找到这个账号。', gate=current)
                 return
-            scope = '与其他群共享' if len(account['open_groups']) > 1 else '仅本群开放'
-            title = f'账号详情 · {account["name"]}\n本群已授权查密 · {scope}\n查看账密后，账号和密码将在群内公开发送。'
+            scope = '多群共用' if len(account['open_groups']) > 1 else '仅本群开放'
+            title = f'{account["name"]} · {scope}\n点「查看账密」后，账号和密码会发到群里。'
             items = [('查看账密', (stamp, 'credentials', account['id'])), ('返回', (stamp, 'details', page))]
         else:
             page = value
             last = (len(accounts) - 1) // 6
             if not 0 <= page <= last:
                 raise TargetStateChangedError
-            label = '账号列表 · 选择后在群内发送账密' if step == 'list' else '账号详情 · 请选择账号'
-            title = f'{label}（{page + 1}/{last + 1}）'
+            title = self.plugin.directory_title(page, last, details=step == 'details')
             target = 'credentials' if step == 'list' else 'detail'
             items = [(a['name'], (stamp, target, a['id'])) for a in accounts[page * 6 : (page + 1) * 6]]
             if page:
@@ -271,7 +269,7 @@ class AdminMenu:
         except service.BusinessError as error:
             await self.plugin.reply(event, str(error))
         except (TargetStateChangedError, sqlite3.Error, OSError, RuntimeError, ValueError):
-            await self.plugin.reply(event, '本群管理权限或状态已变化，请重新打开管理员菜单')
+            await self.plugin.reply(event, '菜单已失效，再发一次“管理员菜单”吧。')
         return True
 
     async def rotate(self, event, plan):
@@ -304,9 +302,9 @@ class AdminMenu:
                 return
         label = authority.PERMISSIONS[stamp.permission]
         names = '、'.join(target.name for target in plan.targets)
-        prompt = f'确认随机改密（{len(ids)} 个账号）？\n{names}'
+        prompt = f'给{names}换随机密码？'
         if plan.shared_count:
-            prompt += f'\n此操作会影响其他群使用的同一账号（{plan.shared_count} 个）。'
+            prompt += f'\n其中 {plan.shared_count} 个账号也在其他群使用，改完后旧密码会失效。'
 
         async def state():
             await validate()

@@ -18,8 +18,8 @@ from .storage import AccountLockedError
 
 TTL = 300
 SELECTION_EXPIRED = '同步已失效，请重新选择账号'
-UPDATED = '已更新机器人保存的密码，未验证游戏密码'
-SHARED = '\n同步后，其他开放群也会查到更新后的密码'
+UPDATED = '密码记录已更新，没验证能否登录游戏。'
+SHARED = '\n同步后，其他共享群也能查到新密码。'
 CALLBACK = re.compile(r'n3:sync:([0-9a-f]{32}):(ok|no|[1-9][0-9]*)')
 INPUT = re.compile(rf'{NINJA3_SYNC_PREFIX}[^\S\r\n]([^\r\n]{{1,4000}})')
 
@@ -179,11 +179,11 @@ class PasswordSync:
             await self.plugin.reply(event, '同步密码暂不可用，请稍后重新选择')
 
     async def prompt(self, event, session, current):
-        warning = '\n接下来发送的密码，群里所有人都能看到。若不适合公开，请取消。' if event.group_id else ''
+        warning = '\n群里所有人都能看到你发的密码。' if event.group_id else ''
         shared = SHARED if session.selected[3] else ''
-        mention = '@Bot ' if event.group_id else ''
+        mention = self.plugin.mention(event.appid) + ' ' if event.group_id else ''
         await self.card(
-            event, session, f'账号：{session.selected[1]}{warning}{shared}\n五分钟内发送：{mention}同步口令 <当前密码>',
+            event, session, f'同步密码 · {session.selected[1]}{warning}{shared}\n5 分钟内发「{mention}同步口令 <当前密码>」',
             [('取消', 'no')], current,
         )
 
@@ -245,7 +245,7 @@ class PasswordSync:
                 if not allowed() or (plan_gate is not None and not plan_gate()) or not self.live(key, session):
                     raise AccountLockedError
                 if not match or not match[1].strip():
-                    message = '请发送：' + ('@Bot ' if event.group_id else '') + '同步口令 <当前密码>'
+                    message = '请发送：' + (self.plugin.mention(event.appid) + ' ' if event.group_id else '') + '同步口令 <当前密码>'
                 elif session.password is not None:
                     message = '已有待确认的输入，请使用确认同步或取消'
                 else:
@@ -255,11 +255,9 @@ class PasswordSync:
             if message:
                 await self.plugin.reply(event, message)
                 return False
-            shared = SHARED if session.selected[3] else ''
-            if shared and session.plan is not None:
-                shared = '\n影响 1 个共享账号。' + shared
+            shared = '\n影响 1 个共享账号，其他群也能查到新密码。' if session.selected[3] else ''
             await self.card(
-                event, session, f'账号：{session.selected[1]}\n仅更新机器人保存的密码，未验证游戏密码{shared}',
+                event, session, f'同步「{session.selected[1]}」的密码？\n只更新机器人的记录，不会改游戏密码或验证登录。{shared}',
                 [('确认同步', 'ok'), ('取消', 'no')],
                 lambda: allowed() and self.plugin.unchanged(event.appid, revision),
             )
@@ -287,7 +285,7 @@ class PasswordSync:
                     raise AccountLockedError
                 if action == 'no':
                     self.drop(key, session)
-                    message = '已取消同步密码'
+                    message = '已取消'
                     completed = True
                 else:
                     revision = self.plugin.revision(bot)
@@ -304,7 +302,7 @@ class PasswordSync:
                             ),
                             guard=(lambda conn: session.guard(conn, event)) if session.guard is not None else None,
                         )
-                        message = UPDATED
+                        message = f'{session.selected[1]}的{UPDATED}'
                         completed = True
                     elif session.selected is None and action.isascii() and action.isdecimal() and len(action) <= 8 and 1 <= int(action) <= len(session.targets):
                         selected = Session(

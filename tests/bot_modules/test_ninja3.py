@@ -127,7 +127,8 @@ async def test_owner_mention_grant_covers_future_accounts_and_member_queries_pub
     assert [r['groups'] for r in snapshot['resources'].values()] == [[]]
     (source,) = grants(snapshot)
     assert (source['group'], source['mode'], source['resource_scope'], source['expires_at']) == ('group-a', 'continuous', {'kind': 'all'}, None)
-    assert (await host.say('账号列表', user='MEMBERA'))[0].startswith('本群开放账号（1/1）：\n1. 账号A')
+    assert '账号和密码会发到群里' in (await host.say('账号列表', user='MEMBERA'))[0]
+    assert host.sender.keyboards[-1][0][0]['text'] == '账号A'
     # Public group reply without trailing empty description/url lines; nothing private.
     assert await host.say('账号 账号A', user='MEMBERA') == ['名称：账号A', 'fake-login', SECRET]
     assert not [m for m in host.sender.messages if m[0] in {'push', 'group-push'}]
@@ -248,7 +249,7 @@ async def test_denial_wins_and_disable_close_rescope_delete_take_effect(ninja):
     await acl.manage_access('bot-a', 'ninja3', 'allow', function='query', group='group-a', member='MEMBERA')
     assert SECRET in str(await host.say('账号 账号A', user='MEMBERA'))
     await host.ninja_api('PATCH', 'accounts/' + account['id'], {'enabled': False})
-    assert await host.say('账号 账号A', user='MEMBERA') == ['本群没有开放名为“账号A”的账号，发送“账号列表”查看']
+    assert await host.say('账号 账号A', user='MEMBERA') == ['没找到“账号A”，发“账号列表”看看。']
     assert await host.say('账号列表', user='MEMBERA') == ['本群暂无开放账号']
     await host.ninja_api('PATCH', 'accounts/' + account['id'], {'enabled': True, 'open_groups': []})
     assert SECRET not in str(await host.say('账号 账号A', user='MEMBERA'))
@@ -316,7 +317,8 @@ async def test_old_account_plugin_keeps_its_own_data_and_commands(ninja):
     await host.setup(name='旧账户', password='fake-new-plugin')
     await grant(host)
     # The new commands never reach the old plugin, and the old commands never reach the new one.
-    assert (await host.say('账号列表', user='MEMBERA'))[0].startswith('本群开放账号（1/1）：\n1. 旧账户')
+    assert '账号和密码会发到群里' in (await host.say('账号列表', user='MEMBERA'))[0]
+    assert host.sender.keyboards[-1][0][0]['text'] == '旧账户'
     await host.event('账户管理 列表', user='owner-a')
     assert host.texts() == [f'{old["id"]} 旧账户 启用']
     status, accounts = await host.account_api()

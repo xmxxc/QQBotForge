@@ -34,10 +34,11 @@ async def test_menu_entries_and_shared_actual_clicker(ninja, caplog):
     await grant(h)
     for command in ('', '菜单'):
         replies = await h.say(command, user='MEMBERA')
-        assert len(replies) == 1 and '忍者必须死3 菜单' in replies[0]
+        assert len(replies) == 1 and '忍3 · 查密' in replies[0]
         assert [b['text'] for b in buttons(h)] == ['账号列表']
     await h.click(buttons(h)[0]['data'], user='MEMBERA', group='group-a')
-    assert '账号A' in h.texts()[0]
+    assert h.texts() == ['账号列表\n点账号后，账号和密码会发到群里。']
+    assert [b['text'] for b in buttons(h)] == ['账号A']
     payload = buttons(h)[0]['data']
     await h.click(payload, user='MEMBERB', group='group-a')
     assert SECRET not in str(h.texts())
@@ -53,7 +54,8 @@ async def test_directory_six_items_pages_and_text(ninja):
         await h.setup(name=f'账号{i}')
     await grant(h)
     result = (await h.say('账号列表', user='MEMBERA'))[0]
-    assert '1/2' in result and '账号5' in result and '账号6' not in result
+    assert '1/2' in result and '账号5' not in result and '账号6' not in result
+    assert [b['text'] for b in buttons(h)] == [f'账号{i}' for i in range(6)] + ['下一页']
     assert len(buttons(h)) == 7
     await h.click(buttons(h)[-1]['data'], user='MEMBERA', group='group-a')
     assert '2/2' in h.texts()[0]
@@ -90,7 +92,7 @@ async def test_owner_quick_menu_binds_management_to_the_owner(ninja):
         await h.click(b['data'], user='owner-a', group='group-a')
         if b['text'] == '开启本群紧急模式':
             messages = h.texts()
-            assert any('将暂停本群成员查询' in message and '2 个开放且启用的账号' in message for message in messages)
+            assert any('本群会暂停查密' in message and '2 个账号' in message for message in messages)
             assert all('账号A' not in message and '账号B' not in message for message in messages)
             assert [button['text'] for button in buttons(h)] == ['确认开启', '取消']
             assert (await h.ninja_api('GET', 'emergency'))[1]['data']['state'] == 'inactive'
@@ -136,8 +138,8 @@ async def test_session_domain_expiry_and_old_instance(ninja, invalid):
         await h.plugins.reload('ninja3')
     kwargs = {'user': 'MEMBERA', 'group': 'group-b' if invalid == 'group' else 'group-a', 'bot': 'bot-b' if invalid == 'bot' else 'bot-a'}
     await h.click(payload, **kwargs)
-    assert h.texts() == ['菜单已失效，请重新发送：账号列表']
-    assert await h.say(command, **kwargs) == ['菜单已失效，请重新发送：账号列表']
+    assert h.texts() == ['菜单已失效，再发一次“账号列表”吧。']
+    assert await h.say(command, **kwargs) == ['菜单已失效，再发一次“账号列表”吧。']
 
 
 async def test_shared_text_uses_actual_member_and_reads_current_credentials(ninja):
@@ -305,12 +307,13 @@ async def test_scoped_route_and_self_qa_menu_do_not_double_reply(ninja):
     await qa({'operation': 'create', 'name': '普通聊天', 'target': '问答聊天', 'keywords': ['聊天'], 'access': 'public'})
     assert await h.say('菜单', user='MEMBERA', group='group-b') == ['问答自己的菜单']
     assert await h.say('聊天', user='MEMBERA') == ['问答聊天']
-    assert '忍者必须死3 菜单' in (await h.say('菜单', user='MEMBERA'))[0]
+    assert '忍3 · 查密' in (await h.say('菜单', user='MEMBERA'))[0]
     # Direct text really uses GROUP_MESSAGE_CREATE, not an artificial AT event.
     cfg.set_bot_setting('bot-a', 'non_at_message.enabled', True)
     out = await h.say('菜单', user='MEMBERA', at_bot=False, event_type='GROUP_MESSAGE_CREATE')
-    assert len(out) == 1 and '忍者必须死3 菜单' in out[0]
-    assert '账号A' in str(await h.say('账号列表', user='MEMBERA', at_bot=False, event_type='GROUP_MESSAGE_CREATE'))
+    assert len(out) == 1 and '忍3 · 查密' in out[0]
+    assert '发到群里' in str(await h.say('账号列表', user='MEMBERA', at_bot=False, event_type='GROUP_MESSAGE_CREATE'))
+    assert [b['text'] for b in buttons(h)] == ['账号A']
     cfg.set_bot_setting('bot-a', 'non_at_message.enabled', False)
     assert await h.say('菜单', user='MEMBERA', at_bot=False, event_type='GROUP_MESSAGE_CREATE') == []
     await h.event('菜单', user='MEMBERA')  # C2C stays with self_qa.

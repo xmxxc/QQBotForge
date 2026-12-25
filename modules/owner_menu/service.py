@@ -341,7 +341,7 @@ class OwnerMenu:
                 raise
             message = f'已撤销 {await display_member(bot, member)}在 {await display_group(bot, group)} 的忍3查询授权'
             if await ninja.group_admin.identity(bot, group, member) is not None:
-                message += '\n该成员仍保有本群忍3管理员身份，查密仍受开放范围、拒绝和暂停限制。'
+                message += '\n对方仍是本群管理员，可以用管理员身份查密。'
             await self.reply(click, message)
 
         await self.confirmations.offer(
@@ -364,7 +364,6 @@ class OwnerMenu:
             title = f'{await display_group(bot, group)}\n' + ('待恢复：' + REASONS.get(reason, reason) if not recovery['ready'] or recovery['pause'] else '已就绪')
             names = {'groups': {group: await display_group(bot, group)}}
             title += '\n' + recovery_line(recovery, recovery['pause']) + '\n' + group_line(row, names)
-            title += '\n仅包含已记录成员；恢复基线影响此 Bot 的所有已知群'
             scope, stamp = self.recovery_scope(snapshot)
             title += '\n' + scope
             recover = ('recover', stamp)
@@ -523,7 +522,7 @@ class OwnerMenu:
             lines.append('设置状态已变化，请按本页状态操作')
         if kind in {'admin_switches', 'admin_switch'}:
             switches, _ = await admins.settings(event, group)
-            lines += [f'{where} · 管理员权限', '更改立即影响本群所有忍3管理员']
+            lines += [f'{where} · 管理员权限', '对本群所有管理员立即生效']
             buttons = {}
             for permission, label in PERMISSIONS.items():
                 enabled, version = switches[permission]
@@ -652,7 +651,7 @@ class OwnerMenu:
             await self.show(event, group, '紧急模式状态暂不可读，请重试', [[('重试', home)]])
             return
         active = record['state'] in {'active', 'starting'}
-        title = '忍3管理\n' + ('紧急模式 · 已开启，成员查询暂停' if active else '紧急模式 · 已关闭')
+        title = '忍3管理' + ('\n全局紧急模式已开启，所有群都已暂停查密。' if active else '')
         if active and record['phase'] == 'interrupted':
             title += '\n处理已中断，可到改密记录继续'
         transition = ninja.emergency.transition_state(record)
@@ -1336,7 +1335,10 @@ class OwnerMenu:
         )
         count = sum(len(members) for _, members in groups)
         skipped = sum(departed for _, members in groups for _, _, departed in members)
-        scope = f'全部确认范围：此 Bot 所有已知群的 {count - skipped} 条在群待确认记录，排除 {skipped} 条已退群记录。'
+        scope = (
+            f'将恢复全部 {len(groups)} 个群。请确认记录中的 {count - skipped} 人一直在群。'
+            f'\n跳过 {skipped} 名已退群成员。确认后会恢复原有的自动查密授权。'
+        )
         stamp = sha256(json.dumps((snapshot['generation'], groups)).encode()).hexdigest()
         return scope, stamp
 
@@ -1403,22 +1405,22 @@ class OwnerMenu:
         except (ValueError, RuntimeError, sqlite3.Error, OSError) as error:
             ready = False
             reason = str(error) if isinstance(error, ValueError) else type(error).__name__
-        scope = '（恢复范围为此 Bot 的所有已知群）'
         if confirm:
-            result = '恢复已完成' if ready else f'恢复未完成；未完成确认 {total - count} 项，{reason or "状态仍待核验"}'
-            detail = '\n同一入群周期内仍有效的忍3自动查密授权已按原范围恢复。' if ready else '\n本次批量确认尚未恢复忍3自动查密授权，请重新确认并恢复。'
-            await self.reply(event, f'已确认 {count} 人，' + (f'跳过已退群 {skipped} 人，' if skipped else '') + result + scope + detail)
+            if ready:
+                result = f'✅ {len(groups)} 个群已恢复。已确认 {count} 人，跳过 {skipped} 名已退群成员。\n原来有效的自动查密授权已恢复。'
+            else:
+                result = f'恢复未完成，已确认 {count}/{total} 人。{reason or "群状态待核验"}\n自动查密授权尚未恢复，请重新确认。'
+            await self.reply(event, result)
         elif ready:
-            await self.reply(event, '恢复基线已完成' + scope)
+            await self.reply(event, f'{len(groups)} 个群已恢复。')
         else:
             # Rebuilding re-verifies members not confirmed since the last baseline; a Bot
             # without member permission leaves them pending until the owner confirms them.
             unverified = await self.unverified(bot, groups)
-            text = (f'恢复基线未完成：{unverified} 名成员无法通过平台核验（平台无权限），已转为待核验。'
-                    '请点【全部确认在群并恢复】，由主人确认未退群的已记录成员后恢复') if unverified else f'恢复基线未完成：{reason or "状态仍待核验"}'
+            text = f'QQ 没有开放成员核验权限，还有 {unverified} 人需要主人确认。' if unverified else f'恢复未完成，{reason or "群状态待核验"}'
             snapshot = await facts.snapshot(bot)
             confirmation_scope, stamp = self.recovery_scope(snapshot)
-            await self.show(event, group, text + scope + '\n' + confirmation_scope, [[('全部确认在群并恢复', ('recover_all', stamp))]])
+            await self.show(event, group, text + '\n' + confirmation_scope, [[('全部确认在群并恢复', ('recover_all', stamp))]])
 
     async def unverified(self, bot, groups):
         from modules.group_state.state import member_departed

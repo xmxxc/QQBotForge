@@ -520,8 +520,9 @@ class GroupAdmins:
                 await self.save(bot, group, record)
                 if not granting:
                     self.discard(bot, group, actor=member)
-            query = '身份有效时可查询本群开放账号。' if granting else '查密按当前仍有效的普通成员授权判断。'
-            await self.plugin.reply(click, f'已完成{label}：{where} · {who}\n{query}')
+            scope = '本群' if click.group_id == group else where
+            message = f'已将{who}设为{scope}管理员。' if granting else f'已撤销{who}在{scope}的管理员权限。'
+            await self.plugin.reply(click, message)
 
         await self.confirmations.offer(
             event, f'确认{label}：{where} · {who}？', label=label, state=state, run=run, business_group=group, fallback='请重新打开主人菜单或发送命令'

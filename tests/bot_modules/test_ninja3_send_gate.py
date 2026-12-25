@@ -165,11 +165,11 @@ async def test_directory_rechecks_after_sender_preparation(ninja, wire, change):
     account = await host.setup()
     await grant(host)
     wire.sent.clear()
-    wire.marker = '1. 账号A'
+    wire.marker = '账号和密码会发到群里'
     await change_during(host, wire, change, account, lambda: host.say('账号列表', user='MEMBERA'))
     assert len(wire.sent) == 1
     if change == 'control':
-        assert '1. 账号A' in wire.texts()[0]
+        assert '账号A' in wire.texts()[0] and '1. 账号A' not in wire.texts()[0]
     else:
         assert CHANGED in wire.texts()[0] and '账号A' not in wire.texts()[0], wire.texts()
 
@@ -250,7 +250,7 @@ async def test_directory_and_query_read_credentials_only_for_selected_account(ni
     wire.sent.clear()
     await host.say('账号列表', user='MEMBERA')
     assert rows and all(set(r) == {'id', 'name', 'enabled', 'open_groups'} for r in rows)
-    assert '1. 账号A' in wire.texts()[0] and '2. 账号B' in wire.texts()[0] and SECRET not in str(wire.sent) and 'fake-login' not in str(wire.sent)
+    assert '账号A' in wire.texts()[0] and '账号B' in wire.texts()[0] and SECRET not in str(wire.sent) and 'fake-login' not in str(wire.sent)
     rows.clear()
     await host.say('账号 账号A', user='MEMBERA')
     full = [r for r in rows if 'password' in r]

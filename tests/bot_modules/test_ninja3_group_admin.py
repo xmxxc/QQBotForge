@@ -49,7 +49,7 @@ async def role(h, member=FIRST, *, grant=True, confirm=True):
     assert f'确认{label}' in reply
     ok = button(h, '确认')
     if confirm:
-        assert f'已完成{label}' in str(await click(h, ok))
+        assert ('设为本群管理员' if grant else '在本群的管理员权限') in str(await click(h, ok))
     return ok
 
 
@@ -63,7 +63,7 @@ async def toggle(h, permission, enabled):
 async def test_slash_grants_keep_native_mentions_and_confirmation(configured):
     h = configured
     assert '确认授权管理员' in str(await h.say('/授权管理员', user=OWNER, mentions=[FIRST]))
-    assert '已完成授权管理员' in str(await click(h, button(h, '确认')))
+    assert '已将' in str(await click(h, button(h, '确认')))
     await toggle(h, 'member_query', True)
     assert '仅主人可用' in str(await h.say('/授权管理员', user=FIRST, mentions=[SECOND]))
     assert '请发送' in str(await h.say('/授权 额外文字', user=FIRST, mentions=[MEMBER]))
@@ -82,7 +82,7 @@ async def test_admin_role_lifecycle_query_independence_and_replay(configured):
     ok = await role(h, confirm=False)
     for user, group, bot in ((FIRST, GROUP, BOT), (OWNER, 'group-b', BOT), ('owner-b', GROUP, 'bot-b')):
         assert await click(h, ok, user=user, group=group, bot=bot) == ['已失效']
-    assert '已完成' in str(await click(h, ok))
+    assert '设为本群管理员' in str(await click(h, ok))
     assert await click(h, ok) == ['已失效']
     assert (await h.say('账号 账号A', user=FIRST))[-1] == SECRET
     assert await h.say('授权管理员', user=OWNER, mentions=[FIRST]) == ['该成员已是本群管理员']
@@ -534,7 +534,7 @@ async def test_admin_emergency_dispatch_and_confirmed_exit_after_group_loses_sco
     await toggle(h, 'emergency', True)
     assert await h.say('忍3本群紧急模式', user=MEMBER) == []
 
-    assert '将暂停本群成员查询' in str(await h.say('忍3本群紧急模式', user=FIRST))
+    assert '本群会暂停查密' in str(await h.say('忍3本群紧急模式', user=FIRST))
     start = button(h, '确认开启')
     for user, group, bot in ((SECOND, GROUP, BOT), (FIRST, 'group-b', BOT), (FIRST, GROUP, 'bot-b')):
         assert await click(h, start, user=user, group=group, bot=bot) == ['已失效']
@@ -628,11 +628,11 @@ async def test_admin_emergency_cards_do_not_revive(configured, change):
     assert (await admins(h).identity(BOT, GROUP, FIRST))['emergency']
     assert await click(h, old, user=FIRST) == ['已失效']
     count = len(h.sender.keyboards)
-    assert await click(h, menu, user=FIRST) == ['本群管理权限或状态已变化，请重新打开管理员菜单']
+    assert await click(h, menu, user=FIRST) == ['菜单已失效，再发一次“管理员菜单”吧。']
     assert len(h.sender.keyboards) == count
     assert p.emergency.current(BOT, GROUP)
     await h.say('菜单', user=FIRST)
-    assert '将暂停本群成员查询' in str(await click(h, button(h, '开启本群紧急模式'), user=FIRST))
+    assert '本群会暂停查密' in str(await click(h, button(h, '开启本群紧急模式'), user=FIRST))
     assert '已开启' in str(await click(h, button(h, '确认开启'), user=FIRST))
     await asyncio.gather(*p.emergency.runners.values())
     assert not p.emergency.current(BOT, GROUP)
@@ -708,7 +708,7 @@ async def test_owner_switch_page_and_list_revoke(menu, channel, monkeypatch):
         assert '不匹配' in str(await click(h, revoke, group=channel))
         assert '仅主人可用' in str(await click(h, revoke, user=FIRST, group=''))
     assert '确认撤销管理员' in str(await click(h, revoke, group=''))
-    assert '已完成撤销管理员' in str(await click(h, button(h, '确认'), group=''))
+    assert '已撤销' in str(await click(h, button(h, '确认'), group=''))
     assert await admins(h).identity(BOT, GROUP, FIRST) is None
 
 
@@ -774,7 +774,7 @@ async def test_owner_candidate_cards_stay_private_and_require_fresh_facts(menu, 
     await click(h, add, group='')
     grant = next(b['data'] for row in h.sender.keyboards[-1] for b in row if b['text'].startswith('授权 '))
     assert '确认授权管理员' in str(await click(h, grant, group=''))
-    assert '已完成授权管理员' in str(await click(h, button(h, '确认'), group=''))
+    assert '已将' in str(await click(h, button(h, '确认'), group=''))
     assert await admins(h).identity(BOT, GROUP, FIRST)
     h.sender.send_to_user = AsyncMock(return_value=(False, {'code': 400}, {}))
     before = len(h.sender.keyboards)
@@ -799,21 +799,23 @@ async def test_admin_query_cards_only_list_visible_accounts_and_return_to_menu(c
     assert [[b['text'] for b in row] for row in h.sender.keyboards[-1]] == [['账号列表', '账号详情']]
     for step in ('账号列表', '账号详情'):
         directory = await click(h, button(h, step), user=FIRST)
-        assert '账号A' in str(directory) and '另一个本群账号' in str(directory) and '其他群账号' not in str(directory)
+        assert '账号A' not in str(directory) and '其他群账号' not in str(directory)
+        assert [b['text'] for row in h.sender.keyboards[-1] for b in row] == ['账号A', '另一个本群账号', '返回']
+        assert ('账号和密码会发到群里' in str(directory)) == (step == '账号列表')
         assert all(b['list'] == [FIRST] for row in h.sender.keyboards[-1] for b in row)
         action = button(h, '账号A')
         assert '已失效' in str(await click(h, action, user=SECOND))
         assert '已失效' in str(await click(h, action, user=FIRST, group='group-b'))
         if step == '账号详情':
             card, = await click(h, action, user=FIRST)
-            assert '账号详情 · 账号A' in card and 'fake-login' not in card and SECRET not in card
-            assert '与其他群共享' in card and 'group-b' not in card
+            assert '账号A · 多群共用' in card and 'fake-login' not in card and SECRET not in card
+            assert '账号和密码会发到群里' in card and 'group-b' not in card
             assert [[b['text'] for b in row] for row in h.sender.keyboards[-1]] == [['查看账密', '返回']]
             action = button(h, '查看账密')
-            assert '请选择账号' in str(await click(h, button(h, '返回'), user=FIRST))
+            assert '选一个账号查看详情' in str(await click(h, button(h, '返回'), user=FIRST))
         assert (await click(h, action, user=FIRST))[-2:] == ['fake-login', SECRET]
         assert '管理员菜单' in str(await click(h, button(h, '返回'), user=FIRST))
-    assert '账号详情 · 账号A' in str(await h.say('账号详情 账号A', user=FIRST))
+    assert '账号A · 多群共用' in str(await h.say('账号详情 账号A', user=FIRST))
     assert SECRET not in str(await h.say('账号详情 其他群账号', user=FIRST))
     assert not (await h.access.access_snapshot(BOT, 'ninja3'))['grants']
 
@@ -937,7 +939,7 @@ async def test_dedicated_admin_menu_matches_every_switch_combination(configured)
             if row:
                 rows.append(row)
         reply = (await h.say('', user=FIRST))[0]
-        assert '忍3 · 管理员菜单' in reply
+        assert reply == '忍3 · 管理员菜单'
         assert [[b['text'] for b in row] for row in h.sender.keyboards[-1]] == rows
 
 
@@ -947,7 +949,7 @@ async def test_real_mentions_prioritize_owner_shortcut(menu, event_type):
 
     await menu.setup()
     for command, title in (
-        ('', '忍者必须死3 菜单'), ('菜单', '忍者必须死3 菜单'),
+        ('', '忍3 · 主人快捷菜单'), ('菜单', '忍3 · 主人快捷菜单'),
         ('忍3', '忍3管理'), ('管理员菜单', '未知群（…up-a） · 群设置'), ('主人菜单', '主人菜单'),
     ):
         first, = await menu.say(command, user=OWNER, event_type=event_type)
@@ -962,7 +964,7 @@ async def test_real_mentions_prioritize_owner_shortcut(menu, event_type):
     await grant(menu, FIRST)
     for command in ('', '菜单', '忍3'):
         first, = await menu.say(command, user=FIRST, event_type=event_type)
-        assert first.startswith('忍者必须死3 菜单')
+        assert first.startswith('忍3 · 查密')
         assert [[b['text'] for b in row] for row in menu.sender.keyboards[-1]] == [['账号列表']]
     assert not await menu.say('管理员菜单', user=FIRST, event_type=event_type)
     await role(menu)
@@ -1073,7 +1075,7 @@ async def test_legacy_admin_writes_stop_when_group_loses_scope(configured, close
     await h.say('授权', user=OWNER, mentions=[MEMBER])
     assert '确认撤销查密' in str(await h.say('撤销', user=FIRST, mentions=[MEMBER]))
     revoke = button(h, '确认')
-    assert '将暂停本群成员查询' in str(await h.say('忍3本群紧急模式', user=FIRST))
+    assert '本群会暂停查密' in str(await h.say('忍3本群紧急模式', user=FIRST))
     start = button(h, '确认开启')
     if close_group:
         assert (await h.ninja_api('POST', 'groups', {'group': GROUP, 'enabled': False}))[0] == 200
@@ -1085,7 +1087,7 @@ async def test_legacy_admin_writes_stop_when_group_loses_scope(configured, close
     assert '已开启' not in str(await click(h, start, user=FIRST))
     assert '确认撤销' not in str(await h.say('撤销', user=FIRST, mentions=[MEMBER]))
     assert '确认授权' not in str(await h.say('授权', user=FIRST, mentions=[MEMBER]))
-    assert '将暂停本群成员查询' not in str(await h.say('忍3本群紧急模式', user=FIRST))
+    assert '本群会暂停查密' not in str(await h.say('忍3本群紧急模式', user=FIRST))
     assert (await h.ninja().emergency.status(BOT, group=GROUP))['state'] == 'inactive'
     assert len((await h.access.access_snapshot(BOT, 'ninja3'))['grants']) == 1
 
