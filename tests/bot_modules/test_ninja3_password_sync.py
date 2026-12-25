@@ -25,7 +25,7 @@ from core.storage.log import LogService
 from web.tools._database import browser
 
 NEW = 'SYNTHETIC_SYNC_215_5b876'
-UPDATED = '已更新机器人保存的密码，未验证游戏密码'
+UPDATED = '账号A的密码记录已更新，没验证能否登录游戏。'
 ids = count()
 
 
@@ -119,7 +119,7 @@ async def test_admin_menu_sync_uses_original_group_plan(configured, monkeypatch,
         assert (await host.ninja_api('PATCH', 'accounts/' + host.primary['id'], {'login': 'synthetic-rebound'}))[0] == 200
     await host.click(selection, user=FIRST, group=GROUP)
     if change == 'stale_directory':
-        assert '重新打开管理员菜单' in str(host.texts())
+        assert host.texts() == ['菜单已失效，再发一次“管理员菜单”吧。']
         assert (await saved(host))['password'] == SECRET
         return
     assert '群里所有人都能看到' in str(host.texts())
@@ -135,7 +135,7 @@ async def test_admin_menu_sync_uses_original_group_plan(configured, monkeypatch,
     await host.click(token, user=FIRST, group=GROUP)
     replies = host.texts()
     if change in {'cancel', 'save'}:
-        assert replies[0] == (UPDATED if change == 'save' else '已取消同步密码')
+        assert replies[0] == (UPDATED if change == 'save' else '已取消')
         assert replies[1].startswith('忍3 · 管理员菜单')
     else:
         assert replies == ['同步已失效，请重新选择账号']
@@ -157,7 +157,7 @@ async def test_admin_named_shortcut_and_alias_share_group_authority(configured):
     assert '群里所有人都能看到' in prompt
     await input_event(host, f'同步口令 {NEW}', user=FIRST, group=GROUP, mentioned=True, event_type='GROUP_MESSAGE_CREATE')
     confirmed = button(host, '确认同步')
-    assert '仅更新机器人保存的密码' in str(host.texts())
+    assert '只更新机器人的记录，不会改游戏密码或验证登录' in str(host.texts())
     await host.click(confirmed, user=FIRST, group=GROUP)
     receipt, menu = host.texts()
     assert receipt == UPDATED and menu.startswith('忍3 · 管理员菜单')
@@ -290,7 +290,7 @@ async def test_web_qq_concurrency_and_shared_scope(configured):
     store = host.ninja().store
     await store.put(BOT, 'password_rotation', key, {'pending': {'id': 'obsolete'}, 'inflight': {'id': 'obsolete'}, 'settings': {'timezone': 'UTC'}})
     first = await ready(host, group=GROUP)
-    assert '同步后，其他开放群也会查到更新后的密码' in str(host.sender.messages)
+    assert '同步后，其他共享群也能查到新密码。' in str(host.sender.messages)
     assert 'shared-secret-group' not in str(host.sender.messages)
     second = await ready(host, password='fake-other-qq')
     host.sender.messages.clear()

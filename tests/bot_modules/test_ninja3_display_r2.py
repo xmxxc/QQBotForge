@@ -69,7 +69,7 @@ async def test_owner_entry_points_use_native_identity(changing, union_mode, nati
             await host.click(buttons['紧急模式'], user='MEMBERA', group='group-a')
             assert host.texts() == ['仅主人可用']
             await host.click(buttons['紧急模式'], user=native_id, group='group-a')
-            assert '将暂停本群成员查询' in str(host.texts())
+            assert '本群会暂停查密' in str(host.texts())
     elif command == '忍3紧急状态':
         pushes = [message for message in host.sender.messages if message[0] == 'push' and '紧急模式：' in message[2]]
         assert bool(pushes) == owner

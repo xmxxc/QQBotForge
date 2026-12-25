@@ -76,7 +76,7 @@ class Confirmations:
         state,
         run,
         business_group=None,
-        initiator='发起的主人',
+        initiator='发起人',
         fallback='可在后台授权管理页面操作',
         confirm_label='确认',
         emergency_action=False,
@@ -135,7 +135,7 @@ class Confirmations:
         markdown = cfg.get_bot_setting(event.appid, 'message.use_markdown', True)
         if markdown:
             actor = '发起人' if allowed is not None else initiator
-            outcome = await plugin.reply(event, f'{prompt}\n五分钟内有效，仅{actor}可以确认', buttons=buttons, **send_options)
+            outcome = await plugin.reply(event, f'{prompt}\n限{actor}确认，5 分钟内有效。', buttons=buttons, **send_options)
             if outcome in {'stale', 'unavailable'}:
                 self.pending.pop(token, None)
                 return
@@ -174,7 +174,7 @@ class Confirmations:
                     log.error(f'[{event.appid}] {label}取消失败: {type(error).__name__}')
                     await plugin.reply(event, f'{label}取消未完成，请检查后台')
                     return
-            await plugin.reply(event, f'已取消{label}')
+            await plugin.reply(event, '已取消')
             if request['after'] is not None:
                 await request['after'](event)
             if request['on_cancel'] is not None:

@@ -158,7 +158,7 @@ async def test_group_cards_reconfirm_changed_snapshot_and_bind_bot_group_actor_a
     await p.group_emergency_action(event(), 'enter')
     first = sender.latest_button()
     prompt = sender.replies[-1][1]
-    assert '2 个开放且启用的账号，其中 1 个' in prompt
+    assert '2 个账号' in prompt and '其中 1 个账号也在其他群使用' in prompt and '旧密码会失效' in prompt
     assert all(value not in prompt for value in (B, SHARED, LOGINS[SHARED], OLD))
     await click(env, first, group=B)
     await click(env, first, bot=OTHER_BOT)
@@ -169,7 +169,7 @@ async def test_group_cards_reconfirm_changed_snapshot_and_bind_bot_group_actor_a
     await click(env, first)
     fresh = sender.latest_button()
     assert fresh != first and p.emergency.current(BOT, A)
-    assert '1 个开放且启用的账号' in sender.replies[-1][1]
+    assert '1 个账号' in sender.replies[-1][1]
     await click(env, sender.latest_button(accept=False))
     await click(env, fresh)
     assert p.emergency.current(BOT, A)
@@ -200,7 +200,7 @@ async def test_group_scope_change_at_write_refreshes_only_confirmation(env, monk
     original = sender.latest_button()
     await click(env, original)
     assert sender.latest_button() != original
-    assert '1 个开放且启用的账号' in sender.replies[-1][1]
+    assert '1 个账号' in sender.replies[-1][1]
     assert returned == []
     assert p.emergency.current(BOT, A)
     assert not env.submissions
@@ -379,7 +379,7 @@ async def test_list_text_callback_and_last_send_share_group_pause(env):
     await p.query(event(A, user='member'), SHARED)
     await p.query(event(A, user='member'))
     await p.on_interaction(event(A, user='member', content=button))
-    assert all(reply[1] == '菜单已失效，请重新发送：账号列表' for reply in sender.replies[count:])
+    assert all(reply[1] == '菜单已失效，再发一次“账号列表”吧。' for reply in sender.replies[count:])
     await p.query(event(B, user='member'), B_ONLY)
     assert any(OLD in str(reply) for reply in sender.replies[count:])
     sender.replies.clear()

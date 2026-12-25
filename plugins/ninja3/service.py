@@ -21,7 +21,7 @@ from aiohttp import web
 
 from core.base.config import cfg
 from core.base.logger import PLUGIN, get_logger
-from core.display import display_group, display_member, format_group, format_member
+from core.display import clean_display_name, display_group, display_member, format_group, format_member
 from core.plugin._blacklist import get_blacklist_map
 
 from . import group_admin, owner_commands
@@ -779,6 +779,10 @@ class Ninja3:
         if state['error'] == 'authority_lost':
             progress += '。操作者资格或机器人在群状态已变化，未提交的请求已停止'
         suffix = '。如需继续，请重新发送“忍3本群紧急模式”确认' if state['phase'] == 'interrupted' else ''
+        if status == '已开启':
+            if len(counts) == 1 and '已改好' in counts and not state['error'] and not suffix:
+                progress = f"{counts['已改好']} 个账号已改好"
+            return f'本群紧急模式已开启，查密已暂停。\n{progress}{suffix}。'
         return f'本群紧急模式{status}。改密进度：{progress}{suffix}。'
 
     async def group_emergency_gate(self, event):
@@ -872,19 +876,24 @@ class Ninja3:
                 return
             if action == 'exit':
                 label = '退出本群紧急模式'
-                prompt = '退出后将解除本群暂停。全局紧急模式和未解决的账号暂停仍独立生效。'
+                prompt = '退出本群紧急模式？'
+                if self.emergency.active(bot):
+                    prompt += '\n全局紧急模式还开着，退出后本群仍然不能查密。'
+                else:
+                    prompt += '\n退出后恢复本群查密，单独暂停的账号除外。'
                 confirm_label = '确认退出'
             else:
                 continued = state['phase'] == 'interrupted'
                 label = '继续本群紧急改密' if continued else '开启本群紧急模式'
                 accounts = initial[1]
                 shared = sum(bool(groups) for _, _, groups in accounts)
-                prompt = '本群查询仍暂停。' if continued else '开启后将暂停本群成员查询。'
-                prompt += f'本次有 {len(accounts)} 个开放且启用的账号，其中 {shared} 个也在其他群使用。'
+                prompt = '继续本群改密？\n本群仍暂停查密。' if continued else '开启本群紧急模式？\n本群会暂停查密。'
+                ready = self.password_change_ready(bot)
+                prompt += f'将给 {len(accounts)} 个账号改密。' if ready and not continued else f'本次涉及 {len(accounts)} 个账号。'
                 if shared:
-                    prompt += '改密后，其他群使用的旧密码也会失效。'
-                if not self.password_change_ready(bot):
-                    prompt += '\n改密暂不可用。本群仍会暂停，请查看处理结果。'
+                    prompt += f'\n其中 {shared} 个账号也在其他群使用，改完后旧密码会失效。'
+                if not ready:
+                    prompt += '\n现在无法改密，请稍后检查改密记录。'
                 confirm_label = '确认继续' if continued else '确认开启'
 
             async def run(click, offered):
@@ -908,7 +917,7 @@ class Ninja3:
                             bot, group=group, expected=offered[0], expected_accounts=offered[1],
                             allowed=lambda: authorized(click), require_accounts=require_accounts,
                         )
-                        message = '本群紧急模式已开启，成员查询已暂停。发送“忍3本群紧急状态”查看处理进度。'
+                        message = '本群紧急模式已开启，查密已暂停。'
                 except EmergencyAccountsChangedError as error:
                     raise owner_commands.TargetStateChangedError from error
                 except EmergencyError as error:
@@ -1225,7 +1234,7 @@ class Ninja3:
                     items.append(('上一页', {'page': page - 1}))
                 if page < last:
                     items.append(('下一页', {'page': page + 1}))
-                title = f'本群开放账号（{page + 1}/{last + 1}）：'
+                title = self.directory_title(page, last)
                 await self.offer(event, title, items, lambda: self.current(event, revision, acl, decisions, menu, account_ids=[a['id'] for a in accounts]))
                 return
             matches = [a for a in directory if (a['id'] == resource if resource else a['name'] == name)]
@@ -1233,7 +1242,7 @@ class Ninja3:
                 return False
             account = next(iter(matches), None)
             if account is None:
-                await self.reply(event, '该账号暂不可查询，请重新发送：账号列表' if resource else f'本群没有开放名为“{name}”的账号，发送“账号列表”查看')
+                await self.reply(event, '该账号暂不可查询，请重新发送：账号列表' if resource else f'没找到“{name}”，发“账号列表”看看。')
                 return
             if account['id'] in paused:
                 if alias:
@@ -1372,6 +1381,17 @@ class Ninja3:
             and menu['expires_at'] > self.clock()
         )
 
+    def mention(self, bot):
+        name = clean_display_name(getattr(self.sender_provider(bot), '_bot_name', '') or '')
+        return '@' + (name if name.replace('_', '').isalnum() else '机器人')
+
+    @staticmethod
+    def directory_title(page, last, *, details=False):
+        label = '选一个账号查看详情' if details else '账号列表'
+        if last:
+            label += f'（{page + 1}/{last + 1}）'
+        return label if details else label + '\n点账号后，账号和密码会发到群里。'
+
     async def offer(self, event, title, items, current, *, scoped=False, row_sizes=None, owner_management=False):
         now = self.clock()
         self.menus = {key: value for key, value in self.menus.items() if value['expires_at'] > now}
@@ -1389,7 +1409,6 @@ class Ninja3:
         def check():
             return self.menu_current(event, session) and current()
 
-        content = title + '\n' + '\n'.join(f'{i}. {label}' for i, (label, _) in enumerate(items, 1))
         buttons = [{'text': label[:20], 'type': 1, 'data': f'n3:{token}:{i}', 'tips': f'发送：忍3选择 {token} {i}'} for i, (label, _) in enumerate(items, 1)]
         rows = [buttons[i : i + 2] for i in range(0, len(buttons), 2)]
         if row_sizes is not None:
@@ -1403,13 +1422,13 @@ class Ninja3:
                 button['list'] = [event.raw_user_id]
         markdown = cfg.get_bot_setting(event.appid, 'message.use_markdown', True)
         if markdown:
-            state = await self.reply(event, content, buttons=rows, gate=check)
+            state = await self.reply(event, title, buttons=rows, gate=check)
             if state != 'failed':  # sent, stale, unavailable or unknown: never duplicate.
                 return
         # Only an explicit rejection falls back; it rechecks before and after Sender's preparation.
-        fallback = content + f'\n五分钟内发送“忍3选择 {token} <编号>”'
-        if markdown:
-            fallback = content + f'\n按钮暂不可用，请使用以上文字编号。\n五分钟内发送“忍3选择 {token} <编号>”'
+        choices = '\n'.join(f'{i}. {label}' for i, (label, _) in enumerate(items, 1))
+        hint = '按钮暂不可用，请使用以上文字编号。\n' if markdown else ''
+        fallback = f'{title}\n{choices}\n{hint}五分钟内发送“忍3选择 {token} <编号>”'
         await self.reply(event, fallback, msg_type=0, gate=check)
 
     async def menu(self, event, *, plain_command=False):
@@ -1430,7 +1449,7 @@ class Ninja3:
                         raise
 
             items = [('账号列表', {'kind': 'list'})] if querying else []
-            title = '忍者必须死3 菜单'
+            title = '忍3 · 主人快捷菜单' if owner else '忍3 · 查密'
             if owner:
                 if opened:
                     items.append(('单账号改密', {'manage': '单账号改密', 'scope': opened.get('scope_version')}))
@@ -1463,6 +1482,7 @@ class Ninja3:
                     return False
                 if invoke['reason'] == 'verified_authority':
                     return await self.admin_menu.open(event)
+                title += f'\n也可以直接发「{self.mention(bot)} 账号名」。'
 
             def current():
                 if owner:
@@ -1485,9 +1505,9 @@ class Ninja3:
         if not (menu and self.menu_current(event, menu) and 1 <= number <= len(menu['actions'])):
             if event.is_group and self.emergency.active(event.appid):
                 if self.is_owner(event):
-                    await self.owner_private(event.appid, '菜单已失效，请重新发送：账号列表')
+                    await self.owner_private(event.appid, '菜单已失效，再发一次“账号列表”吧。')
             else:
-                await self.reply(event, '菜单已失效，请重新发送：账号列表')
+                await self.reply(event, '菜单已失效，再发一次“账号列表”吧。')
             return
         action = menu['actions'][number - 1]
         if menu.get('actor'):
@@ -1511,7 +1531,7 @@ class Ninja3:
         if 'manage' in action:
             emergency_allowed = action.get('allowed') if action['manage'] == '紧急模式' else None
             if emergency_allowed is not None and not emergency_allowed(event):
-                message = '仅主人可以管理' if action['owner_only'] and not self.is_owner(event) else '菜单已失效，请重新发送：菜单'
+                message = '仅主人可以管理' if action['owner_only'] and not self.is_owner(event) else '菜单已失效，再发一次“菜单”吧。'
                 await self.reply(event, message)
                 return
             if emergency_allowed is None and not self.is_owner(event):

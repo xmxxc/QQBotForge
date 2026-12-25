@@ -459,7 +459,8 @@ async def test_navigation_replay_reads_current_state(menu):
     await h.click(data, user='owner-a', group='group-a')
     h.texts()
     await h.click(data, user='owner-a', group='group-a')
-    assert '已记录成员' in str(h.texts())
+    scope = str(h.texts())
+    assert '请确认记录中的' in scope and '一直在群' in scope and '已退群成员' in scope
 
 
 @pytest.mark.parametrize('result,expected', [((True, {'id': 'fake'}), '已私聊发送'), ((False, {'code': 400}), '私聊不可用'), ((True, {}), '未确认送达'), (None, '私聊不可用')])
@@ -692,7 +693,7 @@ async def test_recovery_known_members_only_and_no_grants(menu, count):
     before = await h.menu().known('bot-a', 'group-a')
     await press(h, '群状态', group='')
     reply = await press(h, '全部确认在群并恢复', group='')
-    assert f'已确认 {len(before)} 人，恢复已完成' in str(reply)
+    assert f'已确认 {len(before)} 人' in str(reply) and '个群已恢复' in str(reply)
     after = await h.menu().known('bot-a', 'group-a')
     assert {r['member'] for r in after} == {r['member'] for r in before}
     for record in after:
@@ -725,7 +726,7 @@ async def test_recovery_partial_failure_honest_result(menu, monkeypatch, failure
     rebuild = AsyncMock(side_effect=RuntimeError('fake') if failure == 'exception' else None, return_value=False)
     monkeypatch.setattr(h.state, 'rebuild', rebuild)
     reply = await press(h, '全部确认在群并恢复', group='')
-    assert '恢复未完成' in str(reply) and '恢复已完成' not in str(reply)
+    assert '恢复未完成' in str(reply) and '个群已恢复' not in str(reply)
     if failure in {'partial_write', 'range_change'}:
         assert not rebuild.called
 
@@ -753,7 +754,7 @@ async def test_startup_push_once_and_fallback(menu, monkeypatch, caplog, outcome
     assert '待恢复' in str(await h.say('主人菜单', user='owner-a'))
     if outcome == 'sent':
         h.sender.keyboards.append(sent[0][1])
-        assert '恢复已完成' in str(await press(h, '全部确认在群并恢复', group=''))
+        assert '个群已恢复' in str(await press(h, '全部确认在群并恢复', group=''))
 
 
 async def test_account_list_masked_and_updater_existing_entry(menu, monkeypatch):
@@ -864,7 +865,7 @@ async def test_all_groups_recovery_and_bot_isolation(menu):
     await h.menu().push_pending('bot-a')
     assert sent
     h.sender.keyboards.append(sent[0])
-    assert '恢复已完成' in str(await press(h, '全部确认在群并恢复', group=''))
+    assert '个群已恢复' in str(await press(h, '全部确认在群并恢复', group=''))
     assert (await h.state.fact('bot-a', 'group-b', 'member-b'))['member']['status'] == 'left'
     assert '主人在主人菜单批量确认' not in str((await h.state.fact('bot-b', 'group-c', 'member-c'))['member'].get('evidence'))
 
@@ -979,7 +980,7 @@ async def test_private_sync_password_menu_binds_owner_and_returns_home(menu, cha
     assert prompt == '请选择要同步密码的账号'
     await press(h, '账号A', group='')
     replies = await press(h, '取消', group='')
-    assert replies[0] == '已取消同步密码' and replies[1].startswith('忍3管理')
+    assert replies[0] == '已取消' and replies[1].startswith('忍3管理')
     assert_ninja_home(h, active=False)
     assert await h.tasks.list('bot-a') == []
     assert not h.center.requests
@@ -1293,7 +1294,7 @@ async def test_bulk_recovery_keeps_departed_members_left(menu, verify_after_leav
         after = (await h.state.fact('bot-a', 'group-a', 'member-1'))['member']
         assert after['status'] == 'left' and after['state'] != 'present'
         assert after['cycle'] == before['cycle'] and after['source'] == before['source']
-        assert '跳过已退群 1 人' in str(reply)
+        assert '跳过 1 名已退群成员' in str(reply)
         assert not (await h.access.evaluate('bot-a', 'ninja3', 'query', 'group-a', 'member-1'))['allowed']
         assert (await h.state.fact('bot-a', 'group-a', 'member-0'))['member']['source'] == 'owner_confirmed'
         assert (await h.state.fact('bot-a', 'group-a', 'member-new'))['member']['source'] == 'owner_confirmed'
@@ -1328,7 +1329,7 @@ async def test_bulk_recovery_rechecks_leave_before_confirmation(menu, monkeypatc
     member = (await h.state.fact('bot-a', 'group-a', left[0]))['member']
     assert member['status'] == 'left' and member['state'] == 'left'
     assert '恢复未完成' in str(reply)
-    assert '已确认 0 人' in str(reply)
+    assert '已确认 0/' in str(reply)
 
 
 async def test_rebuild_without_member_permission_guides_to_owner_confirmation(menu):
@@ -1339,12 +1340,12 @@ async def test_rebuild_without_member_permission_guides_to_owner_confirmation(me
     await press(h, '群状态', group='')
     reply = await press(h, '恢复基线', group='')
     assert '已确认 0 人' not in str(reply)
-    assert '恢复基线未完成' in str(reply) and '平台无权限' in str(reply)
+    assert '没有开放成员核验权限' in str(reply) and '需要主人确认' in str(reply)
     assert '全部确认在群并恢复' in str(h.sender.keyboards)
     for member in ('member-0', 'member-1'):
         assert not (await h.state.fact('bot-a', 'group-a', member))['member']['reliable']
     await h.click(next(b['data'] for kb in reversed(h.sender.keyboards) for row in kb for b in row if b['text'] == '全部确认在群并恢复'), user='owner-a', group='')
-    assert '恢复已完成' in str(h.texts())
+    assert '个群已恢复' in str(h.texts())
     for member in ('member-0', 'member-1'):
         assert (await h.state.fact('bot-a', 'group-a', member))['member']['source'] == 'owner_confirmed'
 
@@ -1360,7 +1361,7 @@ async def test_group_card_confirmation_covers_every_known_group(menu):
     await private_group(h)
     await press(h, '群状态', group='')
     reply = await press(h, '全部确认在群并恢复', group='')
-    assert '恢复已完成' in str(reply), reply
+    assert '个群已恢复' in str(reply), reply
     assert (await h.state.fact('bot-a', 'group-b', 'member-b'))['member']['source'] == 'owner_confirmed'
 
 
@@ -1415,11 +1416,11 @@ async def test_owner_group_return_keeps_entrance_and_confirmation_parent(menu, c
     await press(h, '单账号改密')
     await press(h, '选择 1')
     assert '单账号改密 · 选账号' in str(await press(h, '取消'))
-    assert '忍者必须死3 菜单' in str(await press(h, '返回'))
+    assert '忍3 · 主人快捷菜单' in str(await press(h, '返回'))
     await h.say('忍3', user='owner-a')
     await press(h, '单账号改密')
     assert '忍3管理' in str(await press(h, '返回'))
-    assert '忍者必须死3 菜单' in str(await press(h, '返回'))
+    assert '忍3 · 主人快捷菜单' in str(await press(h, '返回'))
     assert not h.center.requests
 
 
@@ -1505,7 +1506,7 @@ async def test_stale_group_emergency_button_refreshes_owner_shortcut(menu, chang
     await h.click(stale, user='owner-a', group='group-a')
     replies = h.texts()
     assert any('本群紧急模式已变化' in reply for reply in replies)
-    assert sum(reply.startswith('忍者必须死3 菜单') for reply in replies) == 1
+    assert sum(reply.startswith('忍3 · 主人快捷菜单') for reply in replies) == 1
     assert button(h, '退出本群紧急模式')
     assert h.center.changes == 1
 

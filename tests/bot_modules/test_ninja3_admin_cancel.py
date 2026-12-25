@@ -50,7 +50,7 @@ async def test_admin_cancel_persists_before_receipt_and_reselection(rotation, mo
     reply = h.ninja().reply
 
     async def checked_reply(event, text, **kwargs):
-        if text == f'已取消{label}':
+        if text == '已取消':
             saved = await jobs.get(BOT, job['id'])
             assert saved['state'] == 'cancelled' and saved['cancel_requested']
             if label == '批量改密':
@@ -58,7 +58,7 @@ async def test_admin_cancel_persists_before_receipt_and_reselection(rotation, mo
         return await reply(event, text, **kwargs)
 
     monkeypatch.setattr(h.ninja(), 'reply', checked_reply)
-    assert f'已取消{label}' in str(await click(h, cancel, user=FIRST))
+    assert '已取消' in str(await click(h, cancel, user=FIRST))
     assert '失效' in str(await click(h, confirm, user=FIRST))
     await offer()
     assert '状态已变化' in str(await click(h, other_confirm, user=FIRST))
@@ -85,7 +85,7 @@ async def test_admin_cancel_losing_claim_does_not_stop_running_job(rotation):
     await click(h, confirm, user=FIRST)
     try:
         await asyncio.wait_for(ready.wait(), timeout=5)
-        assert f'已取消{label}' not in str(await click(h, cancel, user=FIRST))
+        assert '已取消' not in str(await click(h, cancel, user=FIRST))
         (job,) = await jobs.list(BOT)
         assert not job['cancel_requested']
     finally:
@@ -107,6 +107,6 @@ async def test_admin_cancel_write_failure_never_claims_success(rotation, monkeyp
 
     monkeypatch.setattr(jobs, '_save', fail)
     reply = str(await click(h, cancel, user=FIRST))
-    assert f'已取消{label}' not in reply and '取消未完成' in reply
+    assert '已取消' not in reply and '取消未完成' in reply
     (job,) = await jobs.list(BOT)
     assert job['state'] == 'selected'
