@@ -9,6 +9,7 @@ import asyncio
 import importlib
 import json
 import shutil
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,6 +21,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from socket_platform import Gateway, until
 
 from core.base.config import cfg
+from core.base.sign import generate_signature
 
 BOTS = ('bot-a', 'bot-b')
 BOT_STATE = {'member_role': 'admin', 'recv_msg_setting': 'all', 'allow_proactive_msg': False}
@@ -198,7 +200,12 @@ async def wired(tmp_path, monkeypatch):
                     'id': f'wh-{bot}-{seq}',
                     'd': {'id': f'msg-{seq}', 'content': 'hi', 'author': {'user_openid': 'user-w'}},
                 }
-            reply = await webhook.post('/', json=body, headers={'X-Bot-Appid': bot})
+            timestamp = str(int(time.time()))
+            raw = json.dumps(body)
+            signature = generate_signature(registry.get(bot).secret, timestamp, raw)['signature']
+            reply = await webhook.post('/', data=raw.encode(), headers={
+                'X-Bot-Appid': bot, 'X-Signature-Timestamp': timestamp, 'X-Signature-Ed25519': signature,
+            })
             assert reply.status == 200
             assert self.status(bot, 'webhook').context.receive_index == before + counted
 
@@ -334,44 +341,47 @@ def owners(host, bot):
     return host.registry.get(bot).bot_generation, host.status(bot, 'webhook').context.bot_generation, host.status(bot).context.bot_generation
 
 
-async def overlapping_credential_sync(host, bot, secret, *, last='first'):
-    """One bot.yaml change seen by two BotRegistry._sync runs (e.g. the file watcher and a web toggle) while the
-    new BotInstances start slowly. The instance that finishes start() last owns the registry slot and the WS
-    source, the one constructed last owns the HTTP callback source. last='first': the first-constructed instance
-    finishes last (split); last='second': the second one does (one owner, the other is orphaned)."""
-    platform, gates, calls = host.platforms[bot], [asyncio.Event(), asyncio.Event()], []
+async def overlapping_credential_sync(host, bot, secret, *, split=True):
+    """Real overlapping reloads must serialize. Independently simulate a stray HTTP source for fail-closed tests."""
+    from core.bot.instance import BotInstance
+
+    platform, gate, calls = host.platforms[bot], asyncio.Event(), []
     real_get = platform.get
 
     async def get(url, **kwargs):
         if url.endswith('/users/@me'):
             calls.append(url)
-            await gates[len(calls) - 1].wait()
+            await gate.wait()
         return await real_get(url, **kwargs)
 
     platform.get = get
     host.reconfigure(bot, secret=secret)
-    extra = host.gateways[bot].add()  # the second new WSClient also connects
-    first = asyncio.create_task(host.registry._sync())
-    await until(lambda: len(calls) == 1)  # the first new instance is constructed and held inside start()
-    second = asyncio.create_task(host.registry._sync())
-    await until(lambda: len(calls) == 2)
-    steps = [(gates[0], first), (gates[1], second)]
-    for gate, task in reversed(steps) if last == 'first' else steps:
+    tasks = [asyncio.create_task(host.registry._sync())]
+    try:
+        await until(lambda: len(calls) == 1)
+        tasks.append(asyncio.create_task(host.registry._sync()))
+        await asyncio.sleep(0)
+        assert not tasks[1].done()
+    finally:
         gate.set()
-        await task
-    platform.get = real_get
-    return extra
+        platform.get = real_get
+        await asyncio.gather(*tasks)
+    assert len(calls) == 1
+    assert len(set(owners(host, bot))) == 1
+    if split:
+        BotInstance({'appid': bot, 'secret': 'fake-stray'}, str(Path(host.modules._dir).parent / 'stray-logs'),
+                    connection_status=host.application.hook_manager.connection_status)
 
 
 async def test_overlapping_sync_split_sources_fail_closed_until_a_formal_replacement(wired):
     await wired.load_module()
     await wired.start_bots()
     proof_a, proof_b = await trusted(wired, *BOTS)
-    extra = await overlapping_credential_sync(wired, 'bot-a', 'fake-secret-bot-a-2')
+    await overlapping_credential_sync(wired, 'bot-a', 'fake-secret-bot-a-2')
     serving, webhook_owner, ws_owner = owners(wired, 'bot-a')
     assert serving == ws_owner != webhook_owner  # the serving instance's HTTP source was superseded
     assert not wired.state.fact_current(proof_a)
-    await wired.ready_ws('bot-a', extra, session='session-a-2')
+    await wired.ready_ws('bot-a', session='session-a-2')
     await wired.settle('bot-a')
     await confirm(wired.state, 'bot-a')
     assert await wired.state.rebuild('bot-a') is False  # rebuild cannot clear a live source split
@@ -448,13 +458,12 @@ async def test_overlapping_sync_with_one_owner_stays_usable(wired):
     await wired.load_module()
     await wired.start_bots()
     proof_a, proof_b = await trusted(wired, *BOTS)
-    # The later-constructed instance also finishes last: it owns the registry slot and both sources; the
-    # earlier one is orphaned with superseded sources and is never served callbacks.
-    extra = await overlapping_credential_sync(wired, 'bot-a', 'fake-secret-bot-a-2', last='second')
+    # The registry lock permits only one replacement even if two reloads overlap.
+    await overlapping_credential_sync(wired, 'bot-a', 'fake-secret-bot-a-2', split=False)
     serving, webhook_owner, ws_owner = owners(wired, 'bot-a')
     assert serving == webhook_owner == ws_owner
     assert not wired.state.fact_current(proof_a)
-    await wired.ready_ws('bot-a', extra, session='session-a-2')
+    await wired.ready_ws('bot-a', session='session-a-2')
     (proof_a,) = await trusted(wired, 'bot-a')
     await wired.post_webhook('bot-a', 9, lifecycle=False)  # counted by the serving instance: fails closed
     assert not wired.state.fact_current(proof_a)
@@ -515,67 +524,53 @@ async def overlapping_ws_toggle(host, bot, secret, *, first_ws=False):
     Only the fake platform's /users/@me await controls completion order. The first
     config is read by the first formal _sync before the second file edit is made.
     """
-    platform, gates, calls = host.platforms[bot], [asyncio.Event(), asyncio.Event()], []
+    platform, gate, calls = host.platforms[bot], asyncio.Event(), []
     real_get = platform.get
 
     async def get(url, **kwargs):
         if url.endswith('/users/@me'):
-            position = len(calls)
             calls.append(url)
-            await gates[position].wait()
+            await gate.wait()
         return await real_get(url, **kwargs)
 
     platform.get = get
+    host.reconfigure(bot, secret=secret, websocket=first_ws)
+    tasks = [asyncio.create_task(host.registry._sync())]
     try:
-        host.reconfigure(bot, secret=secret, websocket=first_ws)
-        first = asyncio.create_task(host.registry._sync())
         await until(lambda: len(calls) == 1)
         host.reconfigure(bot, websocket=not first_ws)
-        second = asyncio.create_task(host.registry._sync())
-        await until(lambda: len(calls) == 2)
-        gates[1].set()
-        await second
-        orphan = host.registry.get(bot)
-        gates[0].set()
-        await first
+        tasks.append(asyncio.create_task(host.registry._sync()))
+        await asyncio.sleep(0)
+        assert not tasks[1].done()
     finally:
+        gate.set()
         platform.get = real_get
-    return orphan
+        await asyncio.gather(*tasks)
+    assert len(calls) == 1
 
 
 @pytest.mark.parametrize('first_ws', [False, True])
-async def test_ws_toggle_with_slow_replacement_rejects_orphan_sources(wired, first_ws):
+async def test_ws_toggle_with_slow_replacement_keeps_one_owner(wired, first_ws):
     await wired.load_module()
     await wired.start_bots()
     proof_a, proof_b = await trusted(wired, *BOTS)
-    orphan = await overlapping_ws_toggle(wired, 'bot-a', 'fake-secret-bot-a-2', first_ws=first_ws)
-    try:
-        serving, webhook_owner, ws_owner = owners(wired, 'bot-a')
-        if first_ws:
-            assert serving == ws_owner != webhook_owner  # original N5
-        else:
-            assert serving != webhook_owner == ws_owner  # N5b: both sources are orphaned
-            assert wired.registry.get('bot-a').ws_client is None
-        assert not wired.state.fact_current(proof_a)
-        assert wired.state.fact_current(proof_b)
+    await overlapping_ws_toggle(wired, 'bot-a', 'fake-secret-bot-a-2', first_ws=first_ws)
+    serving, webhook_owner, ws_owner = owners(wired, 'bot-a')
+    assert serving == webhook_owner
+    assert not wired.state.fact_current(proof_a)
+    assert wired.state.fact_current(proof_b)
+    if first_ws:
+        assert wired.registry.get('bot-a').ws_client is None
+    else:
+        assert serving == ws_owner
         await wired.ready_ws('bot-a', session='session-a-2')
-        await wired.settle('bot-a')
-        await confirm(wired.state, 'bot-a')
-        assert not await wired.state.rebuild('bot-a')
-        proof = await wired.state.fact('bot-a', 'group-a', 'member-a')
-        assert not proof['usable'] and proof['reason'] == 'recovery_required'
-        await wired.post_webhook('bot-a', 9, kind='GROUP_MEMBER_REMOVE', member='member-a', counted=False)
-        assert not (await usable(wired.state, 'bot-a'))[0]
-        assert not wired.state.fact_current(proof_a)
-        assert await wired.modules.reload('group_state')
-        await confirm(wired.state, 'bot-a')
-        assert not await wired.state.rebuild('bot-a')
-        wired.reconfigure('bot-a', websocket=True)
-        await wired.change_secret('bot-a', 'fake-secret-bot-a-3')
-        await wired.ready_ws('bot-a', session='session-a-3')
-        await trusted(wired, *BOTS)
-    finally:
-        await orphan.stop()
+    await wired.post_webhook('bot-a', 9, kind='GROUP_MEMBER_REMOVE', member='member-a')
+    assert not (await usable(wired.state, 'bot-a'))[0]
+    assert not wired.state.fact_current(proof_a)
+    wired.reconfigure('bot-a', websocket=True)
+    await wired.change_secret('bot-a', 'fake-secret-bot-a-3')
+    await wired.ready_ws('bot-a', session='session-a-3')
+    await trusted(wired, *BOTS)
 
 
 @pytest.mark.parametrize('missing', ['serving', 'generation', 'runtime', 'http_source'])

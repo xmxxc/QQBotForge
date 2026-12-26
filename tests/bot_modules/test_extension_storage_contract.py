@@ -92,7 +92,7 @@ parametrize_store = pytest.mark.parametrize('name', list(STORES))
 
 def test_every_extension_store_copy_is_under_contract():
     found = {
-        str(path.relative_to(ROOT))
+        path.relative_to(ROOT).as_posix()
         for pattern in ['modules/*/storage.py', 'plugins/*/storage.py']
         for path in ROOT.glob(pattern)
         if 'class ExtensionStore' in path.read_text(encoding='utf-8')
