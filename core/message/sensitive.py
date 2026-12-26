@@ -5,15 +5,12 @@ from dataclasses import dataclass
 from enum import Enum
 
 from core.base.config import cfg
+from core.base.distribution import SENSITIVE_INPUTS
 from core.base.sensitive import REDACTED_MESSAGE
 from core.message.parsers.base import MessageUtils
 from core.message.reference import element_reference_ids, explicit_reference_ids, reference_elements, scene_reference_ids
 
-# Reserved by the personal distribution even when its Ninja3 plugin is unloaded.
-NINJA3_SYNC_OPERATION = 'ninja3.sync'
-NINJA3_SYNC_PREFIX = '同步口令'
-LEADING_TEXT_MENTION = re.compile(r'^@[^\s]+\s+')
-
+_LEADING_MENTION = re.compile(r'^@[^\s]+\s+')
 _OPERATION = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}')
 
 
@@ -83,9 +80,16 @@ def _match_input(content, rules):
     if not isinstance(content, str):
         return ''
     text = MessageUtils.sanitize_content(content)
-    # Match the framework's optional command slash before ordinary dispatch or logging.
-    if LEADING_TEXT_MENTION.sub('', text, count=1).removeprefix('/').startswith(NINJA3_SYNC_PREFIX):
-        return NINJA3_SYNC_OPERATION
+    # Distribution rules also apply before plugins load and while they are disabled.
+    if SENSITIVE_INPUTS:
+        command = _LEADING_MENTION.sub('', text, count=1).removeprefix('/')
+        match = _match_prefix(command, SENSITIVE_INPUTS)
+        if match:
+            return match
+    return _match_prefix(text, rules)
+
+
+def _match_prefix(text, rules):
     if not isinstance(rules, dict):
         return ''
     matches = [

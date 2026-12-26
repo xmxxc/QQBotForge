@@ -34,13 +34,13 @@ statistics:
   schedule_hour: 4                           # 每日聚合时间 - 小时(默认凌晨4点)
   schedule_minute: 0                         # 每日聚合时间 - 分钟
 
-# 框架更新仅支持后台或主人菜单手动触发，更新源固定为本仓库 personal。
+# 框架更新仅支持手动触发，更新源随发行版固定为 main 或 personal。
 # 非 Git 部署请拉取新的 Docker 镜像；不会解压覆盖运行目录。
 auto_update:
   enabled: false
 
 # 进程崩溃自动恢复 (issue #207)
-# 受管监督进程作为服务主进程，跟踪并拉起 main.py。应用级停机/交接契约落地前默认关闭。
+# 受管监督进程作为服务主进程，跟踪并拉起 main.py。默认关闭。
 supervision:
   enabled: false                            # 默认关闭；受管服务启用前需先停止原实例
   retry_delay: 5                            # 确认失败后等待的秒数，再尝试启动
