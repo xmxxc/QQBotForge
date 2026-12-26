@@ -1,4 +1,4 @@
-﻿# ElainaBot v2 插件开发文档
+﻿# QQBotForge 插件开发文档
 
 > 开发前，请按 [README.md](../README.md) 完成配置并确认机器人已连接。
 

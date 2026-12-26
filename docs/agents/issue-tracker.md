@@ -15,6 +15,7 @@ See [framework maintenance](framework-maintenance.md) for the upstream sync chec
   framework PRs target `main`.
 - Implement self-use changes on `personal` or a feature branch based on it;
   self-use feature PRs target `personal`.
+- Keep the shared runtime identical to the last merged framework. Keep personal defaults in `personal.toml`.
 - Keep framework and self-use changes in separate commits. Integrate shared
   framework updates by merging `main` into `personal`.
 - Use the same GitHub issue tracker for both branches. Record the implementation
