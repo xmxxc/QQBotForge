@@ -9,9 +9,17 @@ from datetime import date, timedelta
 from pathlib import Path
 
 import web.tools._message.shared as shared
+from core.message.event import C2C_MESSAGE_CREATE, GROUP_STATE_TYPES, GROUP_TYPES, Event
+from core.message.group_notice import summarize_group_change
+from core.message.media_preview import cached_preview, find_preview, media_type, preview_from_label, preview_from_media, preview_label, remember_preview
+from core.message.nudge import summarize_nudge
+from core.message.parsers.base import MessageUtils
 from core.message.reference import explicit_reference_ids, reference_elements, scene_reference_ids
 
 _COLS = 'id,timestamp,message_id,reference_id,user_id,group_id,content,raw_message,plugin_name,direction'
+_MEMBER_EVENTS = {'group_member_add': 'member_add', 'group_member_del': 'member_remove'}
+CHAT_EVENT_TYPES = (*_MEMBER_EVENTS, *(event.lower() for event in GROUP_STATE_TYPES))
+CHAT_EVENT_FILTER = f"type IN ({','.join('?' for _ in CHAT_EVENT_TYPES)})"
 
 
 def _bots(appid):
@@ -43,14 +51,118 @@ def _decode(value, scope):
         raise ValueError('无效的历史消息游标') from exc
 
 
-def _read(inst, kind, day, sql, params):
+def _restore_media_content(row, sender=None):
+    raw = row.get('raw_message')
+    content = row.get('content') or ''
+    outgoing = row.get('direction') == 'send'
+    if not isinstance(raw, str) or not raw.lstrip().startswith('{'):
+        return
+    if outgoing:
+        if '"file_info"' not in raw:
+            return
+    elif row.get('direction') != 'receive' or content:
+        return
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        return
+    data = payload.get('d', payload)
+    if not isinstance(data, dict):
+        return
+    if not outgoing:
+        row['content'] = MessageUtils.media_attachment_label(data.get('attachments')) or content
+        return
+    media = data.get('media')
+    if data.get('msg_type') not in (7, '7') or not isinstance(media, dict) or not media.get('file_info'):
+        return
+    file_info = media['file_info']
+    # 旧记录的资源可能在配文前，也可能在最后一行。读取时可复用已有地址。
+    existing = preview_from_label(content.rsplit('\n', 1)[-1]) or preview_from_label(content.split('\n', 1)[0])
+    if existing:
+        appid = getattr(sender, '_appid', '')
+        if not cached_preview(appid, file_info):
+            remember_preview(appid, file_info, *existing)
+        return
+    kind, url = find_preview(sender, file_info) or preview_from_media(media)
+    kind = kind or media_type(data.get('file_type'))
+    if content and not url and not content.startswith('[media]'):
+        return
+    caption = data.get('content')
+    if not isinstance(caption, str) or not caption:
+        caption = content.removeprefix('[media]').strip() if content.startswith('[media]') else ''
+    label = preview_label(kind, url)
+    row['content'] = f'{caption}\n{label}' if caption else label
+
+
+def logged_nudge(row):
+    """兼容只保存了 QQ 原始事件的旧日志。普通文本不能作为戳一戳的判断依据。"""
+    raw = row.get('raw_message')
+    if row.get('direction') != 'receive' or raw == '[recalled]':
+        return None
+    try:
+        if row.get('nudge'):
+            summary = json.loads(row['nudge'])
+            if isinstance(summary, dict) and all(isinstance(summary.get(k), str) for k in ('from_name', 'to_name', 'action')):
+                return {k: summary[k] for k in ('from_name', 'to_name', 'action')} | {'is_you': summary.get('is_you') is True}
+        if not isinstance(raw, str) or '"nudge"' not in raw:
+            return None
+        payload = json.loads(raw)
+        if not isinstance(payload, dict):
+            return None
+        event_type, data = payload.get('t'), payload.get('d')
+        if (event_type == C2C_MESSAGE_CREATE or event_type in GROUP_TYPES) and isinstance(data, dict) and data.get('message_type') == 104:
+            return summarize_nudge(data.get('nudge'), direct=event_type == C2C_MESSAGE_CREATE)
+    except (TypeError, ValueError, RecursionError):
+        pass
+    return None
+
+
+def _logged_group_change(row, raw):
+    """从当时的事件恢复操作人和变更内容，不依赖当前群设置。"""
+    try:
+        payload = json.loads(raw) if raw else {}
+    except (TypeError, ValueError, RecursionError):
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    # 按日志类型复用实时事件解析器，也兼容只保存了 d 部分的记录。
+    event = Event.from_websocket(row['appid'], {
+        't': row['type'].upper(), 'id': payload.get('id') or payload.get('event_id'),
+        'd': payload.get('d', payload),
+    })
+    event.user_id = event.user_id or row.get('user_id')
+    return summarize_group_change(event)
+
+
+def _read(inst, kind, day, sql, params, *, include_raw=True, details=False):
     path = Path(inst.log_service._resolve_db_path(kind, day))
     if not path.is_file():
         return []
     with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=2)) as conn:
         conn.row_factory = sqlite3.Row
         conn.execute('PRAGMA query_only=ON')
-        return [dict(row) for row in conn.execute(sql, params)]
+        if details:
+            # 只读历史库不执行迁移，按当天实际存在的列投影。
+            fields = {col['name'] for col in conn.execute('PRAGMA table_info(log)')}
+            columns, optional = ('id', 'extra') if kind == 'lifecycle' else (_COLS, 'nudge')
+            if optional in fields:
+                columns += f',{optional}'
+            sql = f'SELECT {columns} FROM log WHERE {sql}'
+        if kind == 'lifecycle':
+            return [dict(entry) for entry in conn.execute(sql, params)]
+        rows = []
+        for entry in conn.execute(sql, params):
+            row = dict(entry)
+            if details:
+                row['nudge'] = logged_nudge(row)
+            _restore_media_content(row, getattr(inst, 'sender', None))
+            if not include_raw:
+                raw = row.pop('raw_message', '')
+                row['recalled'] = raw == '[recalled]'
+                row['raw_available'] = bool(raw) and not row['recalled']
+                row['reference'] = compact_reference(raw) if row['raw_available'] else None
+            rows.append(row)
+        return rows
 
 
 def _chat_where(chat_type, chat_id):
@@ -59,7 +171,7 @@ def _chat_where(chat_type, chat_id):
     return "user_id=? AND group_id IN ('', 'c2c')", (chat_id,)
 
 
-def query_page(chat_type, chat_id, appid='', *, cursor='', before_date='', limit=60, max_days=30):
+def query_page(chat_type, chat_id, appid='', *, cursor='', before_date='', limit=60, max_days=30, include_raw=True):
     scope = _scope(chat_type, chat_id, appid)
     boundary = _decode(cursor, scope) if cursor else None
     today = date.today()
@@ -76,7 +188,8 @@ def query_page(chat_type, chat_id, appid='', *, cursor='', before_date='', limit
             for kind in (('message', 'lifecycle') if chat_type == 'group' else ('message',)):
                 where, params = _chat_where(chat_type, chat_id)
                 if kind == 'lifecycle':
-                    where += " AND type IN ('group_member_add','group_member_del')"
+                    where += f' AND {CHAT_EVENT_FILTER}'
+                    params += CHAT_EVENT_TYPES
                 if boundary and day_str == boundary[0][:10]:
                     timestamp, last_appid, ident, last_kind = boundary
                     if bot_id == last_appid:
@@ -86,7 +199,7 @@ def query_page(chat_type, chat_id, appid='', *, cursor='', before_date='', limit
                     else:
                         where += ' AND timestamp ' + ('<=' if bot_id < last_appid else '<') + ' ?'
                         params += (timestamp,)
-                columns = _COLS if kind == 'message' else 'id,timestamp,user_id,group_id,type'
+                columns = 'id,timestamp' if kind == 'message' else 'id,timestamp,user_id,group_id,type'
                 sql = f'SELECT {columns} FROM log WHERE {where} ORDER BY timestamp DESC,id DESC LIMIT ?'
                 for row in _read(inst, kind, day_str, sql, params + (limit + 1,)):
                     row.update(appid=bot_id, bot_name=getattr(inst, 'name', bot_id), bot_qq=getattr(inst, 'robot_qq', '') or '', _date=day_str, _kind=kind)
@@ -99,7 +212,24 @@ def query_page(chat_type, chat_id, appid='', *, cursor='', before_date='', limit
     rows = results[:limit]
     next_cursor = _encode(rows[-1], scope) if rows and has_more else ''
     oldest = rows[-1]['_date'] if rows else (day + timedelta(days=1)).isoformat()
-    return list(reversed(rows)), next_cursor, oldest, has_more
+    # 归并完主键后才取正文；紧凑视图逐行提取引用，避免整页原文同时驻留。
+    by_source = {}
+    for row in rows:
+        if row.get('type') in _MEMBER_EVENTS:
+            row['event_type'] = _MEMBER_EVENTS[row['type']]
+        else:
+            by_source.setdefault((row['appid'], row['_date'], row['_kind']), {})[row['id']] = row
+    bots = dict(instances)
+    for (bot_id, day_str, kind), selected in by_source.items():
+        where, params = _chat_where(chat_type, chat_id)
+        placeholders = ','.join('?' for _ in selected)
+        condition = f'{where} AND id IN ({placeholders})'
+        for detail in _read(bots[bot_id], kind, day_str, condition, (*params, *selected), include_raw=include_raw, details=True):
+            row = selected[detail['id']]
+            row.update(_logged_group_change(row, detail.get('extra')) if kind == 'lifecycle' else detail)
+    # 日期库可能恰在两次查询之间被保留策略回收。
+    page = [row for row in reversed(rows) if 'event_type' in row or 'content' in row]
+    return page, next_cursor, oldest, has_more
 
 
 def query_raw(chat_type, chat_id, appid, day, ident):

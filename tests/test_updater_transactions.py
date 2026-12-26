@@ -18,6 +18,7 @@ from types import SimpleNamespace
 import pytest
 
 from core.application import Application
+from core.base.distribution import PERSONAL_FILE, UPDATE_BRANCH
 from web.tools._updater import framework, supervisor
 from web.tools._updater.framework import FrameworkUpdater
 from web.tools._updater.supervisor import supervise_update
@@ -39,6 +40,8 @@ def repo(tmp_path, monkeypatch):
     git(root, 'config', 'user.name', 'Test')
     git(root, 'config', 'user.email', 'test@example.com')
     (root / '.gitignore').write_text('data/\n')
+    if UPDATE_BRANCH == 'personal':
+        (root / PERSONAL_FILE).write_text('# personal')
     shas = []
     for i in range(3):
         (root / 'code.txt').write_text(str(i))

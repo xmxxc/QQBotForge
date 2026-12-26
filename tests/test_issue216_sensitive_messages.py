@@ -4,11 +4,13 @@ import asyncio
 import json
 import logging
 import sys
+import time
 from io import StringIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from core.application import Application
 from core.base import console
@@ -46,7 +48,7 @@ def app(monkeypatch, tmp_path):
     bot = SimpleNamespace(appid=APPID, name='test', sender=Mock(), log_service=Mock(reserve_sync=Mock(return_value=None), has_sensitive_reference=Mock(return_value=False)))
     application._bot_registry = SimpleNamespace(get=lambda appid: bot if appid == APPID else None)
     application._plugin_manager = SimpleNamespace(dispatch=AsyncMock())
-    application._enqueue_track = Mock()
+    application._enqueue_track = Mock(return_value=None)
     application._record_full_access_group = Mock()
     application._web_log_cb = Mock()
     initialize_config(monkeypatch, tmp_path)
@@ -208,8 +210,16 @@ async def test_websocket_debug_preview_and_webhook_ingress(app, caplog):
         completed.set()
 
     handler = WebhookHandler({APPID: bot}, dispatch, on_event_received=application._prepare_event)
-    request = SimpleNamespace(read=AsyncMock(return_value=json.dumps(payload).encode()),
-                              headers={'X-Bot-Appid': APPID}, query={})
+    bot.secret = 'a' * 32
+    body = json.dumps(payload).encode()
+    timestamp = str(int(time.time()))
+    key = Ed25519PrivateKey.from_private_bytes(bot.secret.encode())
+    headers = {'X-Bot-Appid': APPID}
+    request = SimpleNamespace(read=AsyncMock(return_value=body), headers=headers, query={})
+    assert (await handler.handle(request)).status == 401
+    assert not completed.is_set()
+    headers['X-Signature-Timestamp'] = timestamp
+    headers['X-Signature-Ed25519'] = key.sign(timestamp.encode() + body).hex()
     result = await handler.handle(request)
     assert result.status == 200
     await asyncio.wait_for(completed.wait(), timeout=2)
@@ -776,3 +786,31 @@ async def test_ordinary_user_same_body_is_not_swallowed(app, monkeypatch, tmp_pa
         application._plugin_manager.dispatch.assert_awaited_once()
     finally:
         await store.shutdown()
+
+
+async def test_ws_overflow_keeps_sensitive_messages_and_quotes_off_disk_in_fifo_order(app, monkeypatch):
+    from core.network._ws_overflow import WSOverflow
+
+    application, bot, _ = app
+    bot.log_service.has_sensitive_reference.side_effect = lambda refs: 'protected-id' in refs
+    queue = WSOverflow()
+    write = Mock(wraps=queue._write)
+    monkeypatch.setattr(queue, '_write', write)
+    try:
+        incoming = [
+            event_for('C2C_MESSAGE_CREATE', 'first'),
+            event_for('C2C_MESSAGE_CREATE', f'{PREFIX} {TOKEN}'),
+            event_for('C2C_MESSAGE_CREATE', 'quote', message_reference={'message_id': 'protected-id'}),
+            event_for('C2C_MESSAGE_CREATE', 'last'),
+        ]
+        for event in incoming:
+            assert queue.put(event, application._prepare_event)
+        received = [await queue.take() for _ in incoming]
+        assert [event.content for event in received] == [event.content for event in incoming]
+        assert received[1].is_sensitive
+        assert received[2].has_sensitive_reference
+        assert write.call_count == 2
+        assert all(TOKEN.encode() not in call.args[0] and b'protected-id' not in call.args[0] for call in write.call_args_list)
+        assert not queue.pending and queue._bytes == 0
+    finally:
+        await queue.close()

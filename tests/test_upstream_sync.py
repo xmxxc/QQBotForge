@@ -2,6 +2,7 @@
 
 import importlib.util
 import io
+import json
 from pathlib import Path
 from urllib.error import HTTPError
 
@@ -232,7 +233,7 @@ def test_conflict_is_reported_with_fixed_base_and_head():
     }
 
 
-def test_missing_prepared_branch_names_the_required_repo_ref_and_commit(monkeypatch, capsys):
+def test_missing_branch_runs_read_only_preview(monkeypatch, capsys, tmp_path):
     module = load_script()
     monkeypatch.setenv('GITHUB_REPOSITORY', 'xmxxc/QQBotForge')
     monkeypatch.setenv('GITHUB_RUN_ID', '1')
@@ -247,19 +248,20 @@ def test_missing_prepared_branch_names_the_required_repo_ref_and_commit(monkeypa
             return io.BytesIO(b'{"object":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}')
         if '/compare/' in request.full_url:
             return io.BytesIO(b'{"ahead_by":1,"base_commit":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}')
+        if request.full_url.endswith('/git/ref/heads/main'):
+            return io.BytesIO(json.dumps({'object': {'sha': BASE_SHA}}).encode())
         if '/git/ref/' in request.full_url:
             raise HTTPError(request.full_url, 404, 'synthetic URL reason', {}, None)
         return io.BytesIO(b'[]')
 
     monkeypatch.setattr(module, 'urlopen', urlopen)
-    with pytest.raises(SystemExit) as error:
-        module.main()
-
-    message = str(error.value)
-    assert 'HTTP 404' in message and '同仓预备分支读取失败' in message
-    assert '未找到可复用的打开 PR' in message and 'not-found-or-inaccessible' in message
-    assert f'确认仓库 {FORK} 的分支 {MIRROR} 已指向上游提交 {UPSTREAM_SHA}' in message
-    assert 'synthetic-' not in message + capsys.readouterr().out
+    output = tmp_path / 'outputs'
+    monkeypatch.setenv('GITHUB_OUTPUT', str(output))
+    module.main()
+    assert dict(line.split('=', 1) for line in output.read_text().splitlines()) == {
+        'mergeability': 'preview', 'base_sha': BASE_SHA, 'upstream_sha': UPSTREAM_SHA,
+    }
+    assert 'synthetic-' not in capsys.readouterr().out
     assert any('/git/ref/heads/sync/upstream-' in url for url in calls)
 
 @pytest.mark.parametrize(

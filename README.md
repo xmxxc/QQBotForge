@@ -14,6 +14,8 @@ QQBotForge is a development fork of [ElainaBot v2](https://github.com/ElainaCore
 
 The fork retains the upstream architecture and plugin interfaces, with English as the default documentation language and a complete [Simplified Chinese README](README_CN.md). Platform features depend on the permissions and capabilities granted to your QQ bot.
 
+`main` is the complete framework, including system plugins and examples. `personal` adds self-use plugins and modules to the same framework. Make shared changes on `main` first, then merge it into `personal`. Each edition [updates from its own branch](docs/framework-updates.md).
+
 ## Features
 
 - **Asynchronous networking:** `aiohttp` and `websockets`, with per-bot WebSocket connections or Webhook event delivery.

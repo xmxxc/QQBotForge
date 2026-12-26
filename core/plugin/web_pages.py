@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from core.plugin.bot_scope import current_plugin_scope
+
 _registry: dict = {}  # {key: page_info}
 
 
@@ -24,6 +26,7 @@ def register_page(
         'html': html,
         'html_file': html_file,
         'icon': icon,
+        '_scope': current_plugin_scope(),
     }
 
 
@@ -34,7 +37,7 @@ def unregister_page(key: str):
 
 def get_pages() -> list:
     """获取所有已注册页面 (不含 html 内容)"""
-    return [{k: v for k, v in p.items() if k not in ('html', 'html_file')} for p in _registry.values()]
+    return [{k: v for k, v in p.items() if k not in ('html', 'html_file', '_scope')} for p in _registry.values()]
 
 
 def get_page_html(key: str) -> str | None:
@@ -62,9 +65,7 @@ _ROUTE_PREFIX = '/api/ext/'
 
 def register_route(method: str, path: str, handler=None, *, auth: bool = True):
     """注册插件 HTTP 路由 (路径需以 /api/ext/ 开头), auth=False 开放免验证"""
-    from core.plugin import context as _ctx
-
-    owner = getattr(getattr(_ctx, 'ctx', None), 'name', '') or ''
+    scope = current_plugin_scope()
     method = str(method).upper()
     if not path.startswith(_ROUTE_PREFIX):
         raise ValueError(f'插件路由路径必须以 {_ROUTE_PREFIX} 开头: {path}')
@@ -75,7 +76,8 @@ def register_route(method: str, path: str, handler=None, *, auth: bool = True):
             'path': path,
             'handler': fn,
             'auth': bool(auth),
-            'owner': owner,
+            'owner': scope[1] if scope else '',
+            '_scope': scope,
         }
         return fn
 
@@ -106,11 +108,19 @@ def match_route(method: str, path: str):
 
 def get_routes() -> list:
     """获取所有已注册路由 (不含 handler)"""
-    return [{k: v for k, v in r.items() if k != 'handler'} for r in _routes.values()]
+    return [{k: v for k, v in r.items() if k not in ('handler', '_scope')} for r in _routes.values()]
+
+
+def clear_plugin_registrations(owns):
+    """只清除仍由当前插件或文件持有的页面和路由。"""
+    for registry in (_registry, _routes):
+        for key, entry in tuple(registry.items()):
+            if owns(entry.get('_scope')):
+                del registry[key]
 
 
 def clear_routes_by_owner(owner: str) -> int:
-    """注销某插件注册的全部路由 (插件卸载时由框架自动调用); 返回清理数量。"""
+    """注销某插件注册的全部路由，返回清理数量。"""
     keys = [k for k, v in _routes.items() if v.get('owner') == owner]
     for k in keys:
         _routes.pop(k, None)

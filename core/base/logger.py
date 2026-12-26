@@ -9,10 +9,12 @@ import logging.handlers
 import os
 import queue
 import sys
+import time
 import traceback
 from datetime import datetime
 
 from core.base import console as _console
+from core.base.metrics import counter
 from core.base.sensitive import REDACTED_MESSAGE, sensitive_actor
 
 # ==================== 常量 ====================
@@ -32,11 +34,18 @@ _error_callbacks: list = []
 _framework_callbacks: list = []
 
 
+_last_stamp = (None, '')
+
+
 def now_str():
-    """当前时间字符串 'YYYY-MM-DD HH:MM:SS' (全框架复用)"""
-    return datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-
-
+    """同一秒内的消息共用时间字符串。按实际时间取值，系统校时后立即生效。"""
+    global _last_stamp
+    second = time.time_ns() // 1_000_000_000
+    cached_second, stamp = _last_stamp
+    if cached_second != second:
+        stamp = datetime.fromtimestamp(second).isoformat(' ', 'seconds')
+        _last_stamp = (second, stamp)
+    return stamp
 
 
 def _fire(callbacks, data):
@@ -159,6 +168,25 @@ _initialized = False
 _queue_listener = None
 
 
+class _ConsoleQueueHandler(logging.handlers.QueueHandler):
+    def enqueue(self, record):
+        try:
+            self.queue.put_nowait(record)
+        except queue.Full:
+            counter('console_log_dropped')
+
+
+class _ConsoleListener(logging.handlers.QueueListener):
+    def enqueue_sentinel(self):
+        # 退出时等待消费者腾出位置，已接收的日志先于结束标记输出。
+        while self._thread is not None and self._thread.is_alive():
+            try:
+                self.queue.put(self._sentinel, timeout=0.1)
+                return
+            except queue.Full:
+                continue
+
+
 def setup(framework_name=None, level=logging.INFO, log_file=None):
     """初始化日志系统 (框架启动时调用一次)"""
     global _FRAMEWORK_NAME, _initialized
@@ -192,11 +220,11 @@ def setup(framework_name=None, level=logging.INFO, log_file=None):
     # 写日志经队列交给后台线程: stdout/文件写入是同步磁盘 IO,
     # 磁盘慢时直接在事件循环上 emit 会卡住循环
     global _queue_listener
-    log_queue = queue.SimpleQueue()
-    queue_handler = logging.handlers.QueueHandler(log_queue)
+    log_queue = queue.Queue(maxsize=2048)
+    queue_handler = _ConsoleQueueHandler(log_queue)
     queue_handler.addFilter(_sensitive_filter)
     root_logger.addHandler(queue_handler)
-    _queue_listener = logging.handlers.QueueListener(log_queue, *handlers, respect_handler_level=True)
+    _queue_listener = _ConsoleListener(log_queue, *handlers, respect_handler_level=True)
     _queue_listener.start()
     atexit.register(_queue_listener.stop)
 
@@ -303,6 +331,12 @@ def report_error_raw(module_type, module_name, content='', tb='', context='', ap
 def on_error(callback):
     """注册错误回调"""
     _error_callbacks.append(callback)
+
+
+def off_error(callback):
+    """注销指定的错误回调。"""
+    with contextlib.suppress(ValueError):
+        _error_callbacks.remove(callback)
 
 
 def on_framework_log(callback):

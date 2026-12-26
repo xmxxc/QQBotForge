@@ -1,14 +1,17 @@
-"""机器人重启"""
+"""机器人重启与受管停机"""
 
+import asyncio
 import os
 import subprocess
 import sys
 import threading
+from pathlib import Path
 
 from aiohttp import web
 
 from core.application import close_console_window, get_app
 from core.base.restart import RESTART_RECOVERY_ENV, stop_child_processes
+from core.services.supervision import SUPERVISED_ENV, request_stop
 
 _IS_WINDOWS = sys.platform == 'win32'
 _base_dir = ''
@@ -50,6 +53,19 @@ if __name__ == "__main__":
 """
 
 
+async def handle_stop(request: web.Request):
+    if os.environ.get(SUPERVISED_ENV) != '1' or not _base_dir:
+        return web.json_response({'success': False, 'error': '受管停机仅在监督模式下可用'}, status=409)
+    try:
+        await asyncio.to_thread(request_stop, Path(_base_dir))
+    except OSError:
+        return web.json_response({'success': False, 'error': '无法登记停机，请检查数据目录权限'}, status=500)
+    app = get_app()
+    if app is not None:
+        app.request_stop()
+    return web.json_response({'success': True, 'message': '已登记停机，等待运维重新启动'})
+
+
 async def handle_restart(request: web.Request):
     # 优雅重启
     try:
@@ -60,6 +76,9 @@ async def handle_restart(request: web.Request):
             return web.json_response({'success': True, 'message': '正在重启...'})
     except ImportError:
         pass
+
+    if os.environ.get(SUPERVISED_ENV) == '1':
+        return web.json_response({'success': False, 'error': '受管应用尚未就绪'}, status=409)
 
     # 兜底: 用外部脚本重启
     main_py = os.path.join(_base_dir, 'main.py')

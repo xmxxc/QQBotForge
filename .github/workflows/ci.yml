@@ -14,7 +14,7 @@ env:
   # Pinned test assets (ci-assets branch of this repository). Bump the SHA
   # to take new assets.
   CI_ASSETS_REPOSITORY: xmxxc/QQBotForge
-  CI_ASSETS_SHA: 3f03f3044c1320ef04f0d31c9e7f56602bb44edb
+  CI_ASSETS_SHA: a67acef2303afa5124b61787f50533e52005d5ed
 
 jobs:
   check:
@@ -25,6 +25,15 @@ jobs:
         with:
           ref: ${{ github.sha }}
           path: source
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check framework and extension boundaries
+        if: contains(fromJSON('["main","personal"]'), github.base_ref || github.ref_name)
+        working-directory: source
+        env:
+          TARGET_BRANCH: ${{ github.base_ref || github.ref_name }}
+        run: python3 .github/scripts/check-branches.py "$TARGET_BRANCH"
 
       - name: Checkout test assets
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5

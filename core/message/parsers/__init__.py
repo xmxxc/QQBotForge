@@ -19,13 +19,16 @@ from core.message.parsers.lifecycle import (
     FriendAddParser,
     FriendDelParser,
     GroupAddRobotParser,
+    GroupBotPermissionChangeParser,
+    GroupBotProactiveMsgChangeParser,
+    GroupBotRecvScopeChangeParser,
     GroupDelRobotParser,
     GroupJoinRequestParser,
     GroupMemberAddParser,
     GroupMemberRemoveParser,
-    GroupMsgReceiveParser,
-    GroupMsgRejectParser,
+    GroupMemberRoleChangeParser,
     LifecycleParser,
+    PrivateMsgSettingParser,
 )
 
 __all__ = [
@@ -52,8 +55,11 @@ __all__ = [
     'GroupJoinRequestParser',
     'GroupMemberAddParser',
     'GroupMemberRemoveParser',
-    'GroupMsgRejectParser',
-    'GroupMsgReceiveParser',
+    'GroupMemberRoleChangeParser',
+    'GroupBotPermissionChangeParser',
+    'GroupBotProactiveMsgChangeParser',
+    'GroupBotRecvScopeChangeParser',
+    'PrivateMsgSettingParser',
     'FriendAddParser',
     'FriendDelParser',
     # identity

@@ -196,12 +196,17 @@ def propose(api, run_url):
     existing = reuse_pr(api, mirror_ref, base_sha, upstream_sha)
     if existing is not None:
         return existing
-    prepare_hint = f'请维护者确认仓库 {REPOSITORY} 的分支 {mirror_ref} 已指向上游提交 {upstream_sha}，准备好后重新运行'
+    prepare_hint = f'请核对仓库 {REPOSITORY} 的分支 {mirror_ref} 和上游提交 {upstream_sha}'
     try:
         mirror = api('GET', f'{PREFIX}/git/ref/heads/{mirror_ref}')
     except ApiError as error:
-        hint = f'。{prepare_hint}' if error.status == 404 else ''
-        raise RuntimeError(f'跨仓和同仓均未找到可复用的打开 PR。同仓预备分支读取失败。{error}{hint}') from None
+        if error.status != 404:
+            raise RuntimeError(f'同仓预备分支读取失败。{error}') from None
+        # Distinguish an absent mirror from missing repository access or a stale base.
+        base = api('GET', f'{PREFIX}/git/ref/heads/{BASE}')
+        if base.get('object', {}).get('sha') != base_sha:
+            raise RuntimeError('main 已变化或无法核对，请重新运行同步检查') from None
+        return {'upstream_sha': upstream_sha, 'base_sha': base_sha, 'mergeability': 'preview'}
     commit = mirror.get('object') if isinstance(mirror, dict) else None
     if (
         not isinstance(commit, dict)

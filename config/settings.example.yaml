@@ -28,16 +28,24 @@ web:
   login_title_suffix: "面板"
   theme_gradient: "linear-gradient(135deg, #5865f2, #7289da)"
 
-# 统计 (累加聚合用户/群发言数据到 statistics.db, 每个用户/群只占一行)
+# 统计 (将用户、群及机器人累计和分年数据汇总到每个机器人的 statistics.db)
 statistics:
   enabled: true                              # 是否开启统计, 关闭则不聚合(不统计)
   schedule_hour: 4                           # 每日聚合时间 - 小时(默认凌晨4点)
   schedule_minute: 0                         # 每日聚合时间 - 分钟
 
-# 框架更新仅支持后台或主人菜单手动触发，更新源固定为本仓库 personal。
+# 框架更新仅支持手动触发，更新源随发行版固定为 main 或 personal。
 # 非 Git 部署请拉取新的 Docker 镜像；不会解压覆盖运行目录。
 auto_update:
   enabled: false
+
+# 进程崩溃自动恢复 (issue #207)
+# 受管监督进程作为服务主进程，跟踪并拉起 main.py。默认关闭。
+supervision:
+  enabled: false                            # 默认关闭；受管服务启用前需先停止原实例
+  retry_delay: 5                            # 确认失败后等待的秒数，再尝试启动
+  window: 60                                # 滚动窗口秒数
+  max_starts: 5                             # 窗口内最大启动次数（含首次），超过后停止自动重试并标记失败
 
 logging:
   dir: "log"                                 # 日志根目录(相对框架目录)

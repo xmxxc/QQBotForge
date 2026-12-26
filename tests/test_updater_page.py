@@ -1,5 +1,6 @@
 """Render the shipped ES module with Vue stubs and verify its visible contract."""
 
+import os
 import re
 import shutil
 import subprocess
@@ -10,7 +11,7 @@ import pytest
 
 @pytest.mark.skipif(not shutil.which('node'), reason='Node unavailable')
 def test_update_page_shows_commit_ci_gap_and_manual_action(tmp_path):
-    asset = Path(__file__).parents[1] / 'web/dist/assets/Update.js'
+    asset = Path(__file__).parents[1] / 'web/forge/Update.js'
     source = asset.read_text()
 
     source = re.sub(r'import[^;]+;', '', source)
@@ -57,7 +58,7 @@ visit(tree);
 
 
 def test_update_log_has_desktop_height_and_contained_scrolling():
-    css = (Path(__file__).parents[1] / 'web/dist/assets/Update.css').read_text()
+    css = (Path(__file__).parents[1] / 'web/forge/Update.css').read_text()
     # Desktop must reserve space even when the log card is not a flex container.
     desktop = css.split('@media')[0]
     wrap = re.search(r'\.upd-log-wrap\[data-v-0f90cad8\]\{([^}]+)\}', desktop).group(1)
@@ -72,7 +73,7 @@ def test_update_log_has_desktop_height_and_contained_scrolling():
 @pytest.mark.parametrize('scenario', ['completed', 'transient', 'idle', 'failed', 'refresh-retry', 'unmount', 'reentry', 'outage', 'available', 'inflight-unmount', 'check-error'])
 def test_update_page_restart_refreshes_without_manual_reload(tmp_path, scenario):
     """171-page-restart: render actual module through its API/lifecycle boundary."""
-    source = (Path(__file__).parents[1] / 'web/dist/assets/Update.js').read_text()
+    source = (Path(__file__).parents[1] / 'web/forge/Update.js').read_text()
     source = re.sub(r'import[^;]+;', '', source)
     harness = r"""
 const mounted = [], unmounted = [], timers = [];
@@ -102,7 +103,7 @@ const api = {
       current_version: phase === 'before' ? 'old-sha' : 'new-sha',
       latest_version: 'new-sha', gap: phase === 'before' ? 6 : available ? 2 : 0,
       can_update: phase === 'before' || available, ci_status: 'success'
-    } : path.endsWith('/version') ? {version: phase === 'before' ? 'old-sha' : 'new-sha'} : []};
+    } : path.endsWith('/version') ? {version: phase === 'before' ? 'old-sha' : 'new-sha', recovery_reminder: reminder} : []};
   }
 };
 """
@@ -179,3 +180,54 @@ for (const scenario of [SCENARIO]) {
     module.write_text(harness + source + assertions.replace('SCENARIO', repr(scenario)))
     result = subprocess.run(['node', str(module)], capture_output=True, text=True, timeout=15)
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.e2e
+async def test_update_page_with_shipped_vendor_and_router():
+    # The vendor bundle's named exports can change on every upstream build.
+    pw = pytest.importorskip('playwright.async_api')
+    executable = os.getenv('PANEL_CHROME') or os.getenv('NINJA3_CHROME')
+    if not executable:
+        pytest.skip('set PANEL_CHROME to a Chromium executable')
+
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    from web.response import ok
+    from web.setup import _connection_script, _make_spa_handler
+
+    allowed = False
+    starts = []
+
+    async def api(request):
+        if request.path == '/api/update/check':
+            return ok(dict(source={'branch': 'main'}, latest_version='def67890', gap=3, can_update=allowed))
+        if request.path == '/api/update/start':
+            starts.append(await request.json())
+        if request.path == '/api/bots':
+            return ok({'bots': []})
+        return ok([] if request.path == '/api/update/changelog' else {})
+
+    app = web.Application()
+    app.router.add_get('/web/connection-status.js', _connection_script)
+    app.router.add_get('/web/{path:.*}', _make_spa_handler(str(Path(__file__).parents[1] / 'web/dist')))
+    app.router.add_route('*', '/api/{path:.*}', api)
+    async with TestServer(app, host='127.0.0.1') as server, pw.async_playwright() as driver:
+        browser = await driver.chromium.launch(executable_path=executable, headless=True)
+        try:
+            page = await browser.new_page()
+            base = str(server.make_url('/'))
+            await page.route('**/*', lambda route: route.continue_() if route.request.url.startswith(base) else route.abort())
+            await page.goto(base + 'web/update')
+            await pw.expect(page.locator('.upd-page')).to_contain_text('def67890')
+            await pw.expect(page.locator('.upd-page')).to_contain_text('main 更新日志')
+            await pw.expect(page.locator('.upd-page')).not_to_contain_text('personal')
+            await pw.expect(page.locator('.upd-page a')).to_have_attribute('href', 'https://github.com/xmxxc/QQBotForge/tree/main')
+            start = page.get_by_role('button', name='更新到最新')
+            await pw.expect(start).to_be_disabled()
+            allowed = True
+            await page.get_by_role('button', name='检查更新').click()
+            await pw.expect(start).to_be_enabled()
+            assert starts == []
+        finally:
+            await browser.close()

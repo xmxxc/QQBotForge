@@ -4,7 +4,6 @@ import contextlib
 import json
 import os
 import re
-import shutil
 import tempfile
 import zipfile
 from datetime import datetime
@@ -13,15 +12,16 @@ from typing import cast
 from aiohttp import BodyPartReader, web
 
 from core.base.python_source import read_dict_assignment
+from core.module.manager import ModuleManager
 from web.tools._plugin_mgr.shared import (
     bot_manager,
     get_mm,
     list_config_files,
     modules_dir,
 )
-from web.tools._zipsafe import is_within, replace_dir_from_zip
+from web.tools._zipsafe import extension_install_lock, is_within, replace_staged_dir, staged_zip
 
-_SAFE_MODULE_NAME = re.compile(r'^[A-Za-z0-9_.-]+$')
+_SAFE_MODULE_NAME = re.compile(r'^[\w .-]+$')
 
 # ==================== 元数据读取 ====================
 
@@ -136,7 +136,7 @@ async def _stop_module_runtime(name):
 
 
 async def handle_module_upload(request: web.Request):
-    """上传模块 (zip 格式, 必须含 .py 和 .json)"""
+    """在暂存目录中按运行加载器的规则验证模块 ZIP。"""
     reader = await request.multipart()
     field = cast(BodyPartReader, await reader.next())
     if not field or field.name != 'file':
@@ -158,53 +158,45 @@ async def handle_module_upload(request: web.Request):
         if not zipfile.is_zipfile(tmp.name):
             return web.json_response({'success': False, 'message': '无效的 zip 文件'}, status=400)
 
-        with zipfile.ZipFile(tmp.name, 'r') as zf:
-            names = zf.namelist()
-            has_py = any(n.endswith('.py') for n in names)
-            has_json = any(n.endswith('.json') for n in names)
-            if not has_py or not has_json:
-                return web.json_response(
-                    {
-                        'success': False,
-                        'message': f'zip 必须包含 .py 和 .json 文件 (当前: py={has_py}, json={has_json})',
-                    },
-                    status=400,
-                )
+        mdir = modules_dir()
+        os.makedirs(mdir, exist_ok=True)
+        with zipfile.ZipFile(tmp.name) as zf, staged_zip(zf, mdir) as stage:
+            source = stage
+            if not os.path.isfile(os.path.join(stage, 'main.py')):
+                with os.scandir(stage) as entries:
+                    wrappers = [entry.path for entry in entries if entry.is_dir()]
+                if len(wrappers) != 1 or not os.path.isfile(os.path.join(wrappers[0], 'main.py')):
+                    return web.json_response({'success': False, 'message': '模块安装包缺少入口 main.py'}, status=400)
+                source = wrappers[0]
 
+            try:
+                if ModuleManager.inspect_directory(source) is None:
+                    raise ValueError('模块安装包缺少入口 main.py')
+            except (ValueError, SyntaxError) as exc:
+                return web.json_response({'success': False, 'message': f'无效的模块入口: {exc}'}, status=400)
             mod_name = os.path.splitext(filename)[0]
-            for n in names:
-                if os.path.basename(n) == 'module.json':
-                    with contextlib.suppress(Exception):
-                        meta = json.loads(zf.read(n))
-                        if meta.get('name'):
-                            mod_name = meta['name']
-                    break
+            # 兼容使用 module.json 指定安装目录名的旧包。
+            with contextlib.suppress(FileNotFoundError, ValueError):
+                with open(os.path.join(source, 'module.json'), encoding='utf-8') as manifest:
+                    meta = json.load(manifest)
+                if isinstance(meta, dict) and meta.get('name'):
+                    mod_name = meta['name']
             mod_name = str(mod_name).strip()
-            if not _SAFE_MODULE_NAME.fullmatch(mod_name):
+            if not _SAFE_MODULE_NAME.fullmatch(mod_name) or mod_name.startswith('_') or mod_name in {'.', '..'}:
                 return web.json_response({'success': False, 'message': '无效模块名'}, status=400)
 
-            top_dirs = set()
-            for n in names:
-                parts = n.replace('\\', '/').split('/')
-                if len(parts) > 1 and parts[0]:
-                    top_dirs.add(parts[0])
-
-            mdir = modules_dir()
-            os.makedirs(mdir, exist_ok=True)
             target_dir = os.path.join(mdir, mod_name)
             if not is_within(mdir, target_dir):
                 return web.json_response({'success': False, 'message': '无效模块路径'}, status=400)
-            # 上传更新前先停止已运行模块，释放其可能占用的 .pyc/扩展文件。
-            # 停用不改变持久化启用意图，更新完成后由下次启动或面板重新启用。
-            await _stop_module_runtime(mod_name)
-            top_dir = list(top_dirs)[0] if len(top_dirs) == 1 else ''
-            replace_dir_from_zip(zf, target_dir, top_dir=top_dir)
-
-        if not os.path.isfile(os.path.join(target_dir, 'main.py')):
-            py_files = [f for f in os.listdir(target_dir) if f.endswith('.py')]
-            if not py_files:
-                shutil.rmtree(target_dir, ignore_errors=True)
-                return web.json_response({'success': False, 'message': '解压后未找到 .py 文件'}, status=400)
+            mm = get_mm()
+            async with extension_install_lock(target_dir):
+                was_running = mm is not None and await mm.disable(mod_name, _persist=False)
+                try:
+                    replace_staged_dir(source, target_dir)
+                except OSError:
+                    if was_running and mm is not None:
+                        await mm.enable(mod_name, _skip_deps=True, _persist=False)
+                    raise
 
         return web.json_response(
             {

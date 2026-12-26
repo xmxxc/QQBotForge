@@ -272,7 +272,7 @@ ensure_framework() {
         step '[3/6] 框架基本文件完整。'
         return
     fi
-    fail '框架文件不完整。请从 https://github.com/xmxxc/QQBotForge 的 personal 分支重新 Git 部署，或拉取新镜像。'
+    fail '框架文件不完整。请从 https://github.com/xmxxc/QQBotForge 对应的发行分支重新 Git 部署，或拉取新镜像。'
 }
 
 collect_requirement_files() {
@@ -353,12 +353,14 @@ ensure_dependencies() {
     step '[5/6] 依赖安装完成并通过验证。'
 }
 
-get_configured_web_port() {
+get_startup_settings() {
     "$VENV_PYTHON" - "$ROOT_DIR" <<'PY'
 import os
 import sys
+from pathlib import Path
 
 from core.base.config import cfg
+from core.services.supervision import _load_config
 
 config_dir = os.path.join(sys.argv[1], 'config')
 cfg.init(config_dir)
@@ -369,7 +371,8 @@ except (TypeError, ValueError):
     raise SystemExit('配置项 server.port 必须是整数。')
 if not 1 <= port <= 65535:
     raise SystemExit('配置项 server.port 必须在 1 到 65535 之间。')
-print(port)
+enabled, _ = _load_config(Path(sys.argv[1]))
+print(port, int(enabled))
 PY
 }
 
@@ -415,10 +418,10 @@ if (( SETUP_ONLY == 1 )); then
     exit 0
 fi
 
-web_port=''
-if ! web_port="$(get_configured_web_port)"; then
-    fail '无法读取 Web 管理面板端口，请检查 config/settings.yaml。'
+if ! startup_settings="$(get_startup_settings)"; then
+    fail '无法读取启动配置，请检查 config/settings.yaml。'
 fi
+read -r web_port supervised <<< "$startup_settings"
 
 step "Web 管理面板：http://localhost:${web_port}/web/"
 step "[6/6] 正在检查配置端口 $web_port 是否已经开启..."
@@ -428,6 +431,11 @@ if local_port_open "$web_port"; then
         exit 0
     fi
     fail "配置端口 $web_port 已被其他程序占用，但未检测到 ElainaBot 管理面板。"
+fi
+
+if [[ "$supervised" == 1 ]]; then
+    step '[6/6] 正在启动受管监督...'
+    exec "$VENV_PYTHON" -m core.services.supervision service "$ROOT_DIR"
 fi
 
 step "[6/6] 配置端口 $web_port 尚未开启，正在启动 ElainaBot 框架..."

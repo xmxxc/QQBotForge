@@ -5,6 +5,7 @@ import json
 import re
 import sqlite3
 import time
+from typing import NamedTuple
 
 from core.base.logger import SERVICE, get_logger, now_str
 from core.base.metrics import counter
@@ -14,6 +15,19 @@ from core.storage.members import member_extra_json, parse_member_entries
 log = get_logger(SERVICE, '日志')
 
 _QUEUE_MAXSIZE = 50000
+
+
+class CommandUse(NamedTuple):
+    user_id: str
+    group_id: str
+    command: str
+    timestamp: str = ''
+
+
+_COMMAND_USES_SQL = '''CREATE TABLE IF NOT EXISTS received_commands (
+    user_id TEXT NOT NULL, group_id TEXT NOT NULL, command TEXT NOT NULL,
+    uses INTEGER NOT NULL, PRIMARY KEY (user_id, group_id, command)
+) WITHOUT ROWID'''
 
 
 def _json_field(data, key, default=''):
@@ -55,19 +69,45 @@ DAU_TABLE_SQL = """
 """
 
 # 群元数据表: 自 2.1.0 起不再持有成员列表, 成员见 group_members
+_GROUP_PROFILE_DEFAULTS = {
+    'group_finger_memo': "''",
+    'group_class_text': "''",
+    'group_tags': "'[]'",
+    'owner_openid': "''",
+    'owner_union_openid': "''",
+    'bot_member_role': "''",
+    'recv_msg_setting': "''",
+    'admin_permissions': "'[]'",
+}
+_GROUP_PROFILE_COLUMNS = {
+    name: f'TEXT DEFAULT {default}' for name, default in _GROUP_PROFILE_DEFAULTS.items()
+}
 _GROUPS_USERS_COLUMNS = (
     'group_id', 'group_name', 'group_member_num',
     'is_admin', 'is_full_access', 'allow_proactive_msg', 'in_group',
+    *_GROUP_PROFILE_COLUMNS,
 )
-_GROUPS_USERS_DEFINITION = """(
+_GROUP_PROFILE_DEFINITION = ',\n            '.join(
+    f'{name} {definition}' for name, definition in _GROUP_PROFILE_COLUMNS.items()
+)
+_GROUPS_USERS_DEFINITION = f"""(
             group_id TEXT PRIMARY KEY,
             group_name TEXT DEFAULT '',
             group_member_num INTEGER DEFAULT 0,
             is_admin INTEGER DEFAULT 0,
             is_full_access INTEGER DEFAULT 0,
             allow_proactive_msg INTEGER DEFAULT 0,
-            in_group INTEGER DEFAULT 1
+            in_group INTEGER DEFAULT 1,
+            {_GROUP_PROFILE_DEFINITION}
         )"""
+
+# 单聊推送默认开启，关闭推送仍是好友。
+_MEMBERS_SQL = """
+        CREATE TABLE IF NOT EXISTS members (
+            user_id TEXT PRIMARY KEY,
+            allow_proactive_msg INTEGER NOT NULL DEFAULT 1
+        );
+    """
 
 # 群成员: 一用户一行, 是成员数据的唯一权威存储。
 # WITHOUT ROWID 让整表按 (group_id, user_id) 聚集, 单群读取即顺序扫描,
@@ -106,7 +146,9 @@ _SCHEMAS = {
             plugin_name TEXT DEFAULT '',
             direction TEXT DEFAULT '',
             at_bot INTEGER DEFAULT 1,
-            context TEXT DEFAULT ''
+            command_tracked INTEGER DEFAULT 0,
+            context TEXT DEFAULT '',
+            nudge TEXT
         )
     """,
     'framework': """
@@ -178,21 +220,31 @@ _SCHEMAS = {
             name TEXT DEFAULT '',
             state INTEGER DEFAULT 0
         );
-        CREATE TABLE IF NOT EXISTS members (
-            user_id TEXT PRIMARY KEY
+        {_MEMBERS_SQL}
+        CREATE TABLE IF NOT EXISTS c2c_openids (
+            union_openid TEXT PRIMARY KEY,
+            user_openid TEXT NOT NULL
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS idx_c2c_user_openid ON c2c_openids(user_openid);
+        CREATE TABLE IF NOT EXISTS track_overflow (
+            uid TEXT NOT NULL, gid TEXT NOT NULL, username TEXT NOT NULL DEFAULT '',
+            role TEXT NOT NULL DEFAULT '', is_bot INTEGER NOT NULL DEFAULT 0,
+            is_direct INTEGER NOT NULL DEFAULT 0, welcome TEXT NOT NULL DEFAULT '',
+            active_date TEXT NOT NULL DEFAULT '',
+            revision INTEGER NOT NULL DEFAULT 0, UNIQUE (uid, gid)
         );
         CREATE TABLE IF NOT EXISTS groups_users {_GROUPS_USERS_DEFINITION};
         {_GROUP_MEMBERS_SQL}
         {_BOTS_SQL}
         CREATE TABLE IF NOT EXISTS sensitive_message_refs (
             ref TEXT PRIMARY KEY
-        ) WITHOUT ROWID;
+        );
     """,
 }
 
 # INSERT SQL
 _INSERTS = {
-    'message': 'INSERT INTO log (timestamp, message_id, reference_id, user_id, group_id, content, raw_message, plugin_name, direction, at_bot, context) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+    'message': 'INSERT INTO log (timestamp, message_id, reference_id, user_id, group_id, content, raw_message, plugin_name, direction, at_bot, context, command_tracked, nudge) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
     'framework': 'INSERT INTO log (timestamp, content, level) VALUES (?,?,?)',
     'error': 'INSERT INTO log (timestamp, appid, module_type, module_name, content, traceback, context) VALUES (?,?,?,?,?,?,?)',
     'lifecycle': 'INSERT INTO log (timestamp, type, user_id, group_id, extra) VALUES (?,?,?,?,?)',
@@ -226,11 +278,9 @@ _INDEXES = {
         'CREATE INDEX IF NOT EXISTS idx_msg_message_id ON log(message_id)',
         'CREATE INDEX IF NOT EXISTS idx_msg_timestamp ON log(timestamp)',
         'CREATE INDEX IF NOT EXISTS idx_msg_reference_id ON log(reference_id)',
-        # 覆盖索引
-        'CREATE INDEX IF NOT EXISTS idx_msg_group_cover ON log(group_id, timestamp, id, content)',
-        'CREATE INDEX IF NOT EXISTS idx_msg_user_cover ON log(user_id, group_id, timestamp, id, content)',
-
-        'CREATE INDEX IF NOT EXISTS idx_msg_direction ON log(direction, user_id, group_id, content)',
+        'CREATE INDEX IF NOT EXISTS idx_msg_group_time ON log(group_id, timestamp, id)',
+        "CREATE INDEX IF NOT EXISTS idx_msg_private_time ON log(user_id, timestamp, id) WHERE group_id IN ('', 'c2c')",
+        'CREATE INDEX IF NOT EXISTS idx_msg_direction_user ON log(direction, user_id, group_id)',
         'CREATE INDEX IF NOT EXISTS idx_msg_plugin_name ON log(plugin_name)',
         # 统计覆盖索引: 计数/峰值/排行只扫索引, 避免读取 raw_message 大字段
         'CREATE INDEX IF NOT EXISTS idx_msg_stats_cover ON log(direction, at_bot, group_id, user_id, timestamp)',
@@ -238,6 +288,7 @@ _INDEXES = {
         'CREATE INDEX IF NOT EXISTS idx_msg_stats_group ON log(group_id, direction, at_bot)',
     ],
     'lifecycle': [
+        'CREATE INDEX IF NOT EXISTS idx_lc_timestamp ON log(timestamp)',
         'CREATE INDEX IF NOT EXISTS idx_lc_user_id ON log(user_id)',
         'CREATE INDEX IF NOT EXISTS idx_lc_group_id ON log(group_id)',
         'CREATE INDEX IF NOT EXISTS idx_lc_type ON log(type)',
@@ -249,6 +300,8 @@ _INDEXES = {
 
 _DATA_MIGRATIONS = [
     ('users', 'state', 'INTEGER DEFAULT 0'),
+    ('members', 'allow_proactive_msg', 'INTEGER NOT NULL DEFAULT 1'),
+    *(('groups_users', name, definition) for name, definition in _GROUP_PROFILE_COLUMNS.items()),
 ]
 
 # SQLite PRAGMA user_version 只能保存整数，因此 2.1.0 编码为 20002。
@@ -266,24 +319,6 @@ def _table_exists(conn, name):
     return conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
     ).fetchone() is not None
-
-
-def _ensure_group_profiles(conn):
-    # 旧版本重建 groups_users 时不影响扩展表；旧版本的显式退群删除也清理扩展数据。
-    conn.execute(
-        """CREATE TABLE IF NOT EXISTS group_profiles (
-            group_id TEXT PRIMARY KEY,
-            group_finger_memo TEXT NOT NULL DEFAULT '',
-            group_class_text TEXT NOT NULL DEFAULT '',
-            group_tags TEXT NOT NULL DEFAULT '[]'
-        )"""
-    )
-    conn.execute(
-        """CREATE TRIGGER IF NOT EXISTS delete_group_profile AFTER DELETE ON groups_users
-        BEGIN
-            DELETE FROM group_profiles WHERE group_id=OLD.group_id;
-        END"""
-    )
 
 
 def _rebuild_groups_users(conn):
@@ -305,6 +340,7 @@ def _rebuild_groups_users(conn):
         'is_full_access': '0',
         'allow_proactive_msg': '0',
         'in_group': '1',
+        **_GROUP_PROFILE_DEFAULTS,
     }
     values = {
         name: f'COALESCE({name}, {default})' if name in columns else default
@@ -341,14 +377,8 @@ def _rebuild_groups_users(conn):
     for sql in (
         'DROP TABLE IF EXISTS groups_users_new',
         f'CREATE TABLE groups_users_new {_GROUPS_USERS_DEFINITION}',
-        f"""INSERT INTO groups_users_new (
-            group_id, group_name, group_member_num,
-            is_admin, is_full_access, allow_proactive_msg, in_group
-        )
-        SELECT
-            group_id, {values['group_name']}, {values['group_member_num']},
-            {values['is_admin']}, {values['is_full_access']},
-            {values['allow_proactive_msg']}, {values['in_group']}
+        f"""INSERT INTO groups_users_new ({', '.join(_GROUPS_USERS_COLUMNS)})
+        SELECT group_id, {', '.join(values[col] for col in _GROUPS_USERS_COLUMNS[1:])}
         FROM groups_users""",
         'DROP TABLE groups_users',
         'ALTER TABLE groups_users_new RENAME TO groups_users',
@@ -513,6 +543,8 @@ def migrate_data_db(conn, *, thorough_verify=False):
     """
     result = {'ok': False, 'migrated': False, 'checked': 0,
               'mismatched': 0, 'reason': ''}
+    # 离线迁移可能没有经过启动时的建表步骤。
+    conn.execute(_MEMBERS_SQL)
     for table, col, col_def in _DATA_MIGRATIONS:
         try:
             existing = {row[1] for row in conn.execute(f'PRAGMA table_info({table})').fetchall()}
@@ -538,7 +570,17 @@ def migrate_data_db(conn, *, thorough_verify=False):
     try:
         conn.execute('BEGIN IMMEDIATE')
         _rebuild_groups_users(conn)
-        _ensure_group_profiles(conn)
+        # Older QQBotForge releases stored these fields in a separate table.
+        # Import once, in the same transaction as the new column layout.
+        if _table_exists(conn, 'group_profiles'):
+            conn.execute('''UPDATE groups_users AS g SET
+                (group_finger_memo, group_class_text, group_tags) =
+                (SELECT group_finger_memo, group_class_text, group_tags
+                 FROM group_profiles AS p WHERE p.group_id = g.group_id)
+                WHERE group_id IN (SELECT group_id FROM group_profiles)
+                  AND group_finger_memo = '' AND group_class_text = '' AND group_tags = '[]' ''')
+            conn.execute('DROP TRIGGER IF EXISTS delete_group_profile')
+            conn.execute('ALTER TABLE group_profiles RENAME TO legacy_group_profiles')
         conn.execute(_FULL_ACCESS_INDEX)
         conn.execute(f'PRAGMA user_version = {_DATA_SCHEMA_USER_VERSION}')
         conn.commit()
@@ -553,17 +595,24 @@ def migrate_data_db(conn, *, thorough_verify=False):
 
 def _migrate_data_tables(conn):
     """为 data 库的旧表补齐缺失列 (按 user_version 版本号跳过已迁移库)"""
+    tracking_columns = {r[1] for r in conn.execute('PRAGMA table_info(track_overflow)')}
+    if tracking_columns and 'active_date' not in tracking_columns:
+        with conn:
+            conn.execute('BEGIN IMMEDIATE')
+            if 'active_date' not in {r[1] for r in conn.execute('PRAGMA table_info(track_overflow)')}:
+                conn.execute("ALTER TABLE track_overflow ADD COLUMN active_date TEXT NOT NULL DEFAULT ''")
     try:
         if conn.execute('PRAGMA user_version').fetchone()[0] >= _DATA_SCHEMA_USER_VERSION:
             current = tuple(row[1] for row in conn.execute('PRAGMA table_info(groups_users)'))
             if (
                 current == _GROUPS_USERS_COLUMNS
+                and not _table_exists(conn, 'group_profiles')
+                and 'allow_proactive_msg' in {row[1] for row in conn.execute('PRAGMA table_info(members)')}
                 and _table_exists(conn, 'group_members')
                 and _table_exists(conn, 'bots')
                 and not _table_exists(conn, 'group_bot_admin')
                 and not _table_exists(conn, 'full_access_groups')
             ):
-                _ensure_group_profiles(conn)
                 conn.execute(_FULL_ACCESS_INDEX)
                 conn.commit()
                 return
@@ -620,4 +669,9 @@ def _missing_index_sqls(conn, log_type):
         m = _INDEX_NAME_RE.search(sql)
         if m and m.group(1) not in existing:
             missing.append(sql)
+    if log_type == 'message':
+        # 先补轻量索引，再移除旧索引；空闲页可供后续写入复用。
+        for name in ('idx_msg_group_cover', 'idx_msg_user_cover', 'idx_msg_direction'):
+            if name in existing:
+                missing.append(f'DROP INDEX IF EXISTS {name}')
     return missing

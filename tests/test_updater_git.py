@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from core.application import Application
+from core.base.distribution import PERSONAL_FILE, UPDATE_BRANCH
 from web.tools._bot import restart
 from web.tools._updater import supervisor
 from web.tools._updater.framework import FrameworkUpdater
@@ -43,16 +44,18 @@ def deployment(tmp_path, monkeypatch):
     git(publisher, 'config', 'user.name', 'Test')
     (publisher / '.gitignore').write_text('/data\n', encoding='utf-8')
     (publisher / 'core.txt').write_text('one', encoding='utf-8')
+    if UPDATE_BRANCH == 'personal':
+        (publisher / PERSONAL_FILE).write_text('# personal')
     git(publisher, 'add', '.')
     git(publisher, 'commit', '-m', 'one')
-    git(publisher, 'branch', '-M', 'personal')
-    git(publisher, 'push', '-u', 'origin', 'personal')
+    git(publisher, 'branch', '-M', UPDATE_BRANCH)
+    git(publisher, 'push', '-u', 'origin', UPDATE_BRANCH)
     old = git(publisher, 'rev-parse', 'HEAD')
-    git(tmp_path, 'clone', '--branch', 'personal', str(remote), str(work))
+    git(tmp_path, 'clone', '--branch', UPDATE_BRANCH, str(remote), str(work))
     (publisher / 'core.txt').write_text('two', encoding='utf-8')
     git(publisher, 'add', '.')
     git(publisher, 'commit', '-m', 'two')
-    git(publisher, 'push', 'origin', 'personal')
+    git(publisher, 'push', 'origin', UPDATE_BRANCH)
     target = git(publisher, 'rev-parse', 'HEAD')
     real_run = subprocess.run
     requests = []
@@ -80,11 +83,12 @@ def deployment(tmp_path, monkeypatch):
         if '/check-runs' in path:
             return {'total_count': len(checks), 'check_runs': checks}
         if '/actions/workflows/ci.yml/runs' in path:
+            assert f'&branch={UPDATE_BRANCH}&event=push' in path
             return {
                 'total_count': 1,
                 'workflow_runs': [
                     dict(
-                        head_sha=target, head_branch='personal', event='push', path='.github/workflows/ci.yml', status='completed', conclusion='success', id=123
+                        head_sha=target, head_branch=UPDATE_BRANCH, event='push', path='.github/workflows/ci.yml', status='completed', conclusion='success', id=123
                     )
                 ],
             }
@@ -98,16 +102,32 @@ def deployment(tmp_path, monkeypatch):
     return SimpleNamespace(updater=updater, work=work, publisher=publisher, remote=remote, old=old, target=target, checks=checks, requests=requests)
 
 
-def test_check_reports_fixed_personal_source_and_exact_ci(deployment):
+def test_check_reports_fixed_release_source_and_exact_ci(deployment):
     d = deployment
     result = asyncio.run(d.updater.check_for_updates())
-    assert result['source'] == {'repository': 'xmxxc/QQBotForge', 'branch': 'personal'}
+    assert result['source'] == {'repository': 'xmxxc/QQBotForge', 'branch': UPDATE_BRANCH}
     assert result['current_version'] == d.old
     assert result['latest_version'] == d.target
     assert result['gap'] == 1
     assert result['can_update'] is True
     # A local origin is deliberately configured: deployment origin must not select the update source.
     assert GITHUB_URL + '.git' in d.requests[0]
+
+
+def test_update_rejects_another_distribution_even_with_shared_history(deployment):
+    d = deployment
+    marker = d.publisher / PERSONAL_FILE
+    if marker.exists():
+        marker.unlink()
+    else:
+        marker.write_text('# personal')
+    git(d.publisher, 'add', '-A')
+    git(d.publisher, 'commit', '-m', 'wrong distribution')
+    git(d.publisher, 'push', 'origin', UPDATE_BRANCH)
+    result = asyncio.run(d.updater.check_for_updates())
+    assert not result['can_update']
+    assert '发行版不匹配' in result['error']
+    assert git(d.work, 'rev-parse', 'HEAD') == d.old
 
 
 def test_unrelated_success_check_cannot_authorize_update(deployment):
@@ -135,13 +155,13 @@ def test_unsafe_update_is_refused_without_changing_head(deployment, kind):
         git(d.work, 'add', '.')
         git(d.work, 'commit', '-m', 'diverged')
     elif kind == 'unrelated':
-        git(d.work, 'fetch', str(d.remote), 'personal')
+        git(d.work, 'fetch', str(d.remote), UPDATE_BRANCH)
         git(d.work, 'config', 'user.email', 'test@example.com')
         git(d.work, 'config', 'user.name', 'Test')
         git(d.work, 'checkout', '--detach', d.target)
-        (d.work / 'other.txt').write_text('outside personal')
+        (d.work / 'other.txt').write_text('outside release')
         git(d.work, 'add', '.')
-        git(d.work, 'commit', '-m', 'not on personal')
+        git(d.work, 'commit', '-m', 'not on release branch')
         version = git(d.work, 'rev-parse', 'HEAD')
         git(d.work, 'checkout', '--detach', d.old)
     elif kind == 'conflict':
@@ -150,7 +170,7 @@ def test_unsafe_update_is_refused_without_changing_head(deployment, kind):
         (d.publisher / 'new.txt').write_text('upstream')
         git(d.publisher, 'add', '.')
         git(d.publisher, 'commit', '-m', 'add new file')
-        git(d.publisher, 'push', 'origin', 'personal')
+        git(d.publisher, 'push', 'origin', UPDATE_BRANCH)
         version = git(d.publisher, 'rev-parse', 'HEAD')
         d.checks[0]['head_sha'] = version
 
@@ -164,7 +184,7 @@ def test_unsafe_update_is_refused_without_changing_head(deployment, kind):
                 'workflow_runs': [
                     dict(
                         head_sha=version,
-                        head_branch='personal',
+                        head_branch=UPDATE_BRANCH,
                         event='push',
                         path='.github/workflows/ci.yml',
                         id=123,
@@ -249,7 +269,7 @@ def test_supervisor_handles_startup_crash_timeout_and_success(deployment, tmp_pa
     from web.tools._updater.supervisor import supervise_update
 
     d = deployment
-    git(d.work, 'fetch', str(d.remote), 'personal')
+    git(d.work, 'fetch', str(d.remote), UPDATE_BRANCH)
     git(d.work, 'checkout', '--detach', d.target)
     data = d.work / 'data'
     data.mkdir()
@@ -292,7 +312,7 @@ async def test_real_connection_status_confirms_update(deployment):
     from core.module.hook import HookManager
 
     d = deployment
-    git(d.work, 'fetch', str(d.remote), 'personal')
+    git(d.work, 'fetch', str(d.remote), UPDATE_BRANCH)
     git(d.work, 'checkout', '--detach', d.target)
     (d.work / 'data').mkdir()
     d.updater.pending_file.write_text(json.dumps(dict(transaction='t1', status='awaiting_ws', target_sha=d.target)))
@@ -518,7 +538,7 @@ def test_supervisor_rollback_ignores_ambient_git_directory(deployment, tmp_path,
     from web.tools._updater.supervisor import supervise_update
 
     d = deployment
-    git(d.work, 'fetch', str(d.remote), 'personal')
+    git(d.work, 'fetch', str(d.remote), UPDATE_BRANCH)
     git(d.work, 'checkout', '--detach', d.target)
     outsider = tmp_path / 'unrelated'
     outsider.mkdir()
@@ -551,7 +571,7 @@ async def test_confirmation_releases_lock_without_live_supervisor(deployment):
     from core.module.hook import HookManager
 
     d = deployment
-    git(d.work, 'fetch', str(d.remote), 'personal')
+    git(d.work, 'fetch', str(d.remote), UPDATE_BRANCH)
     git(d.work, 'checkout', '--detach', d.target)
     (d.work / 'data').mkdir()
     d.updater.pending_file.write_text(json.dumps(dict(transaction='t1', status='awaiting_ws', target_sha=d.target)))
@@ -572,17 +592,17 @@ def test_startup_recovery_does_not_need_web_panel_context(tmp_path, monkeypatch)
 
 @pytest.fixture
 def foreign(tmp_path):
-    """A bare repository with an unrelated personal branch an attacker would redirect to."""
+    """A bare repository with an unrelated release branch an attacker would redirect to."""
     remote = tmp_path / 'foreign.git'
     seed = tmp_path / 'foreign-seed'
     git(tmp_path, 'init', '--bare', str(remote))
-    git(tmp_path, 'init', '-b', 'personal', str(seed))
+    git(tmp_path, 'init', '-b', UPDATE_BRANCH, str(seed))
     git(seed, 'config', 'user.email', 'x@example.com')
     git(seed, 'config', 'user.name', 'X')
     (seed / 'file').write_text('foreign')
     git(seed, 'add', '.')
     git(seed, 'commit', '-m', 'foreign')
-    git(seed, 'push', str(remote), 'personal')
+    git(seed, 'push', str(remote), UPDATE_BRANCH)
     return remote
 
 
@@ -595,7 +615,7 @@ def test_included_git_config_cannot_redirect_update_source(deployment, foreign, 
     key = {
         'include.path': 'include.path',
         'includeIf.gitdir': f'includeIf.gitdir:{d.work}/.git.path',
-        'includeIf.onbranch': 'includeIf.onbranch:personal.path',
+        'includeIf.onbranch': f'includeIf.onbranch:{UPDATE_BRANCH}.path',
     }[form]
     git(d.work, 'config', '--local', key, str(included))
     result = asyncio.run(d.updater.check_for_updates())

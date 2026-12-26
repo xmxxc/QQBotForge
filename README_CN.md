@@ -14,6 +14,8 @@ QQBotForge 是基于 [ElainaBot v2](https://github.com/ElainaCore/ElainaBot_v2) 
 
 本 Fork 延续上游架构与插件接口，以[英文首页](README.md)为默认入口，并提供完整中文说明。QQ 平台功能的实际可用范围取决于机器人获批的权限与接口能力。
 
+`main` 是完整框架，包含系统插件和示例。`personal` 在同一份框架上增加自用插件和模块。框架改动先合入 `main`，再合并到 `personal`。两个版本[分别跟随各自分支更新](docs/framework-updates.md)。
+
 ## 功能特性
 
 - **异步网络架构：** 基于 `aiohttp` 与 `websockets`，支持为每个机器人使用 WebSocket 连接或 Webhook 事件推送。

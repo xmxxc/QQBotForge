@@ -5,10 +5,12 @@ from dataclasses import dataclass
 from enum import Enum
 
 from core.base.config import cfg
+from core.base.distribution import SENSITIVE_INPUTS
 from core.base.sensitive import REDACTED_MESSAGE
 from core.message.parsers.base import MessageUtils
 from core.message.reference import element_reference_ids, explicit_reference_ids, reference_elements, scene_reference_ids
 
+_LEADING_MENTION = re.compile(r'^@[^\s]+\s+')
 _OPERATION = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}')
 
 
@@ -75,9 +77,21 @@ def _has_pending_sensitive_echo(log_service, event, text):
 
 
 def _match_input(content, rules):
-    if not isinstance(content, str) or not isinstance(rules, dict):
+    if not isinstance(content, str):
         return ''
     text = MessageUtils.sanitize_content(content)
+    # Distribution rules also apply before plugins load and while they are disabled.
+    if SENSITIVE_INPUTS:
+        command = _LEADING_MENTION.sub('', text, count=1).removeprefix('/')
+        match = _match_prefix(command, SENSITIVE_INPUTS)
+        if match:
+            return match
+    return _match_prefix(text, rules)
+
+
+def _match_prefix(text, rules):
+    if not isinstance(rules, dict):
+        return ''
     matches = [
         (len(prefix.strip()), operation)
         for operation, prefix in rules.items()

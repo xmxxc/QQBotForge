@@ -1,9 +1,8 @@
 """QQ频道图床"""
 
-import contextlib
 import hashlib
-import os
-import tempfile
+
+from core.network.api_errors import qq_error_code, qq_response_ok, read_qq_json, report_http_error
 
 from ._common import BaseBed, detect_mime, run_sync
 
@@ -46,33 +45,32 @@ class Bed(BaseBed):
         if not access_token:
             return (False, '获取 access_token 失败')
 
-        return await run_sync(self._upload_sync, image_data, channel_id, access_token, token_manager.api_base)
+        return await run_sync(self._upload_sync, image_data, channel_id, access_token, token_manager.api_base, getattr(token_manager, 'appid', ''))
 
-    def _upload_sync(self, image_data, channel_id, access_token, api_base):
-        md5hash = hashlib.md5(image_data).hexdigest().upper()
-        temp_path = None
+    def _upload_sync(self, image_data, channel_id, access_token, api_base, appid=''):
         try:
+            import httpx
+
             mime_type = detect_mime(image_data)
             ext = mime_type.split('/')[-1] if '/' in mime_type else 'jpg'
-
-            with tempfile.NamedTemporaryFile(delete=False, suffix=f'.{ext}') as f:
-                f.write(image_data)
-                temp_path = f.name
-
-            import httpx
-            with open(temp_path, 'rb') as fp:
-                files = {'file_image': (f'image.{ext}', fp, mime_type)}
-                httpx.post(
-                    f'{api_base}/channels/{channel_id}/messages',
-                    files=files,
-                    data={'msg_id': '1'},
-                    headers={'Authorization': f'QQBot {access_token}'},
-                    timeout=30)
-
+            endpoint = f'/channels/{channel_id}/messages'
+            response = httpx.post(
+                f'{api_base}{endpoint}',
+                files={'file_image': (f'image.{ext}', image_data, mime_type)},
+                data={'msg_id': '1'},
+                headers={'Authorization': f'QQBot {access_token}'},
+                timeout=30)
+            if not 200 <= response.status_code < 300:
+                report_http_error(response, 'POST', endpoint, appid)
+                return (False, f'QQ频道上传失败 (HTTP {response.status_code})')
+            result = read_qq_json(response, 'POST', endpoint, appid, required='id')
+            if not isinstance(result, dict):
+                return (False, 'QQ频道上传响应格式错误')
+            if err_code := qq_error_code(result):
+                return (False, f'QQ频道上传失败 ({err_code}): {result.get("message", "")}')
+            if not qq_response_ok(response.status_code, result, required='id'):
+                return (False, 'QQ频道未确认图片上传')
+            md5hash = hashlib.md5(image_data).hexdigest().upper()
             return f'https://gchat.qpic.cn/qmeetpic/0/0-0-{md5hash}/0'
         except Exception as e:
             return (False, str(e))
-        finally:
-            if temp_path and os.path.exists(temp_path):
-                with contextlib.suppress(Exception):
-                    os.unlink(temp_path)
