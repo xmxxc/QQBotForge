@@ -34,6 +34,24 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 .github/scripts/sync-upstream.py
 
+  preview:
+    needs: propose
+    if: needs.propose.outputs.mergeability == 'preview'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.workflow_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Preview the exact merge without running upstream code
+        env:
+          BASE: ${{ needs.propose.outputs.base }}
+          UPSTREAM: ${{ needs.propose.outputs.upstream }}
+        run: bash .github/scripts/preview-upstream.sh
+
   check:
     needs: propose
     if: needs.propose.outputs.pr != '' && needs.propose.outputs.mergeability == 'ready'
