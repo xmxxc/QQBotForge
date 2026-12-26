@@ -1,0 +1,35 @@
+# QQBotForge 受管监督服务 (issue #207)
+#
+# 本单元把监督器作为服务主进程，跟踪并拉起 main.py。开机自启、崩溃限速恢复、
+# 明确停机/启动由 core.services.supervision 负责；systemd 管理开机启动和服务关闭。
+#
+# 安装前请替换占位符：
+#   @BASE@  部署目录绝对路径（用 start.sh --setup-only 准备 .venv）
+#   @USER@  运行用户（需能读写 @BASE@/data）
+
+[Unit]
+Description=QQBotForge (supervised)
+Documentation=https://github.com/xmxxc/QQBotForge/issues/207
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@USER@
+WorkingDirectory=@BASE@
+# 生产环境；与 start.sh 的默认 prod 一致。
+Environment=ELAINABOT_ENV=prod
+# 监督器启动入口：受管子进程为 main.py。首次启动即一次明确启动；确认失败后 5 秒
+# 重试，任意连续 60 秒内最多 5 次（含首次），超限闭锁须 reset + start。
+ExecStart="@BASE@/.venv/bin/python" -m core.services.supervision service "@BASE@"
+# 服务关闭先登记持久停机，再由 systemd 向监督器发 SIGTERM。
+ExecStop="@BASE@/.venv/bin/python" -m core.services.supervision stop "@BASE@"
+# service 入口代表明确启动，机器人崩溃的重试由监督器控制。
+Restart=no
+# 监督器先停掉子进程，超时后 systemd 清理整个 cgroup。
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

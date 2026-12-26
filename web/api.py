@@ -143,6 +143,7 @@ def get_routes() -> list:
         web.get('/api/update/environment', _(update_handler.handle_detect_environment)),
         # ── 重启 ──
         web.post('/api/bot/restart', _(bot_restart.handle_restart)),
+        web.post('/api/bot/stop', _(bot_restart.handle_stop)),
         # ── 插件市场 (GitHub 插件库) ──
         web.get('/api/market/list', _(_market_market.handle_market_list)),
         web.get('/api/market/categories', _(_market_market.handle_market_categories)),
