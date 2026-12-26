@@ -162,6 +162,7 @@ def setup_web(app: web.Application, bot_manager, base_dir: str):
     app.router.add_get('/web', _redirect_to_web)
 
     if os.path.isdir(dist_dir):
+        app.router.add_get('/web/connection-status.js', _connection_script)
         app.router.add_get('/web/{path:.*}', _make_spa_handler(dist_dir))
         log.info(f'Web 面板已挂载 (dist: {dist_dir})')
     else:
@@ -251,6 +252,11 @@ def _dist_version(dist_root: str) -> int:
     return latest
 
 
+async def _connection_script(request: web.Request):
+    path = os.path.join(os.path.dirname(__file__), 'connection-status.js')
+    return web.FileResponse(path, headers={'Cache-Control': 'no-cache, must-revalidate', 'Content-Type': 'text/javascript'})
+
+
 def _serve_index(dist_root: str, index_path: str):
     """返回 index.html, 给资源引用附加 ?v=版本号 使更新后自动拉取新文件"""
     try:
@@ -258,6 +264,8 @@ def _serve_index(dist_root: str, index_path: str):
             html = f.read()
         ver = _dist_version(dist_root)
         html = _ASSET_REF_RE.sub(lambda m: f'{m.group(1)}{m.group(2)}?v={ver}{m.group(3)}', html)
+        if os.path.basename(index_path) == 'index.html' and 'id="app"' in html:
+            html = html.replace('</head>', '<script defer src="/web/connection-status.js"></script>\n</head>', 1)
         return web.Response(text=html, content_type='text/html', headers={'Cache-Control': 'no-store'})
     except OSError:
         return web.FileResponse(index_path, headers={'Content-Type': 'text/html', 'Cache-Control': 'no-store'})
