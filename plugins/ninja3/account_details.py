@@ -16,6 +16,10 @@ PAGE_SIZE = 4
 CARD_TTL = 300
 
 
+def password_impact(groups):
+    return '\n其他开放群也在用这个账号，改完后旧密码会失效。' if len(set(groups)) > 1 else ''
+
+
 @dataclass(frozen=True)
 class AccountTarget:
     key: str
@@ -392,8 +396,7 @@ class AccountDetails:
         if expected is None:
             raise TargetStateChangedError
         name, _ = expected
-        other_groups = set(target.groups) - {event.group_id}
-        impact = '\n改密会影响其他开放群的查询。' if other_groups and (event.group_id or len(other_groups) > 1) else ''
+        impact = password_impact(target.groups)
 
         async def cancel(click):
             try:
