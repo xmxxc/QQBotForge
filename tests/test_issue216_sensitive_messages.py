@@ -786,3 +786,31 @@ async def test_ordinary_user_same_body_is_not_swallowed(app, monkeypatch, tmp_pa
         application._plugin_manager.dispatch.assert_awaited_once()
     finally:
         await store.shutdown()
+
+
+async def test_ws_overflow_keeps_sensitive_messages_and_quotes_off_disk_in_fifo_order(app, monkeypatch):
+    from core.network._ws_overflow import WSOverflow
+
+    application, bot, _ = app
+    bot.log_service.has_sensitive_reference.side_effect = lambda refs: 'protected-id' in refs
+    queue = WSOverflow()
+    write = Mock(wraps=queue._write)
+    monkeypatch.setattr(queue, '_write', write)
+    try:
+        incoming = [
+            event_for('C2C_MESSAGE_CREATE', 'first'),
+            event_for('C2C_MESSAGE_CREATE', f'{PREFIX} {TOKEN}'),
+            event_for('C2C_MESSAGE_CREATE', 'quote', message_reference={'message_id': 'protected-id'}),
+            event_for('C2C_MESSAGE_CREATE', 'last'),
+        ]
+        for event in incoming:
+            assert queue.put(event, application._prepare_event)
+        received = [await queue.take() for _ in incoming]
+        assert [event.content for event in received] == [event.content for event in incoming]
+        assert received[1].is_sensitive
+        assert received[2].has_sensitive_reference
+        assert write.call_count == 2
+        assert all(TOKEN.encode() not in call.args[0] and b'protected-id' not in call.args[0] for call in write.call_args_list)
+        assert not queue.pending and queue._bytes == 0
+    finally:
+        await queue.close()

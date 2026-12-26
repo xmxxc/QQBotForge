@@ -1,5 +1,6 @@
 """Render the shipped ES module with Vue stubs and verify its visible contract."""
 
+import os
 import re
 import shutil
 import subprocess
@@ -179,3 +180,51 @@ for (const scenario of [SCENARIO]) {
     module.write_text(harness + source + assertions.replace('SCENARIO', repr(scenario)))
     result = subprocess.run(['node', str(module)], capture_output=True, text=True, timeout=15)
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.e2e
+async def test_update_page_with_shipped_vendor_and_router():
+    # The vendor bundle's named exports can change on every upstream build.
+    pw = pytest.importorskip('playwright.async_api')
+    executable = os.getenv('PANEL_CHROME') or os.getenv('NINJA3_CHROME')
+    if not executable:
+        pytest.skip('set PANEL_CHROME to a Chromium executable')
+
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    from web.response import ok
+    from web.setup import _connection_script, _make_spa_handler
+
+    allowed = False
+    starts = []
+
+    async def api(request):
+        if request.path == '/api/update/check':
+            return ok(dict(latest_version='def67890', gap=3, can_update=allowed))
+        if request.path == '/api/update/start':
+            starts.append(await request.json())
+        if request.path == '/api/bots':
+            return ok({'bots': []})
+        return ok([] if request.path == '/api/update/changelog' else {})
+
+    app = web.Application()
+    app.router.add_get('/web/connection-status.js', _connection_script)
+    app.router.add_get('/web/{path:.*}', _make_spa_handler(str(Path(__file__).parents[1] / 'web/dist')))
+    app.router.add_route('*', '/api/{path:.*}', api)
+    async with TestServer(app, host='127.0.0.1') as server, pw.async_playwright() as driver:
+        browser = await driver.chromium.launch(executable_path=executable, headless=True)
+        try:
+            page = await browser.new_page()
+            base = str(server.make_url('/'))
+            await page.route('**/*', lambda route: route.continue_() if route.request.url.startswith(base) else route.abort())
+            await page.goto(base + 'web/update')
+            await pw.expect(page.locator('.upd-page')).to_contain_text('def67890')
+            start = page.get_by_role('button', name='更新到最新')
+            await pw.expect(start).to_be_disabled()
+            allowed = True
+            await page.get_by_role('button', name='检查更新').click()
+            await pw.expect(start).to_be_enabled()
+            assert starts == []
+        finally:
+            await browser.close()
