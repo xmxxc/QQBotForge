@@ -25,6 +25,15 @@ jobs:
         with:
           ref: ${{ github.sha }}
           path: source
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check framework and extension boundaries
+        if: contains(fromJSON('["main","personal"]'), github.base_ref || github.ref_name)
+        working-directory: source
+        env:
+          TARGET_BRANCH: ${{ github.base_ref || github.ref_name }}
+        run: python3 .github/scripts/check-branches.py "$TARGET_BRANCH"
 
       - name: Checkout test assets
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
