@@ -16,6 +16,9 @@ async def test_panel_asset_urls(e2e_client, dist_dir):
     script = b'<script defer src="/web/connection-status.js"></script>\n'
     assert html.count(script) == 1
     assert html.replace(script, b'') == (Path(dist_dir) / 'index.html').read_bytes()
+    response = await e2e_client.get('/web/connection-status.js')
+    assert response.content_type == 'text/javascript'
+    assert await response.read() == (Path(dist_dir).parent / 'connection-status.js').read_bytes()
     for asset in ('Update.js', 'Update.css'):
         response = await e2e_client.get('/web/assets/' + asset)
         assert await response.read() == (Path(dist_dir).parent / 'forge' / asset).read_bytes()

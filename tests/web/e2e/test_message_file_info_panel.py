@@ -96,6 +96,8 @@ async def test_direct_and_cached_audio(e2e_client):
             assert sends[0]['file_info'] == b'test+/=' and sends[0]['content'] == b''
             assert sends[0]['msg_id'] != b'old' and 'media' not in sends[0]
             await page.set_viewport_size({'width': 375, 'height': 740})
+            # Wait for Vue's resize handler to choose the mobile pane before inspecting the form.
+            await page.locator('.chat-history-panel.mobile-hidden, .chat-list-panel.mobile-hidden').first.wait_for(state='attached')
             if not await info.is_visible():
                 await page.locator('.chat-select').first.click()
                 await page.get_by_role('button', name='file_info 直发').click()
