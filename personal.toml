@@ -1,0 +1,5 @@
+# 随自用版发布，独立于用户的 settings.yaml。插件未加载时也能识别口令。
+recovery_reminder = "重启后请确认群成员并使用「群状态 恢复」重建群状态。"
+
+[sensitive_inputs]
+"ninja3.sync" = "同步口令"

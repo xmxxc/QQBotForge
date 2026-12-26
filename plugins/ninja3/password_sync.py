@@ -8,20 +8,23 @@ from dataclasses import dataclass, field
 from uuid import uuid4
 
 from core.base.config import cfg
+from core.base.distribution import SENSITIVE_INPUTS
 from core.message.event import Event
 from core.message.parsers.base import MessageUtils
-from core.message.sensitive import LEADING_TEXT_MENTION, NINJA3_SYNC_PREFIX
 
 from . import group_admin, service
 from .owner_commands import TargetStateChangedError
 from .storage import AccountLockedError
 
+NINJA3_SYNC_OPERATION = 'ninja3.sync'
+NINJA3_SYNC_PREFIX = SENSITIVE_INPUTS[NINJA3_SYNC_OPERATION]
+LEADING_TEXT_MENTION = re.compile(r'^@[^\s]+\s+')
 TTL = 300
 SELECTION_EXPIRED = '同步已失效，请重新选择账号'
 UPDATED = '密码记录已更新，没验证能否登录游戏。'
 SHARED = '\n同步后，其他共享群也能查到新密码。'
 CALLBACK = re.compile(r'n3:sync:([0-9a-f]{32}):(ok|no|[1-9][0-9]*)')
-INPUT = re.compile(rf'{NINJA3_SYNC_PREFIX}[^\S\r\n]([^\r\n]{{1,4000}})')
+INPUT = re.compile(rf'{re.escape(NINJA3_SYNC_PREFIX)}[^\S\r\n]([^\r\n]{{1,4000}})')
 
 
 @dataclass

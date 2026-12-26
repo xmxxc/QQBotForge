@@ -5,13 +5,12 @@ from pathlib import Path
 from aiohttp import web
 
 from core.application import get_app
-from core.message.sensitive import NINJA3_SYNC_OPERATION
 from core.plugin import context
 from core.plugin.decorators import handler, interceptor, on_load, on_unload
 from core.plugin.web_pages import register_page, register_route, unregister_page, unregister_route
 
 from . import service
-from .password_sync import CALLBACK
+from .password_sync import CALLBACK, NINJA3_SYNC_OPERATION
 
 __plugin_meta__ = {'name': '忍者必须死3', 'description': '主人维护账号，授权成员在开放群内查询', 'version': '1.0.0'}
 _ctx = context.ctx
