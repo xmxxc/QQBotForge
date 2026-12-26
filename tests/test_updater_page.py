@@ -103,7 +103,7 @@ const api = {
       current_version: phase === 'before' ? 'old-sha' : 'new-sha',
       latest_version: 'new-sha', gap: phase === 'before' ? 6 : available ? 2 : 0,
       can_update: phase === 'before' || available, ci_status: 'success'
-    } : path.endsWith('/version') ? {version: phase === 'before' ? 'old-sha' : 'new-sha'} : []};
+    } : path.endsWith('/version') ? {version: phase === 'before' ? 'old-sha' : 'new-sha', recovery_reminder: reminder} : []};
   }
 };
 """
@@ -201,7 +201,7 @@ async def test_update_page_with_shipped_vendor_and_router():
 
     async def api(request):
         if request.path == '/api/update/check':
-            return ok(dict(latest_version='def67890', gap=3, can_update=allowed))
+            return ok(dict(source={'branch': 'main'}, latest_version='def67890', gap=3, can_update=allowed))
         if request.path == '/api/update/start':
             starts.append(await request.json())
         if request.path == '/api/bots':
@@ -220,6 +220,9 @@ async def test_update_page_with_shipped_vendor_and_router():
             await page.route('**/*', lambda route: route.continue_() if route.request.url.startswith(base) else route.abort())
             await page.goto(base + 'web/update')
             await pw.expect(page.locator('.upd-page')).to_contain_text('def67890')
+            await pw.expect(page.locator('.upd-page')).to_contain_text('main 更新日志')
+            await pw.expect(page.locator('.upd-page')).not_to_contain_text('personal')
+            await pw.expect(page.locator('.upd-page a')).to_have_attribute('href', 'https://github.com/xmxxc/QQBotForge/tree/main')
             start = page.get_by_role('button', name='更新到最新')
             await pw.expect(start).to_be_disabled()
             allowed = True

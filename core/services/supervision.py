@@ -706,7 +706,7 @@ class SupervisionController:
 
 
 def _load_config(base_dir: Path) -> tuple[bool, PolicyConfig]:
-    """读取 personal 配置的 supervision 段；缺失或未启用时默认关闭。"""
+    """读取部署配置的 supervision 段；缺失或未启用时默认关闭。"""
     try:
         import yaml
     except ImportError:

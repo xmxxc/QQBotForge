@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 
 from aiohttp import web
 
+from core.base.distribution import RECOVERY_REMINDER, UPDATE_BRANCH
 from web.tools._market.mirror import _test_one_mirror
 from web.tools._market.mirrors import GITHUB_FILE_MIRRORS, _load_mirror_cache, _save_mirror_cache, clear_mirror_cache
 from web.tools._updater.framework import FrameworkUpdater
@@ -162,7 +163,7 @@ async def handle_start_update(request: web.Request):
 
     updater._report('preparing', '正在准备手动更新', 0)
     _update_task = asyncio.create_task(do_update())
-    return web.json_response({'success': True, 'message': '更新已开始；重启后请确认群成员并使用「群状态 恢复」'})
+    return web.json_response({'success': True, 'message': '更新已开始，' + RECOVERY_REMINDER})
 
 
 # ==================== 镜像管理 ====================
@@ -239,4 +240,4 @@ async def handle_set_custom_mirror(request: web.Request):
 
 async def handle_upload_update(request: web.Request):
     """Archive replacement is intentionally unsupported."""
-    return web.json_response({'success': False, 'message': '上传更新已禁用，请使用 personal 的 Git 提交'})
+    return web.json_response({'success': False, 'message': f'上传更新已禁用，请使用 {UPDATE_BRANCH} 的 Git 提交'})
