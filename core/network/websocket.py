@@ -2,6 +2,7 @@
 """WebSocket 客户端 — 异步, 每个机器人独立 WS 连接接收事件"""
 
 import asyncio
+import inspect
 import json
 import platform as _platform
 import ssl as _ssl_mod
@@ -12,9 +13,11 @@ from uuid import uuid4
 import websockets
 
 from core.base.logger import SERVICE, get_logger
+from core.base.metrics import counter
 from core.base.tasks import spawn
-from core.message.event import MESSAGE_TYPES, Event
+from core.message.event import Event
 from core.module.connection_status import ConnectionCapabilities, ConnectionStatusManager
+from core.network._ws_overflow import WSOverflow
 
 log = get_logger(SERVICE, 'WebSocket')
 
@@ -26,9 +29,11 @@ _OP_RECONNECT = 7
 _OP_INVALID_SESSION = 9
 _OP_HELLO = 10
 _OP_HEARTBEAT_ACK = 11
+_RECONNECT_INTERVAL = 1
 
 # 事件并发上限, 避免高频事件下 create_task 堆积致 OOM
 _MAX_INFLIGHT_EVENTS = 256
+_DRAIN_TIMEOUT = 5
 
 # WS 握手 UA 末段 {名称}/{版本} 即 QQ 前端展示的客户端 (缺省 UA 显示「未知 ws 连接」)
 _UA_PLUGIN_TAG = 'QQBotPlugin/1.7.2'
@@ -52,6 +57,15 @@ def build_user_agent(client_name=''):
     return f'{_UA_PLUGIN_TAG} ({_UA_RUNTIME}; {name}/{_CLIENT_VERSION})'
 
 
+def websocket_options(config):
+    identify = config.get('identify') or {}
+    return {
+        'custom_url': (config.get('custom_url') or '').strip(),
+        'client_name': str(identify.get('name') or '').strip() or 'ElainaBot',
+        'subscribe_channel_events': bool(config.get('subscribe_channel_events', False)),
+    }
+
+
 class WSClient:
     """单个机器人的 WebSocket 客户端"""
 
@@ -65,13 +79,16 @@ class WSClient:
         on_event_received=None,
         connection_status=None,
         bot_generation=None,
-        reconnect_interval=5,
-        max_reconnects=-1,
+        # 默认沿用上游无限重连策略；直接构造客户端可指定失败上限。
+        reconnect_interval=None,
+        max_reconnects=None,
         custom_url='',
         client_name='ElainaBot',
         subscribe_channel_events=False,
     ):
         self._appid = str(appid)
+        self._max_reconnects = max_reconnects
+        self._reconnect_interval = _RECONNECT_INTERVAL if reconnect_interval is None else reconnect_interval
         self.connection_status = connection_status if connection_status is not None else ConnectionStatusManager()
         self._status = self.connection_status._register(self._appid, 'websocket', bot_generation=bot_generation)
         self._login_kind = None
@@ -89,8 +106,6 @@ class WSClient:
         self._on_event = on_event
         self._on_event_received = on_event_received
         self._ack_interaction = ack_interaction
-        self._reconnect_interval = reconnect_interval
-        self._max_reconnects = max_reconnects
         self._custom_url = custom_url.strip() if custom_url else ''
         self._client_name = str(client_name).strip() or 'ElainaBot'
         self._subscribe_channel_events = bool(subscribe_channel_events)
@@ -103,16 +118,31 @@ class WSClient:
         self._heartbeat_task = None
         self._receive_task = None
         self._closed = False
-        self._reconnect_count = 0
+        self._quiescing = False
         self._gateway_url = None
         # 固定 worker 消化事件，避免每条事件创建一个等待信号量的 Task。
-        self._event_queue = asyncio.Queue()
+        # 每条普通事件占用一个名额，贯穿排队、等待群屏障及实际插件执行。
+        capacity = 4 * _MAX_INFLIGHT_EVENTS
+        self._event_slots = asyncio.BoundedSemaphore(capacity)
+        self._event_queue = asyncio.Queue(maxsize=capacity)
         self._event_workers = []
+        self._closing_tasks = set()
+        self._overflow = None
+        self._overflow_task = None
+        self._running_events = {}  # 事件任务 → 等待其完成的 worker
         self._deferred_events = {}
         self._deferred_tasks = set()
         self._interaction_tasks = {}
-        # 交互事件仍单独走信号量路径，保证 ACK 倒计时不被普通消息队列阻塞。
-        self._event_sem = asyncio.Semaphore(_MAX_INFLIGHT_EVENTS)
+        self._ready_acks = set()
+        self._ack_senders = asyncio.Semaphore(_MAX_INFLIGHT_EVENTS)
+        self._interaction_overflow = None
+        self._interaction_overflow_task = None
+        self._event_sem = asyncio.BoundedSemaphore(_MAX_INFLIGHT_EVENTS)
+        self._barrier_waiters = 0
+
+    def uses_options(self, options):
+        """比较连接的实际参数，配置缓存可能已被面板原地修改。"""
+        return not (self._closed or self._quiescing) and all(getattr(self, f'_{key}') == value for key, value in options.items())
 
     def connect(self):
         """返回连接协程；close 使此前创建但尚未执行的连接请求失效。"""
@@ -123,8 +153,11 @@ class WSClient:
             return
         if self._connect_task is not None:
             raise RuntimeError('WebSocket client is already connecting')
+        if any(not task.done() for task in self._closing_tasks):
+            raise RuntimeError('上一连接仍有事件回调尚未退出')
         if not self._status.reactivate():
             return
+        self._quiescing = False
         if self._session_id is None:
             self._status.update_context(session_id=None, session_generation=None, resume_attempt_id=None)
         self._closed = False
@@ -147,8 +180,9 @@ class WSClient:
         try:
             # 先让创建方登记任务，兼容 eager 工厂在 create_task 内立即执行协程。
             await asyncio.sleep(0)
-            while not self._closed:
-                opened, failed = False, False
+            failures = 0
+            while not self._closed and not self._quiescing:
+                opened = False
                 reason = 'socket_eof'
                 self._status.update_context(connection_generation=uuid4().hex, resume_attempt_id=None)
                 self._status.publish('connecting', reason='connect_attempt')
@@ -167,48 +201,73 @@ class WSClient:
                     log.info(f'[{self._appid}] 正在连接 WebSocket: {url}')
                     _ssl = _ssl_mod.create_default_context() if url.startswith('wss://') else None
                     ua = build_user_agent(self._client_name)
-                    kw = {'ssl': _ssl, 'additional_headers': {'User-Agent': ua}}
+                    # 新实现和 10.4 起的旧实现都有专用 UA 参数，更早版本使用 extra_headers。
+                    if 'user_agent_header' in inspect.signature(websockets.connect).parameters:
+                        kw = {'ssl': _ssl, 'user_agent_header': ua}
+                    else:
+                        kw = {'ssl': _ssl, 'extra_headers': {'User-Agent': ua}}
                     async with websockets.connect(url, **kw) as ws:
                         self._ws = ws
                         opened = True
+                        failures = 0
                         self._auth_mode = None
                         self._ready_seen = False
                         self._resumed_seen = False
                         self._status.publish('connected', reason='socket_open')
-                        self._reconnect_count = 0
                         reason = await self._handle_connection()
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:
                     if self._closed:
                         break
-                    failed = True
+                    failures += 1
                     reason = 'connection_error'
-                    self._reconnect_count += 1
-                    log.warning(f'[{self._appid}] 连接断开: {e}, {self._reconnect_interval}s 后重连 ({self._reconnect_count})')
+                    log.warning(f'[{self._appid}] 连接断开: {e}')
                 finally:
                     self._ws = None
                     if self._heartbeat_task and not self._heartbeat_task.done():
                         self._heartbeat_task.cancel()
-                if self._closed:
+                if self._closed or self._quiescing:
                     break
                 if self._resume_pending:
                     self._status.publish('resume_failed', reason=reason)
                     self._resume_pending = False
-                self._status.publish('disconnected' if opened else 'unknown', reason=reason)
-                if failed and 0 < self._max_reconnects <= self._reconnect_count:
-                    log.error(f'[{self._appid}] 达到最大重连次数 {self._max_reconnects}')
+                if reason != 'invalid_session':
+                    self._status.publish('disconnected' if opened else 'unknown', reason=reason)
+                if self._max_reconnects and 0 < self._max_reconnects <= failures:
                     self._status.publish('stopped', reason='reconnect_exhausted')
                     break
-                self._status.publish('reconnecting', reason=reason)
-                if failed:
-                    await asyncio.sleep(self._reconnect_interval)
+                if reason != 'invalid_session':
+                    self._status.publish('reconnecting', reason=reason)
+                log.info(f'[{self._appid}] {self._reconnect_interval} 秒后重连')
+                await asyncio.sleep(self._reconnect_interval)
         except asyncio.CancelledError:
             if not self._closed:
                 await self.close(reason='connect_cancelled')
             raise
         finally:
             self._connect_task = None
+
+    async def drain_and_close(self, *, reason='local_stop'):
+        """停止接收后给已准入的事件留出宽限期，再取消尚存的回调。"""
+        self._quiescing = True
+        try:
+            async with asyncio.timeout(_DRAIN_TIMEOUT):
+                if self._ws is not None:
+                    await self._ws.close()
+                    if self._connect_task is not None:
+                        await asyncio.shield(self._connect_task)
+                for task in (self._overflow_task, self._interaction_overflow_task):
+                    if task is not None:
+                        await asyncio.shield(task)
+                await self._event_queue.join()
+                if self._interaction_tasks:
+                    await asyncio.wait(tuple(self._interaction_tasks))
+        except TimeoutError:
+            counter('ws_drain_timeout')
+            log.warning('[%s] WS 停机宽限期已到，将取消剩余回调', self._appid)
+        finally:
+            await self.close(reason=reason)
 
     async def close(self, *, reason='local_stop'):
         self._stop_generation += 1
@@ -222,49 +281,120 @@ class WSClient:
         self._resume_pending = False
         if self._heartbeat_task and not self._heartbeat_task.done():
             self._heartbeat_task.cancel()
-        workers, self._event_workers = self._event_workers, []
+        current = asyncio.current_task()
+        caller_worker = self._running_events.get(current)
+        workers = [task for task in self._event_workers if task is not current and task is not caller_worker]
+        self._event_workers = []
         for worker in workers:
             worker.cancel()
         deferred = tuple(self._deferred_tasks)
         for task in deferred:
             task.cancel()
+        for task in (self._overflow_task, self._interaction_overflow_task):
+            if task is not None:
+                task.cancel()
+                deferred += (task,)
         # 首次等待前取消全部任务，避免普通回调清理期间放行等待中的按钮。
-        interactions = tuple(self._interaction_tasks)
+        interactions = tuple(task for task in self._interaction_tasks if task is not current)
         for task in interactions:
             self._interaction_tasks[task].finish_dispatch()
             task.cancel()
-        if workers or deferred or interactions:
-            await asyncio.gather(*workers, *deferred, *interactions, return_exceptions=True)
+        self._closing_tasks.update((*workers, *deferred, *interactions))
+        outstanding = self._closing_tasks - {current, caller_worker}
+        if outstanding:
+            done, _ = await asyncio.wait(outstanding, timeout=_DRAIN_TIMEOUT)
+            self._closing_tasks.difference_update(done)
+            for task in done:
+                if not task.cancelled():
+                    task.exception()
         # 恢复任务可能在首次运行前就被取消，需兜底清理未执行 finally 的暂存。
         for waiting in self._deferred_events.values():
             while waiting:
                 waiting.popleft()
-                self._event_queue.task_done()
+                self._finish_event()
         self._deferred_events.clear()
         while not self._event_queue.empty():
             self._event_queue.get_nowait()
-            self._event_queue.task_done()
+            self._finish_event()
         if self._ws:
             await self._ws.close()
         if connecting is not None and connecting is not asyncio.current_task():
             await asyncio.gather(connecting, return_exceptions=True)
             if self._connect_task is connecting:
                 self._connect_task = None
+        for overflow in (self._overflow, self._interaction_overflow):
+            if overflow is not None:
+                if overflow.pending:
+                    counter('ws_overflow_cancelled', len(overflow.pending))
+                await overflow.close()
+        self._overflow = self._interaction_overflow = None
+        self._overflow_task = self._interaction_overflow_task = None
+        unfinished = sum(not task.done() for task in outstanding)
+        if unfinished:
+            raise RuntimeError(f'{unfinished} 个 WS 事件回调尚未退出，保留机器人资源')
 
     def _ensure_event_workers(self):
-        if any(not worker.done() for worker in self._event_workers):
+        if self._event_workers and (not self._event_workers[0].done() or any(not worker.done() for worker in self._event_workers)):
             return
         self._event_workers = [asyncio.create_task(self._event_worker()) for _ in range(_MAX_INFLIGHT_EVENTS)]
 
+    def owns_dispatch_task(self, task):
+        return task in self._interaction_tasks or task in self._running_events
+
     async def _event_worker(self):
-        while True:
+        generation = self._stop_generation
+        worker = asyncio.current_task()
+        while not self._closed and generation == self._stop_generation:
             event = await self._event_queue.get()
-            if self._defer_event(event):
-                continue
+            deferred = False
             try:
-                await self._invoke_event_callback(event)
+                deferred = self._defer_event(event)
+                if not deferred:
+                    await asyncio.create_task(self._run_event(event, worker))
+            except asyncio.CancelledError:
+                if worker.cancelling():
+                    raise
+                # 插件可取消自己的事件；后续消息仍由本 worker 消费。
+            except Exception as e:
+                log.error(f'[{self._appid}] 事件回调异常: {e}')
             finally:
-                self._event_queue.task_done()
+                if not deferred:
+                    self._finish_event()
+                # 空闲 worker 等下一条消息时释放本次的原始载荷。
+                del event
+
+    async def _run_event(self, event, worker):
+        # 独立任务隔离插件 ContextVar 与取消状态，worker 持有在途名额直至回调结束。
+        task = asyncio.current_task()
+        self._running_events[task] = worker
+        try:
+            await self._invoke_event_callback(event)
+        finally:
+            del self._running_events[task]
+
+    def _finish_event(self):
+        self._event_queue.task_done()
+        self._event_slots.release()
+
+    async def _resume_overflow(self, overflow, *, interaction=False):
+        slots = self._event_sem if interaction else self._event_slots
+        delay = 1
+        while overflow.pending and not self._closed:
+            await slots.acquire()
+            try:
+                event = await overflow.take()
+                self._deliver_reserved(event, interaction)
+                delay = 1
+                del event
+            except asyncio.CancelledError:
+                slots.release()
+                raise
+            except Exception:
+                slots.release()
+                counter('ws_overflow_read_errors')
+                log.exception('[%s] 恢复暂存的 WS 事件失败，%d 秒后重试', self._appid, delay)
+                await asyncio.sleep(delay)
+                delay = min(60, delay * 2)
 
     async def _invoke_event_callback(self, event):
         """调用事件回调并记录异常；敏感消息只记脱敏占位，不泄露正文。"""
@@ -299,11 +429,11 @@ class WSClient:
                     await asyncio.shield(barrier)
                 waiting.popleft()
                 self._event_queue.put_nowait(event)
-                self._event_queue.task_done()
+                self._event_queue.task_done()  # 重排仍使用原有名额
         finally:
             # 配平暂存前的队列计数；连接关闭取消时同样清理。
             for _ in waiting:
-                self._event_queue.task_done()
+                self._finish_event()
             self._deferred_events.pop(scope, None)
 
     async def _handle_connection(self):
@@ -325,9 +455,9 @@ class WSClient:
             self._receive_index += 1
             sequence = payload.get('s')
             self._status.update_context(receive_index=self._receive_index, sequence=sequence if type(sequence) is int else None)
-            if payload.get('s') is not None:
-                self._seq = payload['s']
             op = payload.get('op')
+            if op != _OP_DISPATCH and sequence is not None:
+                self._seq = sequence
             if type(op) is not int:
                 self._status.publish('unknown', reason='invalid_opcode')
                 continue
@@ -340,6 +470,9 @@ class WSClient:
                 await self._on_hello(payload)
             elif op == _OP_DISPATCH:
                 await self._on_dispatch(payload)
+                # 心跳和 Resume 只确认已经完成本地准入的事件。
+                if sequence is not None and not self._closed and not self._quiescing:
+                    self._seq = sequence
             elif op == _OP_HEARTBEAT_ACK:
                 pass
             elif op == _OP_RECONNECT:
@@ -356,10 +489,10 @@ class WSClient:
                 else:
                     log.warning(f'[{self._appid}] 会话无效但可恢复')
                 self._gateway_url = None
-                await asyncio.sleep(3)
                 return 'invalid_session'
             else:
                 self._status.publish('unknown', reason='unknown_opcode')
+            del message, payload
         return 'socket_eof'
 
     async def _on_hello(self, payload):
@@ -382,7 +515,7 @@ class WSClient:
 
     async def _on_dispatch(self, payload):
         """事件分发 → 构造 Event 并回调"""
-        if self._closed:
+        if self._closed or self._quiescing:
             return
         event_type = payload.get('t', '')
         if not isinstance(event_type, str) or not event_type:
@@ -411,7 +544,6 @@ class WSClient:
         if event_type == 'RESUMED':
             if self._resumed_seen:
                 return
-            self._resumed_seen = True
             if not self._resume_pending or self._auth_mode != 'resume':
                 self._status.publish('unknown', reason='unexpected_resumed')
                 return
@@ -420,6 +552,7 @@ class WSClient:
             if not self._resume_provable or type(sequence) is not int or sequence < self._resume_from_sequence:
                 self._status.publish('unknown', reason='unproven_resumed', login_kind='resume')
                 return
+            self._resumed_seen = True
             self._status.publish(
                 'replay_complete',
                 reason='resumed',
@@ -431,33 +564,93 @@ class WSClient:
             )
             log.info(f'[{self._appid}] 会话已恢复')
             return
-        try:
-            event = Event.from_websocket(self._appid, payload)
-            if event.event_type != event_type:
-                # 兼容适配器可以推导事件名，但不能改变 WS 协议声明的处理范围。
-                self._resume_provable = False
-                self._status.publish('unknown', reason='dispatch_type_mismatch')
-                return
-            event.connection_context = self._status.context
-            if self._on_event_received is not None:
-                self._on_event_received(event, transport='websocket', session_id=self._session_id)
-            for observer in tuple(self.connection_status._dispatch_observers):
-                observer(event)
-            log.debug(f'[{self._appid}] WS事件: {event}')
-            if event_type == 'INTERACTION_CREATE':
-                # 分发插件后用其 code 回复交互回调 (独立任务等待, 不阻塞读取循环)
-                event.start_ack_countdown()
-                task = self._start_interaction_task(self._dispatch_with_backpressure(event), event)
-                task.add_done_callback(lambda t, ev=event: ev.finish_dispatch())
-                self._start_interaction_task(self._ack_interaction_when_ready(event), event)
-            else:
-                self._ensure_event_workers()
-                await self._event_queue.put(event)
-        except Exception as e:
+        event = Event.from_websocket(self._appid, payload)
+        if event.event_type != event_type:
             self._resume_provable = False
-            self._status.publish('unknown', reason='event_dispatch_failed')
-            detail = '消息事件处理失败' if event_type in MESSAGE_TYPES else str(e)
-            log.error(f'[{self._appid}] 事件处理异常: {detail}')
+            self._status.publish('unknown', reason='dispatch_type_mismatch')
+            return
+        event.connection_context = self._status.context
+        if event_type != 'INTERACTION_CREATE':
+            await self._queue_event(event)
+            return
+
+        # 等待插件选择 code 的按钮已计入分发容量。只有实际 HTTP 发送积压才对 ACK 入口施加背压。
+        event.start_ack_countdown()
+        try:
+            while len(self._ready_acks) >= 2 * _MAX_INFLIGHT_EVENTS:
+                await asyncio.wait(tuple(self._ready_acks), return_when=asyncio.FIRST_COMPLETED)
+            if self._closed:
+                event.finish_dispatch()
+                return
+            self._start_interaction_task(self._ack_interaction_when_ready(event), event)
+            await self._queue_event(event, interaction=True)
+        except BaseException:
+            event.finish_dispatch()
+            raise
+
+    async def _queue_event(self, event, *, interaction=False):
+        slots = self._event_sem if interaction else self._event_slots
+        overflow = self._interaction_overflow if interaction else self._overflow
+        if slots.locked() or (overflow and overflow.pending):
+            counter('ws_event_backpressure')
+            if overflow is None:
+                overflow = WSOverflow()
+                if interaction:
+                    self._interaction_overflow = overflow
+                else:
+                    self._overflow = overflow
+            while slots.locked() or overflow.pending:
+                if overflow.put(event, self._prepare_received):
+                    task = self._interaction_overflow_task if interaction else self._overflow_task
+                    if task is None or task.done():
+                        task = asyncio.create_task(self._resume_overflow(overflow, interaction=interaction))
+                        if interaction:
+                            self._interaction_overflow_task = task
+                        else:
+                            self._overflow_task = task
+                    await asyncio.sleep(0)
+                    return
+                if not overflow.pending:
+                    break  # 单帧超过暂存预算，直接等待内存名额。
+                # 只保留当前帧。写前缓冲或磁盘队列腾出容量时重试，维持 FIFO。
+                overflow.capacity_changed.clear()
+                await overflow.capacity_changed.wait()
+        await slots.acquire()
+        try:
+            self._prepare_received(event)
+            self._deliver_reserved(event, interaction)
+        except BaseException:
+            slots.release()
+            raise
+
+    def _deliver_reserved(self, event, interaction):
+        if interaction:
+            # Keep a bounded waiting area so one busy group cannot occupy every button slot.
+            waiting = self._barrier_waiters < _MAX_INFLIGHT_EVENTS and any(
+                not barrier.done() for barrier in event._group_lifecycle_barriers
+            )
+            if waiting:
+                self._barrier_waiters += 1
+                self._event_sem.release()
+            task = self._start_interaction_task(self._dispatch_with_backpressure(event, waiting), event)
+
+            def finished(_):
+                event.finish_dispatch()
+                if waiting:
+                    self._barrier_waiters -= 1
+                else:
+                    self._event_sem.release()
+            task.add_done_callback(finished)
+        else:
+            self._ensure_event_workers()
+            self._event_queue.put_nowait(event)
+
+    def _prepare_received(self, event):
+        if self._on_event_received is not None:
+            self._on_event_received(event, transport='websocket', session_id=self._session_id)
+        for observer in tuple(self.connection_status._dispatch_observers):
+            observer(event)
+        log.debug('[%s] WS事件: %s', self._appid, event)
 
     def _start_interaction_task(self, coro, event):
         task = spawn(coro)
@@ -468,18 +661,29 @@ class WSClient:
     async def _ack_interaction_when_ready(self, event):
         """等待插件设置 code (或分发结束/超时) 后通过 HTTP PUT /interactions 回复 (与 WH 链路一致)。"""
         code = await event.wait_ack_code()
+        task = asyncio.current_task()
+        self._ready_acks.add(task)
         try:
-            await self._ack_interaction(event, code)
+            async with self._ack_senders:
+                await self._ack_interaction(event, code)
         except Exception as e:
             log.warning(f'[{self._appid}] 交互回调 ACK 异常: {e}')
+        finally:
+            self._ready_acks.discard(task)
 
-    async def _dispatch_with_backpressure(self, event):
-        """背压包装: Semaphore 控制并发, 满载时新事件等待空闲槽位"""
+    async def _dispatch_with_backpressure(self, event, waiting=False):
+        """执行已取得名额的按钮回调，并遵守接收时登记的群事件顺序。"""
+        # eager 工厂先由创建方登记分发与 ACK 任务，插件才可发起停机。
+        await asyncio.sleep(0)
         for barrier in event._group_lifecycle_barriers:
             await asyncio.shield(barrier)
-        async with self._event_sem:
-            if self._closed:
-                return
+        if self._closed:
+            return
+        if waiting:
+            async with self._event_sem:
+                if not self._closed:
+                    await self._invoke_event_callback(event)
+        else:
             await self._invoke_event_callback(event)
 
     async def _send_op(self, op, data, label=''):
@@ -548,11 +752,8 @@ class WSClient:
             return self._gateway_url
 
         url = f'{self._tm.api_base}/gateway/bot'
-        token = await self._tm.get_token()
-        client = await self._tm.get_client()
-        resp = await client.get(url, headers={'Authorization': f'QQBot {token}'})
-        data = resp.json()
-        self._gateway_url = data.get('url', '')
-        if not self._gateway_url:
+        ok, data = await self._tm.get_api_resource(url, required='url')
+        if not ok:
             raise RuntimeError(f'获取网关失败: {data}')
+        self._gateway_url = data['url']
         return self._gateway_url

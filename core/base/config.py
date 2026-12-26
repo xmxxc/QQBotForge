@@ -10,6 +10,8 @@ import re
 import threading
 import time
 
+from core.plugin.bot_scope import bot_is_visible, current_allowed_bots, current_plugin_scope, use_plugin_scope
+
 try:
     import yaml
 except ImportError as err:
@@ -26,6 +28,31 @@ def _env_replacer(m):
 
 
 _MISSING = object()
+_BOT_CONFIG_NAMES = ('bot', 'bot.yaml', 'bot.yml')
+
+
+def _visible_config(name, data):
+    if name in _BOT_CONFIG_NAMES and isinstance(data, dict) and isinstance(data.get('bots'), list):
+        allowed = current_allowed_bots()
+        if allowed is not None:
+            bots = [b for b in data['bots'] if isinstance(b, dict) and str(b.get('appid', '')) in allowed]
+            return {**data, 'bots': bots}
+    return data
+
+
+def _replace_visible_bots(existing, value, allowed):
+    if not isinstance(value, list) or any(not isinstance(b, dict) or str(b.get('appid', '')) not in allowed for b in value):
+        raise ValueError('机器人配置只能包含该插件的可用机器人')
+    replacements = iter(value)
+    bots = []
+    for bot in existing:
+        if isinstance(bot, dict) and str(bot.get('appid', '')) in allowed:
+            bot = next(replacements, _MISSING)
+        if bot is not _MISSING:
+            bots.append(bot)
+    bots.extend(replacements)
+    return bots
+
 
 # 机器人设置内置默认值 (bot.yaml 中未配置时使用)
 _BOT_DEFAULTS = {
@@ -37,6 +64,7 @@ _BOT_DEFAULTS = {
     'message.button_enter_to_send': False,
     'message.interaction_explicit_only': False,
     'message.send_default_response': False,
+    'message.default_response_on_nudge': False,
     'message.send_error_response': True,
     'message.default_response_excluded_regex': [],
     'message.suppress_bot_system_reply': False,
@@ -81,7 +109,7 @@ class ConfigManager:
         self._cache = {}  # {name: parsed_dict}
         self._mtimes = {}  # {name: float}
         self._last_check = {}  # {name: float} 限频
-        self._callbacks = {}  # {name: [callable]}
+        self._callbacks = {}  # {name: [(callback, plugin_scope)]}
         self._bot_cfg_map = {}  # {appid_str: bot_dict} 加速查找
         self._bot_setting_cache = {}  # {(appid, key): value} 设置值缓存
         self._path_cache = {}  # {name: filepath} 解析路径缓存
@@ -99,7 +127,7 @@ class ConfigManager:
         """获取配置值: name=配置文件名, key=点号路径 (None 返回整个 dict)"""
         self._maybe_reload(name)
         with self._rw_lock:
-            data = self._cache.get(name, {})
+            data = _visible_config(name, self._cache.get(name, {}))
         if key is None:
             return data
         return self._deep_get(data, key, default)
@@ -111,45 +139,48 @@ class ConfigManager:
     def get_bot_config(self, appid):
         """按 appid 获取单个机器人配置 (带缓存)"""
         key = str(appid)
-        # 缓存命中
-        if key in self._bot_cfg_map:
-            return self._bot_cfg_map[key]
-        # 遍历查找并缓存
-        for bot in self.get_bot_configs():
-            aid = str(bot.get('appid', ''))
-            self._bot_cfg_map[aid] = bot
-        return self._bot_cfg_map.get(key)
+        if not bot_is_visible(key):
+            return None
+        cached = self._bot_cfg_map.get(key)
+        if cached is not None:
+            return cached
+        with self._rw_lock:
+            for bot in self.get_bot_configs():
+                self._bot_cfg_map[str(bot.get('appid', ''))] = bot
+            return self._bot_cfg_map.get(key)
 
     def get_bot_setting(self, appid, key, default=None):
         """获取某个机器人的设置值 (bot 配置 > 内置默认值 > default 参数)"""
         cache_key = (str(appid), key)
+        if not bot_is_visible(cache_key[0]):
+            return _BOT_DEFAULTS.get(key, default)
         cached = self._bot_setting_cache.get(cache_key, _MISSING)
         if cached is not _MISSING:
             return cached
-        bot_cfg = self.get_bot_config(appid)
-        val = self._deep_get(bot_cfg, key) if bot_cfg else None
-        if val is not None:
+        with self._rw_lock:
+            bot_cfg = self.get_bot_config(appid)
+            val = self._deep_get(bot_cfg, key) if bot_cfg else None
+            if val is None:
+                val = _BOT_DEFAULTS.get(key, _MISSING)
+            if val is _MISSING:
+                return default
             self._bot_setting_cache[cache_key] = val
             return val
-        # 负缓存: 仅对 _BOT_DEFAULTS 中存在的键缓存默认值
-        dft = _BOT_DEFAULTS.get(key, _MISSING)
-        if dft is not _MISSING:
-            self._bot_setting_cache[cache_key] = dft
-            return dft
-        return default
 
     def set_bot_setting(self, appid, key, value):
         """设置某个机器人的配置值并写回 bot.yaml, 返回是否成功"""
+        appid = str(appid)
+        if not bot_is_visible(appid):
+            return False
         self._maybe_reload('bot', force_sync=True)
         with self._rw_lock:
-            bots = self.get('bot', 'bots') or []
-            target = next((b for b in bots if str(b.get('appid', '')) == str(appid)), None)
+            data = copy.deepcopy(self._cache.get('bot', {}))
+            bots = data.get('bots') or []
+            target = next((b for b in bots if str(b.get('appid', '')) == appid), None)
             if target is None:
                 return False
             self._deep_set(target, key, value)
-            self._bot_cfg_map.clear()
-            self._bot_setting_cache.clear()
-        self.set_value('bot', 'bots', bots)
+            self._write_file('bot', data)
         return True
 
     # ------ 热加载 ------
@@ -216,15 +247,15 @@ class ConfigManager:
 
     def _do_reload(self, name, filepath, mtime, is_first=False):
         """实际加载配置文件 (可在后台线程执行)"""
-        try:
-            with open(filepath, encoding='utf-8') as f:
-                data = yaml.safe_load(f) or {}
-            data = self._resolve_env_vars_recursive(data)
-        except Exception as e:
-            logger.error(f'解析配置失败 [{name}]: {e}')
-            return
-
         with self._rw_lock:
+            try:
+                with open(filepath, encoding='utf-8') as f:
+                    data = yaml.safe_load(f) or {}
+                    mtime = os.fstat(f.fileno()).st_mtime
+                data = self._resolve_env_vars_recursive(data)
+            except Exception as e:
+                logger.error(f'解析配置失败 [{name}]: {e}')
+                return
             self._cache[name] = data
             self._mtimes[name] = mtime
             # bot 配置变更时清除缓存
@@ -243,9 +274,13 @@ class ConfigManager:
             await loop.run_in_executor(None, self._maybe_reload, name)
 
     def _fire_callbacks(self, name, data):
-        for cb in self._callbacks.get(name, []):
+        # 配置可从后台线程刷新，插件可能同时在事件循环上卸载。
+        with self._rw_lock:
+            callbacks = tuple(self._callbacks.get(name, ()))
+        for cb, scope in callbacks:
             try:
-                cb(data)
+                with use_plugin_scope(scope):
+                    cb(_visible_config(name, data))
             except Exception as e:
                 logger.warning(f'配置回调异常 [{name}]: {e}')
 
@@ -253,16 +288,27 @@ class ConfigManager:
 
     def on_change(self, name, callback):
         """注册配置变更回调: callback(new_data_dict)"""
-        self._callbacks.setdefault(name, []).append(callback)
+        with self._rw_lock:
+            self._callbacks.setdefault(name, []).append((callback, current_plugin_scope()))
 
     def off_change(self, name, callback=None):
         """移除回调, callback=None 移除该文件所有回调"""
-        if callback is None:
-            self._callbacks.pop(name, None)
+        with self._rw_lock:
+            if callback is None:
+                self._callbacks.pop(name, None)
+            elif cbs := self._callbacks.get(name):
+                self._callbacks[name] = [(cb, ctx) for cb, ctx in cbs if cb is not callback]
+
+    def remove_plugin_callbacks(self, owns):
+        if not self._ready:
             return
-        cbs = self._callbacks.get(name)
-        if cbs:
-            self._callbacks[name] = [c for c in cbs if c is not callback]
+        with self._rw_lock:
+            for name, entries in tuple(self._callbacks.items()):
+                remaining = [(cb, scope) for cb, scope in entries if not owns(scope)]
+                if remaining:
+                    self._callbacks[name] = remaining
+                else:
+                    del self._callbacks[name]
 
     # ------ 写入 / 补全 ------
 
@@ -270,35 +316,35 @@ class ConfigManager:
         """设置配置值并写入文件"""
         self._maybe_reload(name, force_sync=True)
         with self._rw_lock:
-            data = self._cache.get(name, {})
+            data = copy.deepcopy(self._cache.get(name, {}))
+            if name in _BOT_CONFIG_NAMES and key.split('.', 1)[0] == 'bots':
+                allowed = current_allowed_bots()
+                if allowed is not None:
+                    if key != 'bots':
+                        raise ValueError('修改单个机器人配置请使用 set_bot_setting')
+                    value = _replace_visible_bots(data.get('bots') or [], value, allowed)
             self._deep_set(data, key, value)
-            self._cache[name] = data
-        self._write_file(name, data)
+            self._write_file(name, data)
 
     def ensure(self, name, defaults):
         """确保配置文件存在且不缺项, 缺失项用 defaults 补全"""
         filepath = self._resolve_path(name)
-        if not os.path.isfile(filepath):
-            os.makedirs(os.path.dirname(filepath), exist_ok=True)
-            self._write_file(name, defaults)
-            with self._rw_lock:
-                self._cache[name] = copy.deepcopy(defaults)
-                self._mtimes[name] = time.time()
-            logger.info(f'配置创建: {name}')
-            return True
-        self._maybe_reload(name, force_sync=True)
         with self._rw_lock:
-            current = self._cache.get(name, {})
-        changed = self._merge_defaults(current, defaults)
-        if not changed:
-            return False
-        self._write_file(name, current)
-        with self._rw_lock:
-            self._cache[name] = current
+            if not os.path.isfile(filepath):
+                self._write_file(name, copy.deepcopy(defaults))
+                logger.info(f'配置创建: {name}')
+                return True
+            self._maybe_reload(name, force_sync=True)
+            current = copy.deepcopy(self._cache.get(name, {}))
+            changed = self._merge_defaults(current, defaults)
+            if not changed:
+                return False
+            self._write_file(name, current)
         logger.info(f'配置补全: {name} (新增 {changed} 项)')
         return True
 
     def _write_file(self, name, data):
+        """调用者持有写锁，文件替换成功后再发布配置。"""
         filepath = self._resolve_path(name)
         os.makedirs(os.path.dirname(filepath), exist_ok=True)
         tmp = filepath + '.tmp'
@@ -311,12 +357,18 @@ class ConfigManager:
                     allow_unicode=True,
                     sort_keys=False,
                 )
+            mtime = os.path.getmtime(tmp)
             os.replace(tmp, filepath)
-            self._mtimes[name] = os.path.getmtime(filepath)
         except Exception as e:
             logger.error(f'写入配置失败 [{name}]: {e}')
             with contextlib.suppress(OSError):
                 os.remove(tmp)
+            raise
+        self._cache[name] = data
+        self._mtimes[name] = mtime
+        if name in _BOT_CONFIG_NAMES:
+            self._bot_cfg_map.clear()
+            self._bot_setting_cache.clear()
 
     # ------ 工具方法 ------
 

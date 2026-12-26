@@ -4,11 +4,13 @@ import asyncio
 import json
 import logging
 import sys
+import time
 from io import StringIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from core.application import Application
 from core.base import console
@@ -46,7 +48,7 @@ def app(monkeypatch, tmp_path):
     bot = SimpleNamespace(appid=APPID, name='test', sender=Mock(), log_service=Mock(reserve_sync=Mock(return_value=None), has_sensitive_reference=Mock(return_value=False)))
     application._bot_registry = SimpleNamespace(get=lambda appid: bot if appid == APPID else None)
     application._plugin_manager = SimpleNamespace(dispatch=AsyncMock())
-    application._enqueue_track = Mock()
+    application._enqueue_track = Mock(return_value=None)
     application._record_full_access_group = Mock()
     application._web_log_cb = Mock()
     initialize_config(monkeypatch, tmp_path)
@@ -208,8 +210,16 @@ async def test_websocket_debug_preview_and_webhook_ingress(app, caplog):
         completed.set()
 
     handler = WebhookHandler({APPID: bot}, dispatch, on_event_received=application._prepare_event)
-    request = SimpleNamespace(read=AsyncMock(return_value=json.dumps(payload).encode()),
-                              headers={'X-Bot-Appid': APPID}, query={})
+    bot.secret = 'a' * 32
+    body = json.dumps(payload).encode()
+    timestamp = str(int(time.time()))
+    key = Ed25519PrivateKey.from_private_bytes(bot.secret.encode())
+    headers = {'X-Bot-Appid': APPID}
+    request = SimpleNamespace(read=AsyncMock(return_value=body), headers=headers, query={})
+    assert (await handler.handle(request)).status == 401
+    assert not completed.is_set()
+    headers['X-Signature-Timestamp'] = timestamp
+    headers['X-Signature-Ed25519'] = key.sign(timestamp.encode() + body).hex()
     result = await handler.handle(request)
     assert result.status == 200
     await asyncio.wait_for(completed.wait(), timeout=2)

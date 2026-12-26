@@ -1,19 +1,110 @@
 """HTTP 服务器管理 — aiohttp 启动/关闭/Web面板挂载"""
 
 import asyncio
+import contextlib
 import errno
+import json
 import logging
 import os
+import socket
+from ipaddress import ip_address
 from typing import cast
 
 import psutil
 from aiohttp import web
+from aiohttp.http_exceptions import BadHttpMessage
 from aiohttp.web import AppRunner, TCPSite
 
 from core.base.config import cfg
 from core.base.restart import RESTART_RECOVERY_ENV
+from core.base.retry import ExponentialBackoff
+from core.network.api_errors import collect_api_errors, error_message, is_api_error, report_api_error
+from core.server.webhook import request_appid
 
 log = logging.getLogger('ElainaBot.http_server')
+
+
+def _summarize_http2_preface(record: logging.LogRecord) -> bool:
+    # aiohttp 在进入中间件前就会拒绝 HTTP/2 连接前言，只需记录来源和状态码。
+    exc = record.exc_info[1] if record.exc_info else None
+    if isinstance(exc, BadHttpMessage) and exc.message.startswith('Pause on PRI/Upgrade:'):
+        peer = record.args[0] if isinstance(record.args, tuple) and record.args else '未知地址'
+        log.info('HTTP/1.1 端口收到来自 %s 的 HTTP/2 连接，已返回 400', peer)
+        return False
+    return True
+
+
+_request_log = logging.getLogger('aiohttp.server.ElainaBot')
+_request_log.addFilter(_summarize_http2_preface)
+
+
+def _record_response_error(request, response, seen):
+    status = response.status
+    body = getattr(response, 'body', None)
+    is_json = response.content_type == 'application/json' or response.content_type.endswith('+json')
+    # 正常 Webhook 中的 code 是交互应答。文件和显式成功的面板响应无需再次解码。
+    if status < 400 and (
+        request.path == '/' or not is_json or not isinstance(body, bytes)
+        or body.startswith(b'{"success": true')
+    ):
+        return
+    data = None
+    if is_json and isinstance(body, bytes):
+        with contextlib.suppress(ValueError, RecursionError):
+            data = json.loads(body)
+    if status < 400 and not is_api_error(data):
+        return
+    if data is None:
+        text = body[:4096].decode(errors='replace') if isinstance(body, bytes) and response.content_type.startswith('text/') else ''
+        data = {'message': text or response.reason}
+    if error_message(data) in seen:
+        return
+    report_api_error(request.method, request.path, data, appid=request_appid(request), status=status, module='Webhook' if request.path == '/' else 'Web 接口')
+
+
+@web.middleware
+async def _api_error_middleware(request, handler):
+    webhook_appid = ''
+    if request.path == '/':
+        if request.method != 'POST':
+            return await handler(request)
+        webhook_appid = request_appid(request)
+        if not webhook_appid.strip():
+            return await handler(request)
+    elif request.path not in ('/health', '/ws/panel') and not request.path.startswith('/api/'):
+        return await handler(request)
+    with collect_api_errors() as seen:
+        try:
+            response = await handler(request)
+        except web.HTTPException as exc:
+            _record_response_error(request, exc, seen)
+            raise
+        except Exception as exc:
+            report_api_error(
+                request.method, request.path, {'message': str(exc) or type(exc).__name__},
+                appid=webhook_appid, status=500, module='Webhook' if webhook_appid else 'Web 接口',
+            )
+            raise
+    _record_response_error(request, response, seen)
+    return response
+
+
+def _panel_hosts(host: str) -> list[str]:
+    if host not in ('0.0.0.0', '::'):
+        return [host]
+
+    family = socket.AF_INET if host == '0.0.0.0' else socket.AF_INET6
+    hosts = []
+    try:
+        for addresses in psutil.net_if_addrs().values():
+            for address in addresses:
+                if address.family == family:
+                    ip = ip_address(address.address)
+                    if not (ip.is_loopback or ip.is_link_local or ip.is_unspecified):
+                        hosts.append(address.address)
+    except (OSError, psutil.Error):
+        pass
+    return hosts or ['127.0.0.1' if family == socket.AF_INET else '::1']
 
 
 def _is_address_in_use(error: OSError) -> bool:
@@ -53,6 +144,7 @@ class HttpServer:
     def __init__(self, bot_manager, base_dir: str):
         self._bot_manager = bot_manager
         self._base_dir = base_dir
+        self._panel_dist: str | None = None
         self._app: web.Application | None = None
         self._runner: AppRunner | None = None
         self._site: TCPSite | None = None
@@ -64,7 +156,11 @@ class HttpServer:
 
     def init_app(self) -> web.Application:
         """初始化 aiohttp Application (仅注册核心路由, Web 面板需在 bot_registry 就绪后调用 mount_web_panel)"""
-        self._app = web.Application(client_max_size=20 * 1024 * 1024)
+        self._app = web.Application(
+            client_max_size=20 * 1024 * 1024,
+            middlewares=[_api_error_middleware],
+            handler_args={'logger': _request_log},
+        )
         assert self._app is not None
         self._app.router.add_post('/', self._bot_manager._handle_webhook)
         self._app.router.add_get('/health', self._bot_manager._handle_health)
@@ -74,7 +170,7 @@ class HttpServer:
         """挂载 Web 面板 (路由 + 静态资源 + 鉴权), 需在 bot_registry 创建后调用以正确绑定 sender 回调"""
         try:
             from web.setup import setup_web
-            setup_web(self._app, self._bot_manager, self._base_dir)
+            self._panel_dist = setup_web(self._app, self._bot_manager, self._base_dir)
         except Exception as e:
             log.warning(f'Web 面板加载失败: {e}')
 
@@ -90,7 +186,9 @@ class HttpServer:
         await self._runner.setup()
 
         hosts = host if isinstance(host, list) else [host]
-        deadline = asyncio.get_running_loop().time() + bind_timeout
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + bind_timeout
+        retry = ExponentialBackoff(retry_interval if retry_interval > 0 else 0.1, maximum=1)
         pending = list(hosts)
         restart_recovery = os.environ.pop(RESTART_RECOVERY_ENV, '') == '1'
         while pending:
@@ -115,10 +213,12 @@ class HttpServer:
                 except (psutil.Error, OSError) as e:
                     log.error(f'重启恢复: 清理端口 {port} 失败: {e}')
 
-            if not pending or asyncio.get_running_loop().time() >= deadline:
+            remaining = deadline - loop.time()
+            if not pending or remaining <= 0:
                 break
-            log.info(f'等待端口释放, {retry_interval}s 后重试绑定: {pending}:{port}')
-            await asyncio.sleep(retry_interval)
+            delay = min(remaining, retry.next_delay())
+            log.info(f'等待端口释放, {delay}s 后重试绑定: {pending}:{port}')
+            await asyncio.sleep(delay)
 
         if not self._sites:
             await self._runner.cleanup()
@@ -127,6 +227,19 @@ class HttpServer:
 
         # 兼容旧属性
         self._site = self._sites[0]
+
+        if self._panel_dist:
+            urls = []
+            for address in self._runner.addresses:
+                host, bound_port = address[:2]
+                if len(address) == 4 and address[3] and '%' not in host:
+                    host = f'{host}%{address[3]}'
+                for panel_host in _panel_hosts(host):
+                    authority = f'[{panel_host.replace("%", "%25")}]' if ':' in panel_host else panel_host
+                    urls.append(f'http://{authority}:{bound_port}/web')
+            logging.getLogger('ElainaBot.web').info(
+                'Web 面板已挂载 (dist: %s) 访问地址: %s', self._panel_dist, ' '.join(dict.fromkeys(urls))
+            )
 
     async def stop(self, timeout: float = 5):
         """关闭 HTTP 服务器: 先断开面板长连接, 再限时 cleanup"""

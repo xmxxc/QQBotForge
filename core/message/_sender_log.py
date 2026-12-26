@@ -7,11 +7,13 @@ import json
 from core.base.config import cfg
 from core.base.logger import FRAMEWORK, now_str, report_error_raw
 from core.base.sensitive import REDACTED_MESSAGE, protect_message, sensitive_actor, sensitive_audit
-from core.message._http import _IGNORE_ERROR_CODES, MSG_TYPE_MEDIA, _is_rate_limited, _is_send_check_blocked, _is_violation
+from core.message._http import MSG_TYPE_MEDIA, _is_send_check_blocked, _send_log_context
 from core.message.event import Event
+from core.message.media_preview import cached_preview, preview_from_media, preview_label
 from core.message.response import extract_message_id, extract_reference_id
 from core.message.template import tpl
 from core.module.hook import get_hook_manager as _get_hooks
+from core.network.api_errors import clean_for_log, qq_error_code
 
 # 发送失败处理上下文: None=不在链路内, 否则 {'failed': bool} 记录链路内是否再失败 (切断递归)
 _failure_ctx = contextvars.ContextVar('_failure_ctx', default=None)
@@ -44,14 +46,11 @@ class _SenderLogMixin:
         return cfg.get('settings', 'logging.record_raw_message', True)
 
     def _report_send_error(self, content, data=None, payload=None):
-        """发送链路统一错误写入入口 (错误数据库): 发送失败/限频补发/网络重试共用"""
+        """本地媒体处理失败时保留原始上传错误，便于排查回退失败原因。"""
         report_error_raw(
-            FRAMEWORK,
-            '消息发送',
-            content=content,
-            tb=json.dumps(data, ensure_ascii=False, default=str) if data else '',
-            context=json.dumps(payload, ensure_ascii=False, default=str) if payload is not None else '',
-            appid=self._appid,
+            FRAMEWORK, '消息发送', content=content,
+            tb=json.dumps(clean_for_log(data), ensure_ascii=False, default=str) if data else '',
+            context=clean_for_log(payload) if payload else '', appid=self._appid,
         )
 
     def _log_push(self, endpoint, payload, content, resp_data=None):
@@ -89,6 +88,11 @@ class _SenderLogMixin:
             or ''
         )
         if payload.get('msg_type') == MSG_TYPE_MEDIA:
+            media = payload.get('media')
+            if not media_label and isinstance(media, dict):
+                kind, url = cached_preview(self._appid, media.get('file_info')) or preview_from_media(media)
+                if kind:
+                    media_label = preview_label(kind, url)
             label = media_label or '[media]'
             text = f'{label} {text}'.rstrip() if text else label
         kb = payload.get('keyboard')
@@ -243,7 +247,7 @@ class _SenderLogMixin:
                 self._record_sensitive_send(endpoint, 'reply', actor_id, 'blocked', event=event)
                 return False, None
             success, data = await self._send_sensitive(endpoint, payload, send_check, operation='reply', event=event)
-            if not success and isinstance(data, dict) and data.get('code') in _IGNORE_ERROR_CODES:
+            if not success and isinstance(data, dict) and data.get('code') in (11293, 40054002, 40054003):
                 return False, None
             return success, data
         # before_send hook (管道模式, 可修改/拦截)
@@ -262,22 +266,13 @@ class _SenderLogMixin:
             payload = hook_data.get('payload', payload)
             content = hook_data.get('content', content)
 
-        success, data = await self._post_message(endpoint, payload, send_check)
+        source = getattr(event, 'raw', None) or getattr(event, 'content', '')
+        with _send_log_context('消息发送', payload, source):
+            success, data = await self._post_message(endpoint, payload, send_check)
         if not success:
             if _is_send_check_blocked(data):
-                return False, data  # 调用方检查拦截: 不补救/不回发模板/不记录载荷
-            code = data.get('code') if isinstance(data, dict) else None
-            if code in _IGNORE_ERROR_CODES:
-                return False, None
-            # 违规拦截: 先给插件机会重发其他内容, 补救成功则不写报错日志
-            remedied = await self._handle_send_failure(endpoint, data, event)
-            if not (_is_violation(data) and remedied):
-                raw_event = getattr(event, 'raw', None)
-                self._report_send_error(
-                    json.dumps(raw_event, ensure_ascii=False, default=str) if raw_event else (getattr(event, 'content', '') or ''),
-                    data,
-                    payload,
-                )
+                return False, data
+            await self._handle_send_failure(endpoint, data, event)
             return False, data
 
         self._log_sent(payload, event, content, media_label, data)
@@ -302,7 +297,7 @@ class _SenderLogMixin:
         if ctx is not None:
             ctx['failed'] = True
             return False
-        code = data.get('code', '') if isinstance(data, dict) else ''
+        code = qq_error_code(data)
         message = data.get('message', '') if isinstance(data, dict) else str(data)
         ctx = {'failed': False}
         token = _failure_ctx.set(ctx)
@@ -315,10 +310,6 @@ class _SenderLogMixin:
                 }) is None
                 if handled and not ctx['failed']:
                     return True  # 插件已处理且补救成功, 不发模板
-            if _is_rate_limited(data):
-                return False  # 限频错误不回发报错模板 (再发模板只会加剧限频)
-            if str(code) == '-1':
-                return False  # 网络异常已在请求层自动重试, 不再回发报错模板
             if not cfg.get_bot_setting(self._appid, 'message.send_error_response', True):
                 return False
             if tpl.get_raw('api_error', self._appid) is None:

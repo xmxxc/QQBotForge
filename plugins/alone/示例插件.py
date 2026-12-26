@@ -24,6 +24,7 @@ def mask_id(value: object, visible: int = 3, mask: str = '****') -> str:
 _PLUGIN_DIR = Path(__file__).resolve().parent
 IMG = 'https://i0.hdslb.com/bfs/openplatform/559162218f455ea859c783dceeda65cb1c724f4c.png'
 # 固定模板 ID；使用其他机器人时，直接在这里替换为该机器人自己的模板。
+# 单次订阅模板还需在该机器人的 subscribe.once_template_ids 列表中填写带引号的 ID。
 SUBSCRIBE_TEMPLATE_ID = '102134274_1749040268'
 MARKDOWN_TEMPLATE_ID = '102134274_1749040268'  # 消息展示模板，需包含 text 参数
 
@@ -64,6 +65,16 @@ async def send_file(event, match):
 # ==================== 消息类型 ====================
 
 
+# from core.plugin.decorators import on_nudge
+#
+# @on_nudge(name='戳一戳示例', desc='在单聊或群聊中戳机器人时回复', fallback=True)
+# async def reply_to_nudge(event):
+#     # 默认只接收戳当前机器人的事件。其他非兜底戳一戳处理器命中时会跳过此示例。
+#     sender = event.nudge_from
+#     name = sender.get('member_nickname') or sender.get('username')
+#     await event.reply(f'{name}，我在呢！' if name else '我在呢！', msg_type=0)
+
+
 @handler(r'^强制md$', name='强制markdown', desc='msg_type=2 强制 markdown', owner_only=True)
 async def force_markdown(event, match):
     await event.reply('# Markdown 标题\n**加粗** / [链接](https://i.elaina.vin/)', msg_type=2)
@@ -79,7 +90,12 @@ async def skip_suffix_demo(event, match):
     await event.reply('这条消息不带全局后缀', skip_suffix=True)
 
 
-# ==================== 私聊流式消息 ====================
+# ==================== 私聊自动建议与流式消息 ====================
+
+
+@handler(r'^自动建议$', name='自动建议', desc='点击建议直接发送对应指令', owner_only=True, direct_only=True, event_types=['C2C_MESSAGE_CREATE'])
+async def suggest_prompt_demo(event, match):
+    await event.reply('请选择要体验的消息类型', msg_type=0, suggest_prompt=['强制文本', '强制md', '流式消息'])
 
 
 async def _stream_demo_chunks():
@@ -101,6 +117,7 @@ async def stream_reply_demo(event, match):
     await event.reply_stream(
         _stream_demo_chunks(),
         content_type='markdown' if match.group(1) else 'text',
+        suggest_prompt=['流式消息', 'Markdown流式消息'],
     )
 
 
@@ -225,7 +242,7 @@ async def send_subscribe_message(event, match):
         return await event.reply('📭 该群未订阅此模板')
     ok, data, _ = await event.send_to_group(group_id, '🔔 这是一条订阅消息推送', subscribe_id=t['subscribe_id'])
     if ok and t['sub_type'] == 'once':  # 单次订阅发送后作废
-        await ls.subscribe_consume(markdown_id, group_id)
+        await ls.subscribe_consume(markdown_id, group_id, t['subscribe_id'])
     await event.reply('✅ 订阅消息已发送' if ok else f'❌ 发送失败: {data}')
 
 
@@ -249,8 +266,8 @@ async def on_demo_ack(event, match):
 
 @handler(r'', name='用户入群回复', desc='新成员入群处理示例（默认不发送）', event_types=['GROUP_MEMBER_ADD'])
 async def on_group_member_add(event, match):
-    # 如需启用入群欢迎，取消下方示例代码的注释
-    # await event.reply(f"欢迎新成员加入本群！🎉 你的群标识: {event.user_id}")
+    # 取消下一行注释即可用入群事件的顶层 event_id 回复到原群。
+    # await event.reply('欢迎新成员加入本群！🎉')
     pass
 
 
@@ -329,7 +346,7 @@ async def query_my_sharer(event, match):
 async def query_user_profile(event, match):
     profile, error = await event.sender.get_user_info(match.group(1), return_error=True)
     if error is not None:
-        if any(str(error.get(key)) == '40184001' for key in ('code', 'err_code')):
+        if str(error.get('err_code')) == '40184001':
             return await event.reply('查询失败：该用户与机器人没有好友关系')
         return await event.reply('查询用户资料失败')
     allow_proactive = profile.get('allow_proactive_msg')
@@ -386,12 +403,12 @@ async def query_group_record(event, match):
 
 
 # ==================== 群管理 ====================
-# 查询接口每分钟最多调用 30 次，修改接口每分钟最多调用 60 次
+# 群基本信息和群公告各限每秒 30 次，机器人群内状态限每分钟 30 次。
 
 
 @handler(r'^刷新群信息$', name='刷新群信息', desc='更新当前群资料', owner_only=True, group_only=True)
 async def refresh_group_info(event, match):
-    result = await event.sender.refresh_group_info(event.group_id)
+    result = await event.sender.refresh_group_info(event.group_id, allow_left=True)
     if not result['group_info'] and not result['bot_state']:
         error = json.dumps(result['errors'], ensure_ascii=False)
         return await event.reply(f'❌ 更新失败\n{error}')
@@ -404,6 +421,19 @@ async def refresh_group_info(event, match):
         f'群人数：{info.get("group_member_num", "未获取")}\n'
         f'机器人身份：{state.get("member_role", "未获取")}'
     )
+
+
+@handler(r'^查询群公告$', name='查询群公告', desc='查看当前群最近的公告和入群须知', owner_only=True, group_only=True)
+async def query_group_announces(event, match):
+    page, error = await event.sender.get_group_announces(event.group_id, limit=5, return_error=True)
+    if page is None:
+        return await event.reply(f'查询群公告失败，错误码 {error.get("err_code") or "未知"}')
+    lines = []
+    for item in page['announces']:
+        label = '入群须知' if item.get('type') == 'instruction' else '置顶公告' if item.get('pinned') else '群公告'
+        text = (item.get('content') or '').strip()
+        lines.append(f'【{label}】{text[:120] or "[图片]"}')
+    await event.reply('\n'.join(lines) or '暂无群公告或入群须知')
 
 
 @handler(r'^拒绝并拉黑\s+(\S+)\s+(\S+)$', name='拒绝并拉黑', desc='拒绝并拉黑申请人', owner_only=True, group_only=True)

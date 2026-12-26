@@ -10,6 +10,7 @@ import web.tools._bot.info as robot_info
 import web.tools._bot.restart as bot_restart
 import web.tools._config.handler as config_handler
 import web.tools._database.browser as database_browser
+import web.tools._database.import_csv as database_import
 import web.tools._market.install as _market_install
 import web.tools._market.local as _market_local
 import web.tools._market.market as _market_market
@@ -31,10 +32,12 @@ import web.ws as panel_ws
 from core.application import get_app
 from core.base import console as _console
 from core.base.config import cfg
+from core.plugin.bot_scope import use_plugin_scope
 from core.plugin.web_pages import get_page_html, get_pages, match_route
 from core.storage.log import SharedLogService
 from web.response import error, json_body, ok
 from web.tools._bots import configured_bot_payload, iter_bots, running_bot_payload
+from web.tools._message.history import logged_nudge
 from web.tools._message.shared import set_context as _msg_set_ctx
 
 log = logging.getLogger('ElainaBot.web.api')
@@ -109,6 +112,9 @@ def get_routes() -> list:
         web.post('/api/message/remarks', _(message_handler.handle_set_remark)),
         web.post('/api/message/remarks/delete', _(message_handler.handle_delete_remark)),
         web.post('/api/message/group-info/refresh', _(message_handler.handle_refresh_group_info)),
+        web.post('/api/message/group-announces', _(message_handler.handle_get_group_announces)),
+        web.get('/api/message/group-info/auto-refresh', _(message_handler.handle_group_info_auto_refresh_status)),
+        web.post('/api/message/group-info/auto-refresh', _(message_handler.handle_group_info_auto_refresh)),
         web.post('/api/message/group-roles', _(message_handler.handle_get_group_roles)),
         web.post('/api/message/user-groups', _(message_handler.handle_get_user_groups)),
         web.post('/api/message/group-members', _(message_handler.handle_get_group_members)),
@@ -214,6 +220,7 @@ def get_routes() -> list:
         web.post('/api/database/sql', _(database_browser.handle_execute_sql)),
         web.post('/api/database/delete', _(database_browser.handle_delete_rows)),
         web.post('/api/database/search', _(database_browser.handle_search_database)),
+        web.post('/api/database/import-csv', _(database_import.handle_import_csv)),
         web.post('/api/database/browse', _(database_browser.handle_browse_files)),
         web.post('/api/database/mount', _(database_browser.handle_mount_database)),
         web.post('/api/database/unmount', _(database_browser.handle_unmount_database)),
@@ -330,7 +337,11 @@ async def handle_toggle_bot(request: web.Request):
     if not appid or enabled is None:
         return error('缺少 appid 或 enabled 参数', status=400)
 
-    if not cfg.set_bot_setting(appid, 'enabled', bool(enabled)):
+    try:
+        found = cfg.set_bot_setting(appid, 'enabled', bool(enabled))
+    except OSError:
+        return error('机器人配置写入失败，请检查配置目录的可写权限和磁盘空间', status=500)
+    if not found:
         return error('未找到该机器人', status=404)
 
     # 同步等待机器人启停完成, 保证前端 fetchBots 能拿到最新状态
@@ -338,14 +349,14 @@ async def handle_toggle_bot(request: web.Request):
     sync_error = ''
     if app and app.bot_registry is not None:
         try:
-            await app.bot_registry._sync()
+            await app.bot_registry._sync(report_appid=appid)
         except Exception as e:
             log.error(f'机器人同步失败: {e}')
             sync_error = str(e)
 
     status = '启用' if enabled else '关闭'
     if sync_error:
-        return ok(message=f'机器人 {appid} 已{status} (同步异常: {sync_error})')
+        return error(f'机器人 {appid} 的配置已保存，{status}未完成: {sync_error}', status=503)
     return ok(message=f'机器人 {appid} 已{status}')
 
 
@@ -354,11 +365,11 @@ _LOG_SQL = 'SELECT * FROM log ORDER BY id DESC LIMIT 50'
 
 
 def _query_bot_logs(log_type, appid_filter, post_fn=None):
-    """从各机器人 SQLite 查询日志, 返回按 id 排序的最近 50 条 (同步, 由 executor 调用)"""
+    """合并各机器人的最近日志，按时间从早到晚返回最近 50 条。"""
     results = []
     for appid, inst in iter_bots(_bot_manager, appid_filter):
         try:
-            rows = inst.log_service.query(log_type, _LOG_SQL)
+            rows = inst.log_service.query(log_type, 'SELECT * FROM log ORDER BY timestamp DESC, id DESC LIMIT 50')
             for r in rows:
                 r['appid'] = appid
                 r['bot_name'] = getattr(inst, 'name', appid)
@@ -367,12 +378,12 @@ def _query_bot_logs(log_type, appid_filter, post_fn=None):
             results.extend(rows)
         except Exception as e:
             log.debug(f'查询机器人 {appid} 日志失败: {e}')
-    # id 是 AUTOINCREMENT, 按 (appid, id) 视为时间顺序, 取最新 50 条
-    results.sort(key=lambda r: r.get('id', 0))
+    results.sort(key=lambda r: (r['timestamp'], str(r['appid']), r['id']))
     return results[-50:]
 
 
 def _tag_direction(r):
+    r['nudge'] = logged_nudge(r)
     if r.get('direction') == 'send':
         r['is_bot'] = True
 
@@ -440,4 +451,5 @@ async def handle_ext_route(request: web.Request):
     denied = auth.authorize_request(request) if entry['auth'] else None
     if denied is not None:
         return denied
-    return await entry['handler'](request)
+    with use_plugin_scope(entry.get('_scope')):
+        return await entry['handler'](request)

@@ -14,11 +14,14 @@ from queue import Full, Queue
 
 from core.base.logger import SERVICE, get_logger, now_str
 from core.base.metrics import counter
+from core.base.retry import ExponentialBackoff
 from core.storage._schema import (
+    _COMMAND_USES_SQL,
     _INSERTS,
     _QUEUE_MAXSIZE,
     _SCHEMAS,
     DAILY_TYPES,
+    CommandUse,
     _ensure_indexes,
     _json_field,
     _migrate_data_tables,
@@ -42,13 +45,25 @@ class _ExpiredLogError(FileNotFoundError):
     """保留策略已阻止重建该日期的数据库。"""
 
 
+class PendingLogWritesError(RuntimeError):
+    """保留了未提交的日志，存储恢复后可再次调用 shutdown。"""
+
+
 class _BatchQueue(Queue):
+    has_backlog = False
+
     def take(self, limit):
         """批量出队只获取一次队列锁；锁内不解析日志或执行 SQL。"""
         with self.mutex:
             items = [self._get() for _ in range(min(limit, self._qsize()))]
+            self.has_backlog = self._qsize() > 0
             self.not_full.notify_all()
             return items
+
+    def should_drain(self, batch_size):
+        with self.mutex:
+            size = self._qsize()
+            return size > 0 and (self.has_backlog or size >= batch_size or (self.maxsize > 0 and size * 2 >= self.maxsize))
 
 
 _LOG_SLOT_TIMEOUT = 10  # 秒；期限在后续刷写时检查
@@ -125,6 +140,7 @@ class _BaseLogService:
         self._batch_size = max(int(batch_size or 0), 0)
         self._retention_days = retention_days
         self._queues = {t: _BatchQueue(maxsize=_QUEUE_MAXSIZE) for t in queue_types}
+        self._flush_queues = {t: q for t, q in self._queues.items() if t in _INSERTS}
         self._queue_lock = threading.Lock()  # 仅保护准入，不包含数据库/文件操作
         self._accepting = True
         self._expired_before = ''
@@ -286,9 +302,28 @@ class _BaseLogService:
     def _write_batch_sync(self, db_path, log_type, sql, rows):
         try:
             with self._transaction(db_path, log_type) as conn:
-                conn.executemany(sql, rows)
                 if log_type == 'message':
+                    commands = [row for row in rows if isinstance(row, CommandUse)]
+                    if commands:
+                        conn.execute(_COMMAND_USES_SQL)
+                        conn.executemany(
+                            'INSERT INTO received_commands VALUES (?,?,?,1) '
+                            'ON CONFLICT(user_id,group_id,command) DO UPDATE SET uses=uses+1',
+                            (row[:3] for row in commands),
+                        )
+                        # 计数表没有时间维度。首条命令与次数一起提交，迟到的记录按消息时间比较。
+                        conn.execute('CREATE TABLE IF NOT EXISTS first_received_command ('
+                                     'user_id TEXT PRIMARY KEY, timestamp TEXT NOT NULL, command TEXT NOT NULL) WITHOUT ROWID')
+                        conn.executemany(
+                            'INSERT INTO first_received_command VALUES (?,?,?) ON CONFLICT(user_id) DO UPDATE SET '
+                            'timestamp=excluded.timestamp, command=excluded.command WHERE excluded.timestamp<timestamp',
+                            ((row.user_id, row.timestamp, row.command) for row in commands if row.user_id and row.timestamp),
+                        )
+                        rows = [row for row in rows if not isinstance(row, CommandUse)]
+                    conn.executemany(sql, rows)
                     add_message_stats(conn, ((r[0], r[3], r[4], r[7], r[8], r[9]) for r in rows))
+                else:
+                    conn.executemany(sql, rows)
         except _ExpiredLogError:
             raise
         except Exception as e:
@@ -465,11 +500,16 @@ class _BaseLogService:
 
     async def _flush_all(self):
         # 各文件独立刷写，单个库等待写锁不推迟其他队列。
-        results = await asyncio.gather(*(self._flush_type(t) for t in self._queues), return_exceptions=True)
-        for log_type, result in zip(self._queues, results, strict=True):
+        return all((await self._flush_round(self._flush_queues)).values())
+
+    async def _flush_round(self, types):
+        results = await asyncio.gather(*(self._flush_type(t) for t in types), return_exceptions=True)
+        success = {}
+        for log_type, result in zip(types, results, strict=True):
             if isinstance(result, BaseException):
                 log.warning(f'[{self._log_tag}] 刷写失败 [{log_type}]: {result}')
-        return all(result is True for result in results)
+            success[log_type] = result is True
+        return success
 
     def _checkpoint_wal_sync(self):
         """在线 PASSIVE 检查点不等待读者；关闭连接时由 SQLite 完成回收。"""
@@ -479,14 +519,35 @@ class _BaseLogService:
                 conn.execute('PRAGMA wal_checkpoint(PASSIVE)')
 
     async def _periodic_flush(self):
+        loop = asyncio.get_running_loop()
+        interval = max(self._interval, 1)
+        due = dict.fromkeys(self._flush_queues, loop.time() + interval)
+        retries = {t: ExponentialBackoff(interval, maximum=60) for t in due}
         while not self._stop.is_set():
-            try:
-                await asyncio.wait_for(self._stop.wait(), timeout=max(self._interval, 1))
-            except TimeoutError:
-                pass
-            except asyncio.CancelledError:
-                raise
-            await self._flush_all()
+            now = loop.time()
+            delay = min(due.values(), default=now + interval) - now
+            if delay > 0:
+                try:
+                    await asyncio.wait_for(self._stop.wait(), timeout=delay)
+                    return
+                except TimeoutError:
+                    pass
+            now = loop.time()
+            ready = [t for t, when in due.items() if when <= now]
+            results = await self._flush_round(ready)
+            finished = loop.time()
+            for log_type, success in results.items():
+                # 各队列独立退避，健康队列有积压时继续刷写。
+                retry = retries[log_type]
+                if not success:
+                    due[log_type] = finished + retry.next_delay()
+                    continue
+                retry.reset()
+                queue = self._flush_queues[log_type]
+                # 取批时已积压的记录继续排空。落盘期间零星到达的新记录留到下一轮合批，
+                # 避免持续收消息时退化为每条都开事务。队列接近满载时仍立即刷写。
+                urgent = queue.should_drain(self._batch_size or 10000) if self._interval > 0 else not queue.empty()
+                due[log_type] = 0 if urgent else now + interval
             if self._wal and time.monotonic() - self._last_checkpoint >= 300:
                 self._last_checkpoint = time.monotonic()
                 await self._run_io(self._checkpoint_wal_sync)
@@ -557,8 +618,8 @@ class _BaseLogService:
     async def _start_tasks(self):
         await self._run_io(os.makedirs, self._base_dir, 0o777, True)
         self._tasks.append(asyncio.create_task(self._periodic_flush()))
-        if self._retention_days > 0:
-            self._tasks.append(asyncio.create_task(self._periodic_cleanup()))
+        # 历史库连接每天退役；保留天数只控制 _cleanup_expired 是否删除文件。
+        self._tasks.append(asyncio.create_task(self._periodic_cleanup()))
         log.debug(f'[{self._log_tag}] 日志刷写任务已启动 (间隔={self._interval}s, 保留={self._retention_days}天, 目录={self._base_dir})')
 
     async def _shutdown_base(self):
@@ -575,6 +636,16 @@ class _BaseLogService:
         return (any(not q.empty() for t, q in self._queues.items() if t in _INSERTS)
                 or any(self._pending_batches.values()) or any(self._unprepared_batches.values()))
 
+    def _pending_details(self):
+        details = []
+        for log_type in self._queues:
+            for path, rows in self._pending_batches[log_type]:
+                details.append(f'{path} ({len(rows)} 条)')
+            waiting = self._queues[log_type].qsize() + len(self._unprepared_batches[log_type])
+            if waiting and log_type in _INSERTS:
+                details.append(f'{log_type} 待分批 {waiting} 条')
+        return details
+
     async def _shutdown_inner(self):
         with self._queue_lock:
             self._accepting = False
@@ -584,7 +655,7 @@ class _BaseLogService:
         while self._has_backlog():
             if not await self._flush_all():
                 # 不把持久化失败报告成停机成功，也不无期限重试阻塞退出。
-                raise RuntimeError(f'[{self._log_tag}] 停机刷写失败，未提交批次仍保留')
+                raise PendingLogWritesError(f'[{self._log_tag}] 停机刷写失败，保留未提交批次: {", ".join(self._pending_details())}')
         while self._io_futures:
             await asyncio.gather(*tuple(self._io_futures), return_exceptions=True)
             # gather 已完成的 Future 可能不让出执行权，完成回调仍需运行。

@@ -2,11 +2,13 @@
 """拓展模块管理器 — 自动发现、依赖安装、启停管理"""
 
 import asyncio
+import contextlib
 import importlib
 import importlib.util
 import json
 import os
 import sys
+import tempfile
 from pathlib import Path
 from weakref import WeakSet
 
@@ -14,9 +16,11 @@ from core.base.context import BaseContext
 from core.base.logger import EXTENSION, get_logger, report_error
 from core.base.pip_helper import install_requirements as _install_deps
 from core.base.python_source import read_dict_assignment
+from core.base.tasks import shutdown_thread, wait_for_cleanup
 from core.module.hook import get_hook_manager
 
 log = get_logger(EXTENSION, '管理器')
+_SHUTDOWN_TIMEOUT = 3
 
 
 async def _await_if_coro(result):
@@ -36,13 +40,12 @@ _DEFAULT_MANIFEST = {
 
 
 class ModuleContext(BaseContext):
-    """模块上下文 — 继承 BaseContext, 额外提供 Hook 注册"""
+    """模块上下文，额外提供群生命周期和连接状态订阅。"""
 
-    __slots__ = ('_hooks', '_group_subscriptions', '_subscriptions_closed', '_connection_subscriptions', '_recovery_subscriptions', '_recovery_scope')
+    __slots__ = ('_group_subscriptions', '_subscriptions_closed', '_connection_subscriptions', '_recovery_subscriptions', '_recovery_scope')
 
     def __init__(self, name, module_dir, hook_manager):
-        super().__init__(name, module_dir, EXTENSION)
-        self._hooks = hook_manager
+        super().__init__(name, module_dir, EXTENSION, hook_manager)
         # 绑定安装槽位而非展示名；入口 symlink 切换版本后仍属于同一模块。
         module_path = Path(module_dir)
         # 先按真实文件系统解析父路径，不能先折叠 symlink/..。
@@ -131,28 +134,12 @@ class ModuleContext(BaseContext):
             raise RuntimeError('module context is unloaded')
         self._hooks.register_sensitive_input_handler(operation, callback, _token=self)
 
-    def hook(self, hook_name, *, priority=100):
-        """装饰器注册 hook: @ctx.hook('before_send')"""
-
-        def decorator(func):
-            self.register_hook(hook_name, func, priority=priority)
-            return func
-
-        return decorator
-
     def register_hook(self, hook_name, callback, *, priority=100):
         """直接注册 hook 回调 (非装饰器方式)；归属本上下文实例，模块卸载或启用失败时只注销本实例的回调"""
         if self._subscriptions_closed:
             raise RuntimeError('module context is unloaded')
         self._hooks.register(hook_name, callback, owner=self.name, priority=priority, _token=self)
 
-    async def emit(self, hook_name, *args, **kwargs):
-        """触发一个 hook (广播模式)"""
-        await self._hooks.emit(hook_name, *args, **kwargs)
-
-    async def pipeline(self, hook_name, data):
-        """触发一个 hook (管道模式, 可修改/拦截数据)"""
-        return await self._hooks.pipeline(hook_name, data)
 
 
 class ModuleInfo:
@@ -199,6 +186,7 @@ class ModuleManager:
         self._hook_manager = hook_manager or get_hook_manager()
         self._modules = {}  # {name: ModuleInfo}
         self._lock = asyncio.Lock()
+        self._closing = False
         self._enabled_file = os.path.join(self._dir, 'modules_enabled.json')
         self._enabled_map = self._load_enabled_map()  # {name: bool}
 
@@ -243,6 +231,18 @@ class ModuleManager:
         self._modules[name] = info
         return info
 
+    def forget_stopped(self, name):
+        """安装回滚后丢弃已停用版本的发现信息。"""
+        if not self.is_enabled(name):
+            self._modules.pop(name, None)
+
+    @staticmethod
+    def _forget_imports(name):
+        package = f'modules.{name}'
+        for key in tuple(sys.modules):
+            if key == package or key.startswith(package + '.'):
+                sys.modules.pop(key, None)
+
     # ==================== 持久化开关 ====================
 
     def _load_enabled_map(self):
@@ -256,23 +256,32 @@ class ModuleManager:
         except Exception:
             return {}
 
-    def _save_enabled_map(self):
-        """保存 modules_enabled.json"""
-        os.makedirs(os.path.dirname(self._enabled_file), exist_ok=True)
-        try:
-            with open(self._enabled_file, 'w', encoding='utf-8') as f:
-                json.dump(self._enabled_map, f, ensure_ascii=False, indent=2)
-        except Exception as e:
-            log.warning(f'保存模块开关状态失败: {e}')
-
     def is_module_enabled_persist(self, name):
         """查询模块是否在持久化配置中标记为启用 (默认 False)"""
         return self._enabled_map.get(name, False)
 
     def set_module_enabled_persist(self, name, enabled):
         """设置模块持久化开关状态"""
-        self._enabled_map[name] = bool(enabled)
-        self._save_enabled_map()
+        enabled = bool(enabled)
+        if self._enabled_map.get(name) is enabled:
+            return True
+        updated = {**self._enabled_map, name: enabled}
+        temp_path = None
+        try:
+            os.makedirs(self._dir, exist_ok=True)
+            with tempfile.NamedTemporaryFile('w', encoding='utf-8', dir=self._dir, delete=False) as file:
+                temp_path = file.name
+                json.dump(updated, file, ensure_ascii=False, indent=2)
+            os.replace(temp_path, self._enabled_file)
+            self._enabled_map = updated
+            return True
+        except OSError as exc:
+            log.warning(f'保存模块开关状态失败: {exc}')
+            return False
+        finally:
+            if temp_path:
+                with contextlib.suppress(OSError):
+                    os.unlink(temp_path)
 
     # ==================== 自动启动 ====================
 
@@ -282,12 +291,9 @@ class ModuleManager:
         if not to_start:
             log.info('无已启用模块, 跳过启动')
             return
-        tasks = [_install_deps(n, self._modules[n].module_dir, skip_if_met=True, no_cache=True) for n in to_start]
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
         for name in to_start:
             try:
-                await self.enable(name, _skip_deps=True)
+                await self.enable(name)
             except Exception as e:
                 report_error(EXTENSION, name, e)
 
@@ -331,7 +337,7 @@ class ModuleManager:
                 ctx._close_subscriptions()
                 self._hook_manager._unregister_token(ctx)
             info.ctx = info.module = None
-            sys.modules.pop(f'modules.{name}', None)
+            self._forget_imports(name)
             if not isinstance(e, Exception):
                 log.warning(f'{self._label(info)} 启用中断: {type(e).__name__}')
                 raise
@@ -346,7 +352,8 @@ class ModuleManager:
         name = info.name
         previous = self._enabled_map.get(name)
         try:
-            self.set_module_enabled_persist(name, True)
+            if not self.set_module_enabled_persist(name, True):
+                raise RuntimeError("无法保存模块启用标记")
         except Exception as e:
             if previous is None:
                 self._enabled_map.pop(name, None)
@@ -379,7 +386,7 @@ class ModuleManager:
             report_error(EXTENSION, name, e)
         self._hook_manager._unregister_token(info.ctx)
         info.instance = info.ctx = None
-        sys.modules.pop(f'modules.{name}', None)
+        self._forget_imports(name)
         if _persist:
             self.set_module_enabled_persist(name, False)
             log.info(f'模块 [{info.display_name or name}] 已禁用')
@@ -410,7 +417,8 @@ class ModuleManager:
                 return False
 
             # 启动失败时仍保留启用意图，环境修复后可在下次启动重试。
-            self.set_module_enabled_persist(name, True)
+            if not self.set_module_enabled_persist(name, True):
+                raise RuntimeError("无法保存模块启用标记")
             return await self._enable_locked(name, False, _persist=False)
 
     # ==================== 查询 ====================
@@ -455,6 +463,16 @@ class ModuleManager:
     # ==================== 内部 ====================
 
     @staticmethod
+    def inspect_directory(mod_dir):
+        """静态校验运行入口，并读取元数据；setup 和元数据均为可选。"""
+        entry = ModuleManager._find_entry(mod_dir)
+        if entry is None:
+            return None
+        with open(entry, 'rb') as source:
+            compile(source.read(), entry, 'exec', dont_inherit=True)
+        return ModuleManager._read_manifest(mod_dir)
+
+    @staticmethod
     def _is_module_name(name):
         """仅接受 modules/ 下的单级目录名，拒绝 ./.. 与路径分隔符。"""
         return isinstance(name, str) and bool(name) and not name.startswith('_') and name not in ('.', '..') and not any(c in name for c in ('/', '\\', '\0'))
@@ -491,11 +509,39 @@ class ModuleManager:
         entry = os.path.join(mod_dir, 'main.py')
         return read_dict_assignment(entry, '__module_meta__') or dict(_DEFAULT_MANIFEST)
 
+    @staticmethod
+    async def _shutdown_hook(teardown):
+        if asyncio.iscoroutinefunction(teardown):
+            await teardown()
+        else:
+            await _await_if_coro(await shutdown_thread(teardown))
+
     async def shutdown(self):
-        """关闭所有已启用模块 (不改变持久化状态, 重启后按用户设置恢复)"""
-        running = [n for n, i in self._modules.items() if i.instance is not None]
-        display_names = [self._modules[n].display_name or n for n in running]
-        for name in running:
-            await self.disable(name, _persist=False)
+        """在锁内摘除模块，逐个在锁外执行清理。保留持久化的启用状态。"""
+        self._closing = True
+        display_names = []
+        for name in tuple(self._modules):
+            # 等待已经开始的手动启停。锁超时应上报，不能把仍启用的模块当作已停止。
+            async with asyncio.timeout(_SHUTDOWN_TIMEOUT), self._lock:
+                info = self._modules.get(name)
+                if not info or info.instance is None:
+                    continue
+                display_name = info.display_name or name
+                info.ctx._close_subscriptions()
+                self._hook_manager.unregister_module(display_name)
+                module = info.module
+                info.module = info.instance = info.ctx = None
+            try:
+                # 支持进程退出时立即释放连接池。热重载、手动停用仍调用原 teardown。
+                teardown = getattr(module, 'teardown_on_shutdown', None) or getattr(module, 'teardown', None)
+                if teardown:
+                    await wait_for_cleanup(self._shutdown_hook(teardown), _SHUTDOWN_TIMEOUT)
+                display_names.append(display_name)
+            except TimeoutError:
+                log.warning('模块 [%s] 停机超时，继续关闭其他模块', display_name)
+            except Exception as exc:
+                report_error(EXTENSION, name, exc)
+            finally:
+                self._forget_imports(name)
         if display_names:
             log.info(f'已停止 {len(display_names)} 个模块: {", ".join(display_names)}')

@@ -431,7 +431,7 @@ async def test_market_auto_enable_refreshes_running_module(api_client, auth_cook
     assert await mm.enable('probe58_mkt')
 
     env.write_module('probe58_mkt', version='2.0.0')
-    await market_install._auto_enable_module('probe58_mkt')
+    assert await mm.refresh_and_enable('probe58_mkt')
     assert mm.get('probe58_mkt')['version'] == '2.0.0'
     assert [e for e in env.events() if e.startswith(('setup', 'teardown'))] == [
         'setup:probe58_mkt:1.0.0',
@@ -615,7 +615,12 @@ async def test_symlinked_module_dir_still_enables(api_client, auth_cookies, env)
     os.makedirs(os.path.dirname(real))
     env.write_module('probe58_link')
     os.rename(os.path.join(env.modules_dir, 'probe58_link'), real)
-    os.symlink(real, os.path.join(env.modules_dir, 'probe58_link'))
+    try:
+        os.symlink(real, os.path.join(env.modules_dir, 'probe58_link'), target_is_directory=True)
+    except OSError as exc:
+        if getattr(exc, 'winerror', None) == 1314:
+            pytest.skip('Windows requires permission to create directory symlinks')
+        raise
 
     status, data = await toggle(api_client, auth_cookies, 'probe58_link')
     assert data['success'] is True, data
@@ -651,6 +656,13 @@ async def test_windows_drive_relative_alias_rejected_under_ntpath(api_client, au
         def isfile(self, path):
             return real_os.path.isfile(physical_path(path))
 
+    named_temp = manager_mod.tempfile.NamedTemporaryFile
+
+    def mapped_temp(*args, **kwargs):
+        kwargs['dir'] = physical_path(kwargs['dir'])
+        return named_temp(*args, **kwargs)
+
+    monkeypatch.setattr(manager_mod.tempfile, 'NamedTemporaryFile', mapped_temp)
     mm._dir = logical
     read, spec = manager_mod.read_dict_assignment, importlib.util.spec_from_file_location
 
@@ -660,7 +672,8 @@ async def test_windows_drive_relative_alias_rejected_under_ntpath(api_client, au
         return spec(mod_name, physical_path(location), **kwargs)
 
     fake_os = SimpleNamespace(
-        path=WinPath(), listdir=lambda p: real_os.listdir(physical_path(p)), makedirs=lambda p, **kw: real_os.makedirs(physical_path(p), **kw)
+        path=WinPath(), replace=real_os.replace, unlink=real_os.unlink,
+        listdir=lambda p: real_os.listdir(physical_path(p)), makedirs=lambda p, **kw: real_os.makedirs(physical_path(p), **kw)
     )
     monkeypatch.setattr(manager_mod, 'os', fake_os)
     monkeypatch.setattr(manager_mod, 'read_dict_assignment', lambda p, *a: read(physical_path(p), *a))

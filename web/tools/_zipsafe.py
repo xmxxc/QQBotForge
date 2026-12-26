@@ -1,10 +1,28 @@
 """Web 面板 zip 安全解压工具。"""
 
+import asyncio
 import os
 import shutil
 import stat
 import tempfile
 import zipfile
+from collections.abc import Iterator
+from contextlib import contextmanager
+from weakref import WeakValueDictionary
+
+_install_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+
+
+def extension_install_lock(directory) -> asyncio.Lock:
+    key = os.path.normcase(os.path.realpath(directory))
+    lock = _install_locks.get(key)
+    if lock is None:
+        lock = _install_locks[key] = asyncio.Lock()
+    return lock
+
+
+class InstallationRecoveryError(RuntimeError):
+    """磁盘拒绝恢复，旧安装保留在诊断消息给出的位置。"""
 
 
 def is_within(base_dir: str, target: str) -> bool:
@@ -82,26 +100,61 @@ def safe_extractall(zf: zipfile.ZipFile, dest_dir: str) -> None:
                 shutil.copyfileobj(src, dst, length=1024 * 1024)
 
 
-def replace_dir_from_zip(zf: zipfile.ZipFile, target_dir: str, top_dir: str = '') -> None:
-    parent = os.path.dirname(target_dir)
-    stage = tempfile.mkdtemp(prefix='__update-', dir=parent)
-    backup_dir = backup_target = None
+@contextmanager
+def staged_zip(zf: zipfile.ZipFile, parent_dir: str) -> Iterator[str]:
+    """在目标目录所在文件系统暂存完整安装包，以便切换前检查。"""
+    stage = tempfile.mkdtemp(prefix='__update-', dir=parent_dir)
     try:
         safe_extractall(zf, stage)
-        source = os.path.join(stage, top_dir) if top_dir else stage
-        if top_dir and not os.path.isdir(source):
-            raise ValueError(f'压缩包缺少顶层目录: {top_dir!r}')
-        if os.path.exists(target_dir):
-            backup_dir = tempfile.mkdtemp(prefix='__update-old-', dir=parent)
-            backup_target = os.path.join(backup_dir, os.path.basename(os.path.normpath(target_dir)))
-            shutil.move(target_dir, backup_target)
-        shutil.move(source, target_dir)
-    except Exception:
-        if backup_target:
-            remove_path(target_dir, ignore_errors=True)
-            if os.path.exists(backup_target) and not os.path.exists(target_dir):
-                shutil.move(backup_target, target_dir)
-        raise
+        yield stage
     finally:
         remove_path(stage, ignore_errors=True)
+
+
+@contextmanager
+def installed_path(source: str, target_dir: str, *, retired: list[str] | None = None) -> Iterator[None]:
+    """暂存目录切换成功后保留旧安装，直到调用方完成启用。"""
+    backup_dir = backup_target = None
+    if os.path.lexists(target_dir):
+        backup_dir = tempfile.mkdtemp(prefix='__update-old-', dir=os.path.dirname(target_dir))
+        backup_target = os.path.join(backup_dir, os.path.basename(os.path.normpath(target_dir)))
+        try:
+            os.rename(target_dir, backup_target)
+        except BaseException:
+            remove_path(backup_dir, ignore_errors=True)
+            raise
+
+    installed = False
+    try:
+        os.rename(source, target_dir)
+        installed = True
+        yield
+    except BaseException:
+        try:
+            if installed:
+                os.rename(target_dir, source)
+            if backup_target is not None:
+                os.rename(backup_target, target_dir)
+        except OSError as exc:
+            recovery = f'原目录保留在 {backup_target}' if backup_target else f'需要清理 {target_dir}'
+            raise InstallationRecoveryError(f'恢复安装失败，{recovery}') from exc
         remove_path(backup_dir, ignore_errors=True)
+        raise
+
+    if backup_dir and retired is not None:
+        retired.append(backup_dir)
+    else:
+        remove_path(backup_dir, ignore_errors=True)
+
+
+def replace_staged_dir(source: str, target_dir: str) -> None:
+    with installed_path(source, target_dir):
+        pass
+
+
+def replace_dir_from_zip(zf: zipfile.ZipFile, target_dir: str, top_dir: str = '') -> None:
+    with staged_zip(zf, os.path.dirname(target_dir)) as stage:
+        source = os.path.join(stage, top_dir) if top_dir else stage
+        if not is_within(stage, source) or not os.path.isdir(source):
+            raise ValueError(f'压缩包缺少顶层目录: {top_dir!r}')
+        replace_staged_dir(source, target_dir)
