@@ -47,6 +47,9 @@ class Gateway:
     async def get_token(self):
         return 'fake-token'
 
+    async def get_api_resource(self, url, *, required):
+        return True, (await self.get(url)).json()
+
     async def get_client(self):
         return self
 

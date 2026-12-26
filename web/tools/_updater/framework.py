@@ -1,4 +1,4 @@
-"""Manual, CI-gated Git updates for this repository's personal deployments."""
+"""Manual, CI-gated Git updates for this distribution."""
 
 import asyncio
 import contextlib
@@ -18,6 +18,7 @@ from uuid import uuid4
 import aiohttp
 
 from core.application import get_app
+from core.base.distribution import PERSONAL_FILE, RECOVERY_REMINDER
 from web.tools._updater.shared import GITHUB_API_URL, GITHUB_BRANCH, GITHUB_REPO, GITHUB_URL, log
 from web.tools._updater.supervisor import (
     ACTIVE,
@@ -37,7 +38,6 @@ from web.tools._updater.supervisor import (
 )
 
 _SHA_RE = re.compile(r'[0-9a-f]{8,40}')
-RECOVERY_REMINDER = '重启后请确认群成员并使用「群状态 恢复」重建群状态。'
 _WS_OK_PHASES = {'ready', 'recovering', 'replay_complete'}
 _FETCH_REF = f'refs/remotes/qqbotforge-updates/{GITHUB_BRANCH}'
 
@@ -145,7 +145,7 @@ class FrameworkUpdater:
         return 'git' if not root.returncode and Path(root.stdout.strip()).resolve() == self.base_dir else 'non_git'
 
     def _fetch(self):
-        """Fetch personal in a throwaway repository, then import only its objects.
+        """Fetch the release branch in a throwaway repository, then import only its objects.
 
         The deployment repository's configuration (remotes, URL rewrites,
         proxies, extra headers, credential helpers, includes) never takes part
@@ -178,13 +178,21 @@ class FrameworkUpdater:
             tip = run(*git, 'rev-parse', '--verify', f'refs/heads/{GITHUB_BRANCH}^{{commit}}')
             tree = run(*git, 'rev-parse', '--verify', f'{tip}^{{tree}}')
             if self._run_git('cat-file', '-e', f'{tip}^{{commit}}').returncode:
-                bundle = Path(scratch, 'personal.bundle')
+                bundle = Path(scratch, 'release.bundle')
                 run(*git, 'bundle', 'create', str(bundle), f'refs/heads/{GITHUB_BRANCH}', *(['^refs/heads/base'] if head else []))
                 self._git('bundle', 'unbundle', str(bundle))
         if self._git('rev-parse', '--verify', f'{tip}^{{tree}}') != tree:
             raise RuntimeError('导入的提交与获取结果不一致')
+        self._verify_distribution(head)
+        self._verify_distribution(tip)
         self._git('update-ref', _FETCH_REF, tip)
         return tip
+
+    def _verify_distribution(self, sha):
+        # A local file or a merged ancestor must not switch the deployment's update channel.
+        personal = bool(self._git('ls-tree', '--name-only', sha, '--', PERSONAL_FILE))
+        if personal != (GITHUB_BRANCH == 'personal'):
+            raise RuntimeError(f'提交与当前 {GITHUB_BRANCH} 发行版不匹配，拒绝跨版本更新')
 
     def _ancestor(self, old, target):
         return self._run_git('merge-base', '--is-ancestor', old, target).returncode == 0
@@ -207,9 +215,9 @@ class FrameworkUpdater:
             return await response.json()
 
     async def _ci_status(self, sha):
-        """Require this SHA's personal push CI, never a PR merge or unrelated check."""
+        """Require this SHA's release branch push CI, never a PR merge or unrelated check."""
         try:
-            runs = await self._fetch_api(f'/actions/workflows/ci.yml/runs?head_sha={sha}&branch=personal&event=push&per_page=100')
+            runs = await self._fetch_api(f'/actions/workflows/ci.yml/runs?head_sha={sha}&branch={GITHUB_BRANCH}&event=push&per_page=100')
             candidates = [
                 r
                 for r in runs['workflow_runs']
@@ -384,11 +392,12 @@ class FrameworkUpdater:
         state = {}
         old = self._current_sha()
         try:
-            self._report('preparing', '正在获取 personal 并验证提交和 CI', 5)
+            self._report('preparing', f'正在获取 {GITHUB_BRANCH} 并验证提交和 CI', 5)
             tip = await asyncio.to_thread(self._fetch)
             target = self._git('rev-parse', '--verify', f'{version}^{{commit}}')
             if old == target or not self._ancestor(old, target) or not self._ancestor(target, tip):
-                raise RuntimeError('目标必须属于 personal 且是当前 HEAD 的严格后续提交')
+                raise RuntimeError(f'目标必须属于 {GITHUB_BRANCH} 且是当前 HEAD 的严格后续提交')
+            self._verify_distribution(target)
             ci = await self._ci_status(target)
             if ci['status'] != 'success':
                 raise RuntimeError(f'目标提交 CI 未成功（{ci["status"]}），拒绝更新')
@@ -492,7 +501,7 @@ class FrameworkUpdater:
         return await self.update_to_latest(skip_backup=skip_backup, auto_restart=auto_restart)
 
     def update_from_upload(self, *args, **kwargs):
-        return {'success': False, 'message': '上传覆盖更新已禁用，请使用 personal Git 提交'}
+        return {'success': False, 'message': f'上传覆盖更新已禁用，请使用 {GITHUB_BRANCH} Git 提交'}
 
     def _trigger_restart(self, app, guard, state, lock_fd):
         import psutil

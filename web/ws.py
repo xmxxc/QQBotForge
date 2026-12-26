@@ -4,12 +4,14 @@ import asyncio
 import contextlib
 import json
 import logging
+import threading
 from collections import deque
-from datetime import datetime
 
 from aiohttp import WSMsgType, web
 
 import web.auth as auth
+from core.base.logger import now_str
+from core.base.metrics import counter
 from core.base.tasks import spawn
 
 log = logging.getLogger('ElainaBot.web.ws')
@@ -27,8 +29,11 @@ class WSBroadcast:
     def __init__(self):
         self._clients: set = set()
         self._sse_queues: set = set()
+        self._sse_tasks: set[asyncio.Task] = set()
         self._loop: asyncio.AbstractEventLoop | None = None
-        self._pending = deque()
+        self._pending = deque(maxlen=_BROADCAST_QUEUE_MAX)
+        self._lock = threading.Lock()
+        self._active = False
         self._drain_task = None
 
     @property
@@ -49,6 +54,8 @@ class WSBroadcast:
         payload = json.dumps({'type': msg_type, 'data': data}, ensure_ascii=False, default=str)
         # WebSocket
         async def send(ws):
+            if ws not in self._clients:
+                return
             try:
                 async with asyncio.timeout(_WS_SEND_TIMEOUT):
                     await ws.send_str(payload)
@@ -65,49 +72,63 @@ class WSBroadcast:
             with contextlib.suppress(Exception):
                 q.put_nowait(payload)
 
-    def _enqueue(self, msg_type: str, data: dict):
-        if not self.has_clients():
-            return
-        if len(self._pending) >= _BROADCAST_QUEUE_MAX:
-            self._pending.popleft()
-        self._pending.append((msg_type, data))
-        if self._drain_task is None or self._drain_task.done():
+    def _start_drain(self):
+        if self._loop is asyncio.get_running_loop() and self._drain_task is None:
             self._drain_task = asyncio.create_task(self._drain())
+            self._drain_task.add_done_callback(self._drain_finished)
 
     async def _drain(self):
-        try:
-            while self._pending and self.has_clients():
+        while self.has_clients():
+            with self._lock:
+                if not self._pending:
+                    return
                 msg_type, data = self._pending.popleft()
-                await self.broadcast(msg_type, data)
-        finally:
+            await self.broadcast(msg_type, data)
+
+    def _drain_finished(self, task):
+        if not task.cancelled() and (exc := task.exception()) is not None:
+            log.error('面板广播失败: %r', exc)
+        if task is not self._drain_task:
+            return
+        self._drain_task = None
+        with self._lock:
             if not self.has_clients():
                 self._pending.clear()
-            self._drain_task = None
+            self._active = bool(self._pending)
+            if self._active:
+                self._loop.call_soon(self._start_drain)
 
     def schedule_broadcast(self, msg_type: str, data: dict):
         """把广播放入单一有界发送队列，避免每条日志创建一个 Task。"""
         if not self.has_clients():
             return
-        current_loop = None
-        with contextlib.suppress(RuntimeError):
-            current_loop = asyncio.get_running_loop()
-        loop = self._loop or current_loop
-        if loop is None or loop.is_closed():
-            return
-        if self._loop is None:
-            self._loop = loop
-        if current_loop is loop:
-            self._enqueue(msg_type, data)
-        else:
-            with contextlib.suppress(RuntimeError):
-                loop.call_soon_threadsafe(self._enqueue, msg_type, data)
+        with self._lock:
+            if not self.has_clients():
+                return
+            if self._loop is None:
+                try:
+                    self._loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    return
+            if self._loop.is_closed():
+                return
+            if len(self._pending) == self._pending.maxlen:
+                counter('panel_broadcast_dropped')
+            self._pending.append((msg_type, data))
+            if not self._active:
+                self._active = True
+                try:
+                    self._loop.call_soon_threadsafe(self._start_drain)
+                except RuntimeError:
+                    self._pending.clear()
+                    self._active = False
 
     def push_log(self, log_type: str, entry: dict):
         """实时推送日志到面板 (进入有界发送队列)"""
         if not self.has_clients():
             return
         if 'timestamp' not in entry:
-            entry['timestamp'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+            entry['timestamp'] = now_str()
         self.schedule_broadcast('new_log', {'log_type': log_type, **entry})
 
     def push_system_info(self, data: dict):
@@ -120,20 +141,23 @@ class WSBroadcast:
         """清理所有连接 (用于测试隔离)"""
         if self._drain_task and not self._drain_task.done():
             self._drain_task.cancel()
-        self._clients.clear()
-        self._sse_queues.clear()
-        self._pending.clear()
+        self._drain_task = None
+        for task in self._sse_tasks:
+            task.cancel()
+        self._sse_tasks.clear()
+        with self._lock:
+            self._clients.clear()
+            self._sse_queues.clear()
+            self._pending.clear()
+            self._active = False
+            self._loop = None
 
     def shutdown(self):
         """服务器关闭时主动断开所有面板连接, 避免阻塞 runner.shutdown()"""
         for ws in list(self._clients):
             with contextlib.suppress(Exception, RuntimeError):
                 spawn(ws.close(code=1001, message=b'Server shutdown'))
-        self._clients.clear()
-        self._sse_queues.clear()
-        self._pending.clear()
-        if self._drain_task and not self._drain_task.done():
-            self._drain_task.cancel()
+        self.clear()
 
 
 # 模块级单例
@@ -182,26 +206,32 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
     # 禁用 permessage-deflate: 部分代理/加速层无法正确转发压缩帧, 会导致浏览器报 Invalid frame header
     ws = web.WebSocketResponse(heartbeat=30, compress=False)
     await ws.prepare(request)
-    _broadcast._loop = asyncio.get_running_loop()
-    _broadcast.clients.add(ws)
-    log.debug(f'面板 WebSocket 已连接 ({len(_broadcast.clients)} clients)')
 
-    try:
-        # 通知前端已连接, 初始数据由前端通过 API 获取
-        await ws.send_json({'type': 'init', 'data': {}})
-
-        async for msg in ws:
-            if msg.type == WSMsgType.TEXT:
-                try:
-                    data = json.loads(msg.data)
-                    await _handle_client_msg(ws, data)
-                except json.JSONDecodeError:
-                    pass
-            elif msg.type in (WSMsgType.ERROR, WSMsgType.CLOSE):
-                break
-    finally:
+    def disconnect():
         _broadcast.clients.discard(ws)
-        log.debug(f'面板 WebSocket 已断开 ({len(_broadcast.clients)} clients)')
+        spawn(ws.close(code=1008, message=b'Session ended'))
+
+    with auth.watch_session(request, disconnect) as active:
+        if not active:
+            await ws.close(code=1008)
+            return ws
+        _broadcast._loop = asyncio.get_running_loop()
+        _broadcast.clients.add(ws)
+        log.debug(f'面板 WebSocket 已连接 ({len(_broadcast.clients)} clients)')
+        try:
+            await ws.send_json({'type': 'init', 'data': {}})
+            async for msg in ws:
+                if msg.type == WSMsgType.TEXT:
+                    try:
+                        data = json.loads(msg.data)
+                        await _handle_client_msg(ws, data)
+                    except json.JSONDecodeError:
+                        pass
+                elif msg.type in (WSMsgType.ERROR, WSMsgType.CLOSE):
+                    break
+        finally:
+            _broadcast.clients.discard(ws)
+            log.debug(f'面板 WebSocket 已断开 ({len(_broadcast.clients)} clients)')
 
     return ws
 
@@ -226,25 +256,42 @@ async def handle_sse(request: web.Request) -> web.StreamResponse:
     await resp.prepare(request)
 
     queue: asyncio.Queue[str] = asyncio.Queue(maxsize=256)
-    _broadcast._loop = asyncio.get_running_loop()
-    _broadcast.sse_queues.add(queue)
-    log.debug(f'SSE 客户端已连接 (WS:{len(_broadcast.clients)} SSE:{len(_broadcast.sse_queues)})')
+    stream_task = asyncio.current_task()
+    assert stream_task is not None
 
-    try:
-        # 发送初始连接确认
-        await resp.write(b'data: {"type":"init","data":{}}\n\n')
-        while True:
-            try:
-                payload = await asyncio.wait_for(queue.get(), timeout=25)
-                await resp.write(f'data: {payload}\n\n'.encode())
-            except TimeoutError:
-                await resp.write(b': keepalive\n\n')
-    except asyncio.CancelledError:
-        pass  # 客户端断开时 aiohttp 会取消 handler
-    except Exception as e:
-        log.debug(f'SSE 连接异常: {e}')
-    finally:
+    def disconnect():
         _broadcast.sse_queues.discard(queue)
-        log.debug(f'SSE 客户端已断开 (WS:{len(_broadcast.clients)} SSE:{len(_broadcast.sse_queues)})')
+        # 停止正在等待队列或网络写入的流，随后由 aiohttp 正常结束响应。
+        stream_task.cancel()
+
+    async def write(chunk):
+        async with asyncio.timeout(_WS_SEND_TIMEOUT):
+            await resp.write(chunk)
+
+    with auth.watch_session(request, disconnect) as active:
+        if not active:
+            return resp
+        _broadcast._loop = asyncio.get_running_loop()
+        _broadcast.sse_queues.add(queue)
+        _broadcast._sse_tasks.add(stream_task)
+        log.debug(f'SSE 客户端已连接 (WS:{len(_broadcast.clients)} SSE:{len(_broadcast.sse_queues)})')
+        try:
+            await write(b'data: {"type":"init","data":{}}\n\n')
+            while queue in _broadcast.sse_queues:
+                try:
+                    async with asyncio.timeout(25):
+                        payload = await queue.get()
+                except TimeoutError:
+                    await write(b': keepalive\n\n')
+                else:
+                    await write(f'data: {payload}\n\n'.encode())
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            log.debug(f'SSE 连接异常: {e}')
+        finally:
+            _broadcast.sse_queues.discard(queue)
+            _broadcast._sse_tasks.discard(stream_task)
+            log.debug(f'SSE 客户端已断开 (WS:{len(_broadcast.clients)} SSE:{len(_broadcast.sse_queues)})')
 
     return resp

@@ -5,10 +5,11 @@ import re
 import socket
 from datetime import datetime
 from http.cookies import CookieError, SimpleCookie
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import aiohttp
 
+from core.network.api_errors import is_api_error, report_api_error
 from web.tools._bot.qq_http import (
     _BASE_HEADERS,
     _BOT_HEADERS,
@@ -71,6 +72,19 @@ _HTML_RE = re.compile(r'<[^>]+>')
 _URL_RE = re.compile(r'https?://[^\s]+')
 _DETAIL_RE = re.compile(r'\[查看详情\]\(')
 
+
+def _record_openapi_error(method, url, result, status, data=None):
+    # 新旧开放平台的错误码可能位于顶层，也可能在 common、res 或 data 内。
+    failed = is_api_error(result) or (status is not None and status >= 400)
+    if not failed and isinstance(result, dict):
+        failed = any(is_api_error(result.get(key)) for key in ('common', 'res', 'data'))
+    if failed:
+        params = parse_qs(urlsplit(url).query)
+        payload = data if isinstance(data, dict) else {}
+        appid = payload.get('bot_appid') or payload.get('appid') or params.get('bot_appid', [''])[0]
+        report_api_error(method, url, result, status=status, appid=appid, module='QQ 开放平台')
+
+
 class QQBotAPI:
     __slots__ = ()
 
@@ -88,6 +102,7 @@ class QQBotAPI:
     _decode = staticmethod(decode_body)
 
     async def _request(self, method, url, uin='', quid='', ticket='', data=None, extra_headers=None, return_cookies=False):
+        status = None
         try:
             headers = _BASE_HEADERS.copy()
             if uin or quid or ticket:
@@ -98,56 +113,70 @@ class QQBotAPI:
             async with aiohttp.ClientSession(timeout=_TIMEOUT, connector=conn) as session:
                 if method == 'GET':
                     async with session.get(url, headers=headers) as resp:
+                        status = resp.status
                         raw = await resp.read()
                         cookies = {k: m.value for k, m in resp.cookies.items()} if return_cookies else {}
                 else:
                     async with session.post(url, json=data, headers=headers) as resp:
+                        status = resp.status
                         raw = await resp.read()
                         cookies = {k: m.value for k, m in resp.cookies.items()} if return_cookies else {}
             body = json.loads(self._decode(raw))
-            return (body, cookies) if return_cookies else body
         except Exception as e:
-            err = {'code': 500, 'msg': f'请求失败: {e}'}
-            return (err, {}) if return_cookies else err
+            body, cookies = {'code': 500, 'msg': f'请求失败: {e}'}, {}
+        _record_openapi_error(method, url, body, status, data)
+        return (body, cookies) if return_cookies else body
 
     async def v2_request(self, method, path, cookie='', skey='', data=None, params=None):
         """新版开放平台 v2 接口代理请求, 返回 QQ 原始 JSON"""
         host = 'bot.q.qq.com' if path.startswith('/cgi-bin/') else 'q.qq.com'
         url = f'https://{host}{path}'
         query = dict(params or {})
-        if skey:
-            query.setdefault('bkn', qq_bkn(skey))
-        if query:
-            url += ('&' if '?' in url else '?') + urlencode(query)
+        query.setdefault('bkn', qq_bkn(skey))
+        url += ('&' if '?' in url else '?') + urlencode(query)
         extra = dict(_BOT_HEADERS if host == 'bot.q.qq.com' else _QQ_HEADERS)
         extra['Referer'] = 'https://q.qq.com/qqbot/dashboard/'
+        status = None
         try:
             headers = _BASE_HEADERS.copy()
             headers.update(extra)
             if cookie:
                 headers['Cookie'] = cookie
             conn = aiohttp.TCPConnector(family=socket.AF_INET)
-            async with aiohttp.ClientSession(timeout=_TIMEOUT, connector=conn) as session:
-                if method.upper() == 'GET':
-                    async with session.get(url, headers=headers) as resp:
-                        raw = await resp.read()
-                        ctype = resp.headers.get('Content-Type', '')
-                        disp = resp.headers.get('Content-Disposition', '')
-                else:
-                    async with session.post(url, json=data, headers=headers) as resp:
-                        raw = await resp.read()
-                        ctype = resp.headers.get('Content-Type', '')
-                        disp = resp.headers.get('Content-Disposition', '')
-            if 'application/json' not in ctype and ('text/csv' in ctype or 'octet-stream' in ctype or 'spreadsheet' in ctype or disp):
+            request_method = 'GET' if method.upper() == 'GET' else 'POST'
+            async with (
+                aiohttp.ClientSession(timeout=_TIMEOUT, connector=conn) as session,
+                session.request(request_method, url, headers=headers, json=data if request_method == 'POST' else None) as resp,
+            ):
+                raw = await resp.read()
+                status = resp.status
+                ctype = resp.headers.get('Content-Type', '')
+                disp = resp.headers.get('Content-Disposition', '')
+            mime = ctype.lower()
+            if 200 <= status < 300 and 'application/json' not in mime and ('text/csv' in mime or 'octet-stream' in mime or 'spreadsheet' in mime or disp):
                 return {'_binary': True, 'content': raw, 'content_type': ctype or 'application/octet-stream', 'disposition': disp}
-            return json.loads(self._decode(raw))
+            body = self._decode(raw).lstrip('\ufeff')
+            try:
+                result = json.loads(body)
+            except json.JSONDecodeError:
+                if not body.strip():
+                    response_type = '空响应'
+                elif 'text/html' in mime or body.lstrip().lower().startswith(('<html', '<!doctype html')):
+                    response_type = 'HTML 页面'
+                else:
+                    response_type = '非 JSON 响应'
+                result = {
+                    'retcode': status if status >= 400 else 502,
+                    'msg': f'QQ 开放平台响应异常（HTTP {status}，{response_type}）',
+                    'upstream_http_status': status,
+                }
         except Exception as e:
-            return {'retcode': 500, 'msg': f'请求失败: {e}'}
+            result = {'retcode': 500, 'msg': f'请求失败: {e}'}
+        _record_openapi_error(method, url, result, status, data)
+        return result
 
     async def v2_switch_developer(self, developer_id, cookie='', skey=''):
-        url = 'https://q.qq.com/api/v3/login/switch_developer'
-        if skey:
-            url += '?' + urlencode({'bkn': qq_bkn(skey)})
+        url = 'https://q.qq.com/api/v3/login/switch_developer?' + urlencode({'bkn': qq_bkn(skey)})
         headers = _BASE_HEADERS.copy()
         headers.update(_QQ_HEADERS)
         headers.update({
@@ -156,12 +185,14 @@ class QQBotAPI:
         })
         if cookie:
             headers['Cookie'] = cookie
+        status = None
         try:
             conn = aiohttp.TCPConnector(family=socket.AF_INET)
             async with (
                 aiohttp.ClientSession(timeout=_TIMEOUT, connector=conn) as session,
                 session.post(url, data={'target_developer_id': developer_id}, headers=headers) as resp,
             ):
+                status = resp.status
                 raw = await resp.read()
                 cookies = {key: morsel.value for key, morsel in resp.cookies.items()}
                 for value in resp.headers.getall('Set-Cookie', ()):
@@ -171,9 +202,11 @@ class QQBotAPI:
                     except CookieError:
                         continue
                     cookies.update({key: morsel.value for key, morsel in parsed.items()})
-            return json.loads(self._decode(raw)), cookies
+            result = json.loads(self._decode(raw))
         except Exception as e:
-            return {'ret': 500, 'msg': f'请求失败: {e}'}, {}
+            result, cookies = {'ret': 500, 'msg': f'请求失败: {e}'}, {}
+        _record_openapi_error('POST', url, result, status)
+        return result, cookies
 
     @staticmethod
     def _fmt_ts(ts):

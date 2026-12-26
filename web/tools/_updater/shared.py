@@ -2,10 +2,11 @@
 
 import logging
 
+from core.base.distribution import UPDATE_BRANCH
 from web.tools._market.mirrors import load_github_mirror  # noqa: F401  # legacy import compatibility
 
 log = logging.getLogger('ElainaBot.web.updater')
 GITHUB_REPO = 'xmxxc/QQBotForge'
-GITHUB_BRANCH = 'personal'
+GITHUB_BRANCH = UPDATE_BRANCH
 GITHUB_API_URL = f'https://api.github.com/repos/{GITHUB_REPO}'
 GITHUB_URL = f'https://github.com/{GITHUB_REPO}'

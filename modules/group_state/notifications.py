@@ -7,11 +7,6 @@ from collections import deque
 from dataclasses import dataclass
 from types import MappingProxyType
 
-# This imported submodule survives ModuleManager's entry-point reload. Installation
-# path separates independent copies; unfinished real writers remain quarantined.
-_writers: dict[tuple[str, str], set[asyncio.Task]] = {}
-_revisions: dict[tuple[str, str], int] = {}
-
 
 def freeze(value):
     if isinstance(value, dict):
@@ -67,12 +62,12 @@ class Subscription:
             task = asyncio.create_task(call())
             self.tasks.add(task)
             key = self.hub.scope, change['bot']
-            _writers.setdefault(key, set()).add(task)
+            self.hub.writers.setdefault(key, set()).add(task)
 
             def release(finished):
                 self.tasks.discard(finished)
-                _writers[key].discard(finished)
-                _revisions[key] = _revisions.get(key, 0) + 1
+                self.hub.writers[key].discard(finished)
+                self.hub.revisions[key] = self.hub.revisions.get(key, 0) + 1
                 if not finished.cancelled():
                     finished.exception()
 
@@ -103,6 +98,12 @@ class Subscription:
 class Notifications:
     def __init__(self, scope):
         self.scope = scope
+        # Module reload now drops submodules, while cancelled writers can still be running.
+        # Both generations share the same loop and installation path.
+        loop = asyncio.get_running_loop()
+        if not hasattr(loop, '_qqbot_group_notification_state'):
+            loop._qqbot_group_notification_state = ({}, {})
+        self.writers, self.revisions = loop._qqbot_group_notification_state
         self.subscriptions = []
         self.pending = {}
         self.locks = {}
@@ -121,10 +122,10 @@ class Notifications:
         return result
 
     def checkpoint(self, bot):
-        return _revisions.get((self.scope, bot), 0)
+        return self.revisions.get((self.scope, bot), 0)
 
     def busy(self, bot):
-        return bool(self.pending.get(bot) or _writers.get((self.scope, bot)))
+        return bool(self.pending.get(bot) or self.writers.get((self.scope, bot)))
 
     async def publish(self, change):
         bot = change['bot']
@@ -133,7 +134,7 @@ class Notifications:
             async with self.locks.setdefault(bot, asyncio.Lock()):
                 # Current notifications finish in order. Only a writer that
                 # outlived its publication can remain after acquiring this lock.
-                if _writers.get((self.scope, bot)):
+                if self.writers.get((self.scope, bot)):
                     raise RuntimeError('旧消费回调尚未退出')
                 for subscription in tuple(self.subscriptions):
                     if subscription.active and not await subscription.invoke(change):

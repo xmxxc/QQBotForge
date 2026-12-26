@@ -272,7 +272,7 @@ ensure_framework() {
         step '[3/6] 框架基本文件完整。'
         return
     fi
-    fail '框架文件不完整。请从 https://github.com/xmxxc/QQBotForge 的 personal 分支重新 Git 部署，或拉取新镜像。'
+    fail '框架文件不完整。请从 https://github.com/xmxxc/QQBotForge 对应的发行分支重新 Git 部署，或拉取新镜像。'
 }
 
 collect_requirement_files() {
@@ -309,7 +309,7 @@ PY
 }
 
 core_dependencies_work() {
-    "$VENV_PYTHON" -c 'import aiohttp, cryptography, dotenv, httpx, psutil, qcloud_cos, websockets, yaml' >/dev/null 2>&1
+    "$VENV_PYTHON" -c 'import aiohttp, cryptography, dotenv, httpx, psutil, websockets, yaml' >/dev/null 2>&1
 }
 
 pip_install() {

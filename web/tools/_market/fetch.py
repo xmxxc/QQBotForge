@@ -7,6 +7,7 @@ import time
 
 import aiohttp as _aiohttp
 
+from core.network.api_errors import report_api_error
 from web.tools._market.mirror import get_fast_mirrors
 from web.tools._market.mirrors import _build_mirror_url
 from web.tools._market.shared import (
@@ -16,6 +17,22 @@ from web.tools._market.shared import (
 )
 
 log = logging.getLogger('ElainaBot.web.market')
+
+
+async def report_download_error(response, url, module):
+    """下载失败时只读一小段错误正文，避免影响镜像回退。"""
+    detail = {'message': getattr(response, 'reason', '')}
+    try:
+        async with asyncio.timeout(1):
+            raw = await response.content.read(4096)
+    except Exception:
+        raw = b''
+    if raw:
+        try:
+            detail = json.loads(raw)
+        except ValueError:
+            detail = {'message': raw.decode(errors='replace')}
+    report_api_error('GET', url, detail, status=response.status, module=module)
 
 _plugin_cache = None  # 缓存的插件列表
 _plugin_cache_ts = 0
@@ -31,6 +48,8 @@ async def _try_fetch_json(session, urls, headers, timeout):
                     body = await resp.read()
                     if body[:1] in (b'[', b'{'):
                         return json.loads(body)
+                else:
+                    await report_download_error(resp, url, '插件市场')
         except Exception as e:
             log.debug(f'镜像请求失败 {url}: {e}')
             continue
@@ -98,6 +117,7 @@ async def _fetch_once(session, url, timeout):
         ) as resp:
             if resp.status == 200:
                 return await resp.read()
+            await report_download_error(resp, url, '插件市场')
     except Exception as e:
         log.debug(f'下载失败 {url}: {e}')
     return None

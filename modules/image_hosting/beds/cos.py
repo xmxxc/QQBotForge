@@ -4,6 +4,8 @@ import os
 from datetime import datetime
 from io import BytesIO
 
+from core.network.api_errors import report_api_error
+
 from ._common import (
     DIM_PATTERN,
     BaseBed,
@@ -52,8 +54,8 @@ class Bed(BaseBed):
             return
         try:
             from qcloud_cos import CosConfig, CosS3Client
-        except ImportError:
-            log.error("qcloud-cos-v5 未安装 (pip install cos-python-sdk-v5)")
+        except ImportError as exc:
+            log.error(f'COS SDK (cos-python-sdk-v5) 导入失败: {exc}')
             return
         if not all([self._cfg.get('secret_id'), self._cfg.get('secret_key'),
                     self._cfg.get('bucket_name'), self._cfg.get('region')]):
@@ -99,6 +101,8 @@ class Bed(BaseBed):
             dim = get_image_dimensions(file_bytes) or (300, 300)
             cos_key = self._gen_key(filename, custom_path, user_id, dim)
 
+            if self._client is None:
+                return (False, 'COS 未初始化')
             self._client.put_object(
                 Bucket=self._cfg['bucket_name'],
                 Body=BytesIO(file_bytes),
@@ -116,6 +120,7 @@ class Bed(BaseBed):
                 'px': f'#{dim[0]}px #{dim[1]}px',
             }
         except Exception as e:
+            report_api_error('PUT', '上传对象', {'message': str(e)}, module='COS 图床')
             log.error(f"COS 上传失败: {e}")
             return (False, str(e))
 
@@ -126,10 +131,13 @@ class Bed(BaseBed):
 
     def _delete_sync(self, cos_key):
         try:
+            if self._client is None:
+                return False
             self._client.delete_object(
                 Bucket=self._cfg['bucket_name'], Key=cos_key)
             return True
         except Exception as e:
+            report_api_error('DELETE', '删除对象', {'message': str(e)}, module='COS 图床')
             log.warning(f"COS 删除失败 [{cos_key}]: {e}")
             return False
 

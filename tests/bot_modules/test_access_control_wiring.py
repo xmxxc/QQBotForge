@@ -48,12 +48,12 @@ async def test_authorization_denied_while_http_and_ws_sources_belong_to_differen
         await acl.manage_access(bot, 'reports', 'grant', function='read', group='group-a', member='member-a', resources=['report-r'])
         decisions[bot] = await acl.evaluate(bot, 'reports', 'read', 'group-a', 'member-a', 'report-r')
         assert decisions[bot]['allowed'] and acl.decision_current(bot, decisions[bot])
-    # Overlapping BotRegistry._sync runs for one credential change split bot-a's sources across two instances.
-    extra = await overlapping_credential_sync(wired, 'bot-a', 'fake-secret-bot-a-2')
+    # After coordinated reload, simulate an unregistered instance taking the HTTP source.
+    await overlapping_credential_sync(wired, 'bot-a', 'fake-secret-bot-a-2')
     serving, webhook_owner, ws_owner = owners(wired, 'bot-a')
     assert serving == ws_owner != webhook_owner
     assert not acl.decision_current('bot-a', decisions['bot-a'])
-    await wired.ready_ws('bot-a', extra, session='session-a-2')
+    await wired.ready_ws('bot-a', session='session-a-2')
     await wired.settle('bot-a')
     await confirm(wired.state, 'bot-a')
     assert await wired.state.rebuild('bot-a') is False

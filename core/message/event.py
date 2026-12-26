@@ -15,12 +15,15 @@ from core.message.parsers.lifecycle import (
     FriendAddParser,
     FriendDelParser,
     GroupAddRobotParser,
+    GroupBotPermissionChangeParser,
+    GroupBotProactiveMsgChangeParser,
+    GroupBotRecvScopeChangeParser,
     GroupDelRobotParser,
     GroupJoinRequestParser,
     GroupMemberAddParser,
     GroupMemberRemoveParser,
-    GroupMsgReceiveParser,
-    GroupMsgRejectParser,
+    GroupMemberRoleChangeParser,
+    PrivateMsgSettingParser,
     SubscribeStatusParser,
 )
 from core.message.sensitive import ProtectedReference, SensitiveEcho, SensitiveInput
@@ -42,16 +45,25 @@ INTERACTION_CREATE = 'INTERACTION_CREATE'
 # 好友
 FRIEND_ADD = 'FRIEND_ADD'
 FRIEND_DEL = 'FRIEND_DEL'
+C2C_MSG_RECEIVE = 'C2C_MSG_RECEIVE'
+C2C_MSG_REJECT = 'C2C_MSG_REJECT'
 
 # 群管理
 GROUP_ADD_ROBOT = 'GROUP_ADD_ROBOT'
 GROUP_DEL_ROBOT = 'GROUP_DEL_ROBOT'
+GROUP_BOT_PERMISSION_CHANGE = 'GROUP_BOT_PERMISSION_CHANGE'
+GROUP_BOT_PROACTIVE_MSG_CHANGE = 'GROUP_BOT_PROACTIVE_MSG_CHANGE'
+GROUP_BOT_RECV_SCOPE_CHANGE = 'GROUP_BOT_RECV_SCOPE_CHANGE'
+
+# 仅为旧插件保留可导入的名称。旧事件没有接收范围，不能据此推断新设置。
 GROUP_MSG_REJECT = 'GROUP_MSG_REJECT'
 GROUP_MSG_RECEIVE = 'GROUP_MSG_RECEIVE'
+RETIRED_GROUP_EVENTS = frozenset({GROUP_MSG_REJECT, GROUP_MSG_RECEIVE})
 
-# 群成员 (用户入群/退群)
+# 群成员
 GROUP_MEMBER_ADD = 'GROUP_MEMBER_ADD'
 GROUP_MEMBER_REMOVE = 'GROUP_MEMBER_REMOVE'
+GROUP_MEMBER_ROLE_CHANGE = 'GROUP_MEMBER_ROLE_CHANGE'
 GROUP_JOIN_REQUEST = 'GROUP_JOIN_REQUEST'
 
 # 订阅消息 (用户允许/拒绝订阅)
@@ -80,16 +92,22 @@ MESSAGE_TYPES = frozenset(
     }
 )
 GROUP_TYPES = frozenset({GROUP_AT_MESSAGE_CREATE, GROUP_MESSAGE_CREATE})
+NUDGE_SOURCE_TYPES = GROUP_TYPES | {C2C_MESSAGE_CREATE}
 DIRECT_TYPES = frozenset({C2C_MESSAGE_CREATE, DIRECT_MESSAGE_CREATE})
 CHANNEL_TYPES = frozenset({AT_MESSAGE_CREATE, DIRECT_MESSAGE_CREATE, MESSAGE_CREATE})
+GROUP_STATE_TYPES = frozenset({
+    GROUP_BOT_PERMISSION_CHANGE, GROUP_BOT_PROACTIVE_MSG_CHANGE,
+    GROUP_BOT_RECV_SCOPE_CHANGE, GROUP_MEMBER_ROLE_CHANGE,
+})
 LIFECYCLE_TYPES = frozenset(
     {
+        *GROUP_STATE_TYPES,
         FRIEND_ADD,
         FRIEND_DEL,
         GROUP_ADD_ROBOT,
         GROUP_DEL_ROBOT,
-        GROUP_MSG_REJECT,
-        GROUP_MSG_RECEIVE,
+        C2C_MSG_REJECT,
+        C2C_MSG_RECEIVE,
         GROUP_MEMBER_ADD,
         GROUP_MEMBER_REMOVE,
         GROUP_JOIN_REQUEST,
@@ -109,7 +127,9 @@ _MSG_ID_TYPES = frozenset(
         DIRECT_MESSAGE_CREATE,
     }
 )
-_EVENT_ID_TYPES = frozenset({INTERACTION_CREATE, GROUP_ADD_ROBOT, FRIEND_ADD, GROUP_MEMBER_ADD})
+# 群事件的回复路径与 event_id 绑定，避免只恢复路径却误发主动消息。
+_GROUP_EVENT_ID_TYPES = frozenset({GROUP_ADD_ROBOT, GROUP_MEMBER_ADD, GROUP_BOT_RECV_SCOPE_CHANGE})
+_EVENT_ID_TYPES = frozenset({*_GROUP_EVENT_ID_TYPES, INTERACTION_CREATE, FRIEND_ADD, C2C_MSG_RECEIVE})
 
 # 回复端点模板 (event_type -> lambda event: endpoint_str)
 _REPLY_ENDPOINTS = {
@@ -135,8 +155,6 @@ _GROUP_MEMBER_ADD_PARSER = GroupMemberAddParser()
 _GROUP_MEMBER_REMOVE_PARSER = GroupMemberRemoveParser()
 _GROUP_JOIN_REQUEST_PARSER = GroupJoinRequestParser()
 _MESSAGE_PARSER = MessageParser()
-_GROUP_MSG_REJECT_PARSER = GroupMsgRejectParser()
-_GROUP_MSG_RECEIVE_PARSER = GroupMsgReceiveParser()
 _SUBSCRIBE_STATUS_PARSER = SubscribeStatusParser()
 
 # 解析器映射表
@@ -152,11 +170,15 @@ _PARSERS = {
     GROUP_DEL_ROBOT: _GROUP_DEL_PARSER,
     GROUP_MEMBER_ADD: _GROUP_MEMBER_ADD_PARSER,
     GROUP_MEMBER_REMOVE: _GROUP_MEMBER_REMOVE_PARSER,
+    GROUP_MEMBER_ROLE_CHANGE: GroupMemberRoleChangeParser(),
+    GROUP_BOT_PERMISSION_CHANGE: GroupBotPermissionChangeParser(),
+    GROUP_BOT_PROACTIVE_MSG_CHANGE: GroupBotProactiveMsgChangeParser(),
+    GROUP_BOT_RECV_SCOPE_CHANGE: GroupBotRecvScopeChangeParser(),
     GROUP_JOIN_REQUEST: _GROUP_JOIN_REQUEST_PARSER,
     FRIEND_ADD: _FRIEND_ADD_PARSER,
     FRIEND_DEL: _FRIEND_DEL_PARSER,
-    GROUP_MSG_REJECT: _GROUP_MSG_REJECT_PARSER,
-    GROUP_MSG_RECEIVE: _GROUP_MSG_RECEIVE_PARSER,
+    C2C_MSG_REJECT: PrivateMsgSettingParser(False),
+    C2C_MSG_RECEIVE: PrivateMsgSettingParser(True),
     SUBSCRIBE_MESSAGE_STATUS: _SUBSCRIBE_STATUS_PARSER,
 }
 
@@ -183,6 +205,13 @@ _PROXY_METHODS = {
 }
 
 
+def is_non_at_group_message(event):
+    """全量群消息中既没有 @ 也没有戳当前机器人。分发和互动统计使用同一判断。"""
+    return event.event_type == GROUP_MESSAGE_CREATE and not (
+        getattr(event, 'is_at_self', False) or getattr(event, 'is_nudge_self', False)
+    )
+
+
 class Event:
     """事件数据容器"""
 
@@ -200,6 +229,8 @@ class Event:
         'raw',
         'message_id',
         'message_type',
+        'nudge',
+        'is_nudge_self',
         'ark_data',
         'ark_type',
         'content',
@@ -207,11 +238,15 @@ class Event:
         'timestamp',
         'user_id',
         'raw_user_id',
+        'user_openid',
         'username',
+        'avatar',
+        'member_nickname',
         'member_role',
         'union_openid',
         'is_bot',
         'group_id',
+        'union_group_openid',
         'guild_id',
         'channel_id',
         'message_scene',
@@ -231,6 +266,16 @@ class Event:
         'subscribe_results',
         'mentions',
         'bot_member_role',
+        'bot_openid',
+        'member_openid',
+        'op_member_openid',
+        'previous_member_role',
+        'admin_permissions',
+        'changes',
+        'allow_proactive_msg',
+        'previous_allow_proactive_msg',
+        'recv_msg_setting',
+        'previous_recv_msg_setting',
         'join_request_id',
         'apply_at',
         'apply_source',
@@ -246,6 +291,7 @@ class Event:
         '_sender',
         '_reply_log_cb',
         '_reply_plugin_name',
+        '_record_command',
         'callback_code',
         'error',
         '_ack_future',
@@ -267,6 +313,8 @@ class Event:
         self.raw = None
         self.message_id = None
         self.message_type = None
+        self.nudge = {}
+        self.is_nudge_self = False
         self.ark_data = {}
         self.ark_type = ''
         self.content = ''
@@ -274,11 +322,15 @@ class Event:
         self.timestamp = None
         self.user_id = None
         self.raw_user_id = None
-        self.username = None
+        self.user_openid = ''
+        self.username = ''  # 用户昵称
+        self.avatar = ''
+        self.member_nickname = ''  # 群内的用户昵称
         self.member_role = ''
         self.union_openid = None
         self.is_bot = None
         self.group_id = None
+        self.union_group_openid = ''
         self.guild_id = None
         self.channel_id = None
         self.message_scene = {}
@@ -298,6 +350,16 @@ class Event:
         self.subscribe_results = []
         self.mentions = []
         self.bot_member_role = ''
+        self.bot_openid = ''
+        self.member_openid = ''
+        self.op_member_openid = ''
+        self.previous_member_role = ''
+        self.admin_permissions = []
+        self.changes = []
+        self.allow_proactive_msg = None
+        self.previous_allow_proactive_msg = None
+        self.recv_msg_setting = ''
+        self.previous_recv_msg_setting = ''
         self.join_request_id = ''
         self.apply_at = ''
         self.apply_source = ''
@@ -313,6 +375,7 @@ class Event:
         self._sender = None
         self._reply_log_cb = None
         self._reply_plugin_name = ''
+        self._record_command = None
         # 交互回调 (op12) 状态码: 插件可通过 set_callback_code() 自定义
         self.callback_code = None
         # 最近一次媒体上传失败的响应 (供插件排查错误)
@@ -363,6 +426,9 @@ class Event:
         if not d or not isinstance(d, dict):
             return
 
+        union_group_openid = d.get('union_group_openid')
+        self.union_group_openid = union_group_openid if isinstance(union_group_openid, str) else ''
+
         et = self.event_type
         self.is_group = et in GROUP_TYPES
         self.is_direct = et in DIRECT_TYPES
@@ -392,6 +458,36 @@ class Event:
             return None
 
     @property
+    def is_nudge(self):
+        return self.message_type == 104 and self.event_type in NUDGE_SOURCE_TYPES
+
+    @property
+    def event_kind(self):
+        """框架分发类别。event_type 保留平台原始类型，供回复和场景判断使用。"""
+        if self.is_nudge:
+            return 'nudge'
+        if self.event_type in MESSAGE_TYPES:
+            return 'message'
+        if self.event_type == INTERACTION_CREATE:
+            return 'interaction'
+        return 'notification'
+
+    @property
+    def nudge_from(self):
+        sender = self.nudge.get('from')
+        return sender if isinstance(sender, dict) else {}
+
+    @property
+    def nudge_to(self):
+        target = self.nudge.get('to')
+        return target if isinstance(target, dict) else {}
+
+    @property
+    def nudge_action(self):
+        action = self.nudge.get('action')
+        return action if isinstance(action, str) else ''
+
+    @property
     def chat_type(self):
         if self.is_group:
             return 'group'
@@ -419,7 +515,9 @@ class Event:
         et = self.event_type
         if et == INTERACTION_CREATE:
             return self._fallback_msg_ep(strict=True) or f'/interactions/{self.message_id}'
-        if et in (GROUP_ADD_ROBOT, FRIEND_ADD, GROUP_MEMBER_ADD):
+        if et in _GROUP_EVENT_ID_TYPES and self.group_id and self.event_id:
+            return f'/v2/groups/{self.group_id}/messages'
+        if et in (FRIEND_ADD, C2C_MSG_RECEIVE) and self.event_id:
             return self._fallback_msg_ep()
         return ''
 
@@ -470,24 +568,42 @@ class Event:
         loop = asyncio.get_running_loop()
         if self._ack_future is None:
             self._ack_future = loop.create_future()
-        self._reschedule_ack_timer()
+        self._reschedule_ack_timer(self._ack_timeout)
 
-    def _reschedule_ack_timer(self):
-        loop = asyncio.get_running_loop()
+    def _on_ack_loop(self, callback, value):
+        future = self._ack_future
+        if future is None or future.done():
+            return
+        loop = future.get_loop()
+        try:
+            current = asyncio.get_running_loop()
+        except RuntimeError:  # 同步处理器位于工作线程
+            current = None
+        if current is loop:
+            callback(value)
+        else:
+            loop.call_soon_threadsafe(callback, value)
+
+    def _reschedule_ack_timer(self, seconds):
+        if self._ack_future.done():
+            return
+        self._ack_timeout = seconds
         if self._ack_timer is not None:
             self._ack_timer.cancel()
-        self._ack_timer = loop.call_later(self._ack_timeout, self._fire_default_ack)
+        self._ack_timer = self._ack_future.get_loop().call_later(seconds, self._fire_default_ack)
 
     def set_ack_timeout(self, seconds):
         """插件自定义等待时长 (秒), 用于需要持续处理后再返回 code 的插件。"""
-        self._ack_timeout = float(seconds)
-        if self._ack_timer is not None and self._ack_future is not None and not self._ack_future.done():
-            self._reschedule_ack_timer()
+        seconds = float(seconds)
+        if self._ack_future is None:
+            self._ack_timeout = seconds
+        else:
+            self._on_ack_loop(self._reschedule_ack_timer, seconds)
 
     def set_callback_code(self, code):
         """插件设置交互回调状态码 (随 op12 ACK 立即返回, 插件可继续运行)。"""
         self.callback_code = int(code)
-        self._resolve_ack(self.callback_code)
+        self._on_ack_loop(self._resolve_ack, self.callback_code)
 
     def _resolve_ack(self, code):
         if self._ack_timer is not None:
@@ -505,7 +621,11 @@ class Event:
     def finish_dispatch(self):
         """插件分发结束: 若插件未自定义 code, 立即用默认 code 返回 (不等满超时)。"""
         if self._ack_future is not None and not self._ack_future.done():
-            self._resolve_ack(_DEFAULT_CALLBACK_CODE)
+            if self.callback_code is None:
+                self._resolve_ack(_DEFAULT_CALLBACK_CODE)
+            else:
+                # 同步插件的线程可能已经退出，但它提交的状态码仍在事件循环队列里。
+                self._ack_future.get_loop().call_soon(self._resolve_ack, _DEFAULT_CALLBACK_CODE)
 
     async def wait_ack_code(self):
         """等待交互 code: 插件设置 / 分发结束 / 超时 三者任一触发后返回。"""

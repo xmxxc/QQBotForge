@@ -5,10 +5,11 @@ import asyncio
 import json
 import os
 import re
-import time
+from urllib.parse import quote, unquote
+from weakref import WeakValueDictionary
 
+from core.base.cache import ExpiringCache
 from core.base.config import cfg
-from core.base.logger import FRAMEWORK, report_error_raw
 from core.base.metrics import counter
 from core.base.sensitive import sensitive_actor
 from core.display import clean_display_name, queue_member_name
@@ -21,9 +22,9 @@ from core.message._http import (
     MSG_TYPE_TEXT,
     _HttpMixin,
     _is_send_check_blocked,
-    _is_violation,
     _msg_seq,
     _reject_rich_send_check,
+    _send_log_context,
     log,
 )
 from core.message._material import _MaterialMixin
@@ -32,19 +33,21 @@ from core.message._media_send import (
     _set_msg_or_event_id,
 )
 from core.message._sender_log import _SenderLogMixin
-from core.message.keyboard import (
-    build_keyboard,
-    build_prompt_keyboard,
-    convert_simple_ark_data,
-)
+from core.message._status import Action, TargetError, group_refresh_error, target_error
+from core.message.keyboard import build_keyboard, convert_simple_ark_data
+from core.message.media import CHUNK_THRESHOLD, _resolve_upload_ep, upload_local_file, upload_media_bytes, upload_media_via_url
 from core.message.media import get_image_size as _get_image_size
-from core.message.media import upload_media_bytes, upload_media_via_url
+from core.message.media_preview import bind_preview, remember_preview
 from core.message.template import tpl
-from core.storage.members import build_member_entry, member_extra_json
+from core.storage.group_profile import GROUP_RECORD_COLUMNS, admin_permissions, group_bot_fields, group_profile_fields
+from core.storage.members import merge_member_page_rows
 
 _ESCAPE_MAP = {'n': '\n', 't': '\t', 'r': '\r', '\\': '\\', '0': '\0', 'a': '\a', 'b': '\b', 'f': '\f', 'v': '\v'}
 _STREAM_CONTENT_TYPES = frozenset({'text', 'markdown'})
 _STREAM_INPUT_MODES = frozenset({'append', 'replace'})
+_PRIVATE_MESSAGE_ENDPOINT = re.compile(
+    r'/v2/users/(?P<openid>[^/?#]+)/(?:messages|stream_messages|rewarded-ad-messages|files|upload_prepare|upload_part_finish)(?:\?[^#]*)?'
+)
 _PANEL_SCOPES = frozenset({'c2c', 'group', 'channel', 'dm'})
 _PANEL_TARGET_TYPES = frozenset({'all', 'specific'})
 
@@ -55,16 +58,6 @@ def _unescape(text):
         r'\\(.)',
         lambda m: _ESCAPE_MAP.get(m.group(1), m.group(0)),
         text)
-
-
-def _group_error_state(error):
-    if not isinstance(error, dict):
-        return ''
-    if any(str(error.get(key, '')) == '11255' for key in ('code', 'err_code')):
-        return 'removed'
-    if str(error.get('err_code', '')) == '40011026':
-        return 'left_group'
-    return ''
 
 
 async def _iter_stream_chunks(chunks):
@@ -90,6 +83,31 @@ def _parse_stream_chunk(item):
     return kind == 'replace', text
 
 
+def _merge_message_fields(payload, fields):
+    """透传平台扩展字段时，阻止已移除的推荐按钮参数进入请求。"""
+    for key in ('prompt_buttons', 'prompt_keyboard'):
+        if key in fields:
+            raise TypeError(f'{key} 已移除，单聊自动建议请用 suggest_prompt，内联按钮请用 buttons')
+    payload.update(fields)
+
+
+def _suggest_prompts(value):
+    """接受插件的文本简写和 QQ 原生 SuggestPrompt 数组。"""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, (list, tuple)) or not 1 <= len(value) <= 3:
+        raise ValueError('suggest_prompt 需要 1 至 3 条建议')
+    prompts = []
+    for item in value:
+        text = item.get('text') if isinstance(item, dict) else item
+        if not isinstance(text, str) or not text.strip() or len(text) > 20:
+            raise ValueError('suggest_prompt 每条建议必须为非空文本，最多 20 个字符')
+        prompts.append({'text': text})
+    return prompts
+
+
 class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin):
     """消息发送器 (每个机器人实例一个)"""
 
@@ -105,8 +123,10 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
         '_log_service',
         '_group_member_sync_locks',
         '_group_record_cache',
+        '_group_record_revision',
         '_reply_log_cb',
         '_reply_plugin_name',
+        '_recall_tasks',
     )
 
     def __init__(self, token_manager):
@@ -117,14 +137,19 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
         self._bot_name = ''
         self._bot_qq = ''
         self._log_service = None
-        self._group_member_sync_locks = {}
+        self._group_member_sync_locks = WeakValueDictionary()
         # 群记录读缓存: 插件可能在每条消息上调用 get_group_record, 用短 TTL
         # 有界缓存吸收重复读, 不持有长期状态
-        self._group_record_cache = {}
+        self._group_record_cache = ExpiringCache(4096, max_entries=512, unit_bytes=512, adaptive=True)
+        self._group_record_revision = 0
         self._reply_log_cb = None
         self._reply_plugin_name = ''
+        self._recall_tasks = set()
         self._media_dir = ''
         self._material_upload_lock = asyncio.Lock()
+        bind_error_handler = getattr(token_manager, 'bind_api_error_handler', None)
+        if bind_error_handler is not None:
+            bind_error_handler(self._handle_api_error)
 
     def bind_instance(self, *, log_service=None, bot_name='', bot_qq='', media_dir=''):
         """由 BotInstance 调用, 注入运行时依赖"""
@@ -136,6 +161,56 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
             self._bot_qq = bot_qq
         if media_dir:
             self._media_dir = media_dir
+
+    async def _request(self, method, endpoint, *, _defer_cleanup=False, **kwargs):
+        target = _PRIVATE_MESSAGE_ENDPOINT.fullmatch(str(endpoint)) if method == 'POST' else None
+        if target:
+            resolve = getattr(self._log_service, 'resolve_c2c_openid', None)
+            if resolve and cfg.get_bot_setting(self._appid, 'identity.use_union_id_for_group', False):
+                openid = unquote(target['openid'])
+                try:
+                    resolved = await resolve(openid)
+                    # 没有有效映射时保留调用方传入的 ID，由平台返回实际结果。
+                    if resolved and resolved != openid:
+                        endpoint = f'/v2/users/{quote(resolved, safe="")}{endpoint[target.end("openid"):]}'
+                except Exception:
+                    log.exception(f'[{self._appid}] 解析单聊 OpenID 失败')
+        ok, data = await super()._request(method, endpoint, **kwargs)
+        if not ok and not _defer_cleanup:
+            await self._handle_api_error(endpoint, data, **kwargs)
+        return ok, data
+
+    async def _handle_api_error(self, endpoint, response, **request):
+        """Sender、TokenManager 和机器人共享 HTTP 客户端的统一错误入口。"""
+        failure = target_error(
+            endpoint, response, params=request.get('params'),
+            payload=request.get('json', request.get('data', request.get('content'))),
+            api_base=getattr(self._token_mgr, 'api_base', ''),
+        )
+        await self._apply_target_error(failure)
+
+    async def _apply_target_error(self, failure: TargetError | None):
+        """统一落地一次请求的最终结果，保留上游返回的原始错误。"""
+        logs = self._log_service
+        if failure is None or logs is None:
+            return
+        action, openid = failure.action, failure.openid
+        try:
+            if action == Action.DISABLE_PUSH:
+                await logs.db_execute('UPDATE groups_users SET allow_proactive_msg=0 WHERE group_id=?', (openid,))
+                self._forget_group_record(openid)
+            elif action in (Action.REMOVE_USER, Action.REMOVE_FRIEND):
+                await logs.friend_row_delete(openid, delete_user=action == Action.REMOVE_USER)
+            elif action == Action.REMOVE_MEMBER:
+                await logs.group_member_remove(openid, failure.member_id)
+                self._forget_group_record(openid)
+            elif action == Action.REMOVE_GROUP:
+                await logs.group_row_delete(openid)
+                self._forget_group_record(openid)
+            elif action == Action.MARK_LEFT:
+                await self._mark_group_left(openid)
+        except Exception:
+            log.exception(f'[{self._appid}] 同步 QQ 接口状态失败 err_code={failure.code} action={action.name}')
 
     # ==================== 回复 ====================
 
@@ -149,7 +224,7 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
         msg_type=None,
         template_name=None,
         template_vars=None,
-        prompt_buttons=None,
+        suggest_prompt=None,
         auto_delete_time=None,
         send_check=None,
         sensitive=False,
@@ -185,7 +260,7 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
             buttons,
             media,
             msg_type,
-            prompt_buttons=prompt_buttons,
+            suggest_prompt=suggest_prompt,
             **kwargs,
         )
         return await self._reply_send(endpoint, event, payload, content, auto_delete_time, send_check=send_check, sensitive=sensitive)
@@ -200,6 +275,7 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
         msg_id=None,
         event_id=None,
         msg_seq=None,
+        suggest_prompt=None,
         min_interval=0.25,
     ):
         """回复 QQ 单聊事件，并发送纯文本或 Markdown 流式消息。"""
@@ -217,6 +293,7 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
             msg_id=msg_id,
             event_id=event_id,
             msg_seq=msg_seq,
+            suggest_prompt=suggest_prompt,
             min_interval=min_interval,
         )
 
@@ -230,6 +307,7 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
         msg_id=None,
         event_id=None,
         msg_seq=None,
+        suggest_prompt=None,
         is_wakeup=False,
         min_interval=0.25,
     ):
@@ -242,6 +320,7 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
             msg_id=msg_id,
             event_id=event_id,
             msg_seq=msg_seq,
+            suggest_prompt=suggest_prompt,
             is_wakeup=is_wakeup,
             min_interval=min_interval,
         )
@@ -257,6 +336,7 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
         msg_id=None,
         event_id=None,
         msg_seq=None,
+        suggest_prompt=None,
         is_wakeup=False,
         min_interval=0.25,
     ):
@@ -270,6 +350,11 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
         if input_mode not in _STREAM_INPUT_MODES:
             raise ValueError('input_mode 只能为 append 或 replace')
         endpoint = f'/v2/users/{user_id}/stream_messages'
+        if msg_id and event_id:
+            raise ValueError('msg_id 与 event_id 只能提供一个')
+        generate_prompts = suggest_prompt if callable(suggest_prompt) else None
+        prompts = None if generate_prompts else _suggest_prompts(suggest_prompt)
+        with_prompts = suggest_prompt is not None
         content_type = str(content_type or (
             'markdown' if cfg.get_bot_setting(self._appid, 'message.use_markdown', True)
             else 'text'
@@ -285,15 +370,22 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
         except (TypeError, ValueError) as exc:
             raise ValueError('msg_seq 必须为整数') from exc
 
-        async def _send(content, state, index, stream_msg_id=''):
+        sent_text = stream_msg_id = ''
+        pending = []
+        index = 0
+
+        async def _send(content, state):
+            nonlocal index, stream_msg_id
             payload = {
                 'input_mode': input_mode,
                 'input_state': state,
                 'index': index,
                 'content_type': content_type,
                 'content_raw': content,
-                'msg_seq': sequence,
+                'msg_seq': sequence + index if with_prompts else sequence,
             }
+            if state == 20 and prompts:
+                payload['suggest_prompt'] = prompts
             if stream_msg_id:
                 payload['stream_msg_id'] = stream_msg_id
             if msg_id:
@@ -304,19 +396,19 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
                 _set_msg_or_event_id(payload, event)
             if is_wakeup:
                 payload['is_wakeup'] = True
-            ok, data = await self.post_json(endpoint, payload)
+            with _send_log_context('私聊流式消息', payload):
+                ok, data = await self.post_json(endpoint, payload)
             if not ok:
-                self._report_send_error(
-                    f'私聊流式消息发送失败: {endpoint}', data, payload,
-                )
                 raise RuntimeError(
                     data.get('message', '私聊流式消息发送失败')
                     if isinstance(data, dict) else str(data)
                 )
+            stream_msg_id = str((data or {}).get('id') or stream_msg_id)
+            if state in (1, 11) and not stream_msg_id:
+                raise RuntimeError('私聊流式消息响应缺少 id')
+            index += 1
             return payload, data
 
-        full_text = pending = sent_text = stream_msg_id = ''
-        index = 0
         last_sent_at = 0.0
         loop = asyncio.get_running_loop()
 
@@ -328,31 +420,38 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
             if is_replacement:
                 if not text.startswith(sent_text):
                     raise ValueError('不能修改已经发送的正文前缀')
-                full_text = text
-                pending = text[len(sent_text):] if input_mode == 'append' else text
-            else:
-                if not text:
-                    continue
-                full_text += text
-                pending += text
-
-            content = full_text if input_mode == 'replace' else pending
-            if not content or full_text == sent_text:
+                pending.clear()
+                text = text[len(sent_text):]
+            if not text:
                 continue
-            now = loop.time()
-            if index and now - last_sent_at < min_interval:
+            # 限流窗口内只收集增量，实际发包时再拼接，避免每个 token 都复制整段正文。
+            pending.append(text)
+            if index and loop.time() - last_sent_at < min_interval:
                 continue
-            _, data = await _send(content, 1, index, stream_msg_id)
-            stream_msg_id = str((data or {}).get('id') or stream_msg_id)
-            sent_text = full_text
-            pending = ''
-            index += 1
+            delta = ''.join(pending)
+            pending.clear()
+            sent_text += delta
+            await _send(sent_text if input_mode == 'replace' else delta, 1)
             last_sent_at = loop.time()
 
-        if not full_text and not index:
+        if not pending and not index:
             return None
-        content = full_text if input_mode == 'replace' else pending
-        last_payload, last_data = await _send(content, 10, index, stream_msg_id)
+        delta = ''.join(pending)
+        full_text = sent_text + delta
+        content = full_text if input_mode == 'replace' else delta
+        if with_prompts:
+            # 正文和建议分片分开发送，不能用 10 提前结束。replace 须保留已下发前缀。
+            if delta:
+                await _send(content, 1)
+            content = full_text if input_mode == 'replace' else ''
+            if generate_prompts:
+                await _send(content, 11)
+                try:
+                    prompts = _suggest_prompts(await generate_prompts(full_text))
+                except Exception:
+                    await _send(content, 20)
+                    raise
+        last_payload, last_data = await _send(content, 20 if with_prompts else 10)
         if event is not None:
             self._log_sent(last_payload, event, full_text, resp_data=last_data)
         else:
@@ -372,12 +471,6 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
         return await self._send_media(event, image_data, 1, content, **kw)
 
     async def reply_voice(self, event, voice_data, content='', **kw):
-        if (
-            isinstance(voice_data, str)
-            and not voice_data.startswith(('http://', 'https://'))
-            and await asyncio.get_running_loop().run_in_executor(None, os.path.isfile, voice_data)
-        ):
-            voice_data = await asyncio.get_running_loop().run_in_executor(None, self._read_file_sync, voice_data)
         return await self._send_media(event, voice_data, 3, content, **kw)
 
     async def reply_video(self, event, video_data, content='', **kw):
@@ -394,6 +487,8 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
         target_user_id=None,
         target_group_id=None,
     ):
+        if not (target_user_id or target_group_id) and getattr(event, 'reply_endpoint', None) == '':
+            return None
         kw = dict(
             auto_delete_time=auto_delete_time,
             target_user_id=target_user_id,
@@ -401,13 +496,23 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
         )
         # URL → 直接上传
         if isinstance(file_data, str) and file_data.startswith(('http://', 'https://')):
-            file_info = await upload_media_via_url(self, event, file_data, 4, file_name=file_name, **kw)
+            file_info = await upload_media_via_url(
+                self, event, file_data, 4, file_name=file_name, target_user_id=target_user_id, target_group_id=target_group_id,
+            )
             return await self._send_media_payload(event, file_info, content, **kw) if file_info else None
-        # 本地路径 → 异步读取
-        if isinstance(file_data, str) and await asyncio.get_running_loop().run_in_executor(None, os.path.exists, file_data):
+        if isinstance(file_data, str):
+            try:
+                size = await asyncio.to_thread(os.path.getsize, file_data)
+            except (OSError, ValueError):
+                return None
             file_name = file_name or os.path.basename(file_data)
-            _path = file_data
-            file_data = await asyncio.get_running_loop().run_in_executor(None, self._read_file_sync, _path)
+            if size > CHUNK_THRESHOLD:
+                endpoint = _resolve_upload_ep(target_group_id, target_user_id, event)
+                if not endpoint:
+                    return None
+                file_info, label = await upload_local_file(self, file_data, size, endpoint, file_name=file_name, event=event)
+                return await self._send_media_payload(event, file_info, content, media_label=label, **kw) if file_info else None
+            file_data = await asyncio.to_thread(self._read_file_sync, file_data)
         return await self._send_media(event, file_data, 4, content, file_name=file_name, **kw)
 
     async def reply_ark(self, event, template_id, kv_data, content='', *, auto_delete_time=None):
@@ -486,6 +591,7 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
         buttons=None,
         media=None,
         msg_type=None,
+        suggest_prompt=None,
         skip_suffix=False,
         send_check=None,
         sensitive=False,
@@ -500,6 +606,7 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
             msg_type,
             msg_id=msg_id,
             event_id=event_id,
+            suggest_prompt=suggest_prompt,
             skip_suffix=skip_suffix,
             send_check=send_check,
             sensitive=sensitive,
@@ -520,38 +627,31 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
             buttons,
             media,
             msg_type,
+            endpoint=endpoint,
             skip_suffix=skip_suffix,
             **kwargs,
         )
         if sensitive or sensitive_actor.get() is not None:
             ok, data = await self._send_sensitive(endpoint, payload, send_check, operation='proactive', actor_id=sensitive_actor_id)
             return ok, data, payload
-        ok, data = await self._post_message(endpoint, payload, send_check)
+        with _send_log_context('主动消息', payload):
+            ok, data = await self._post_message(endpoint, payload, send_check)
         if ok:
             self._log_push(endpoint, payload, content, data)
         elif not _is_send_check_blocked(data):
-            # 违规拦截: 先给插件机会重发其他内容, 补救成功则不写报错日志
-            remedied = await self._handle_send_failure(endpoint, data)
-            if not (_is_violation(data) and remedied):
-                err_code = data.get('code', '') if isinstance(data, dict) else ''
-                err_msg = data.get('message', str(data)) if isinstance(data, dict) else str(data)
-                report_error_raw(
-                    FRAMEWORK,
-                    '主动消息',
-                    content=f'主动消息发送失败 [{err_code}] {err_msg}',
-                    tb=f'endpoint: {endpoint}\npayload: {json.dumps(payload, ensure_ascii=False, default=str)[:500]}',
-                    appid=self._appid,
-                )
+            await self._handle_send_failure(endpoint, data)
         return ok, data, payload
 
     async def send_to_channel(self, channel_id, content=None, *, msg_id=None, buttons=None, send_check=None, sensitive=False, sensitive_actor_id='', **kwargs):
+        if kwargs.pop('suggest_prompt', None) is not None:
+            raise ValueError('suggest_prompt 仅支持单聊文本或 Markdown 消息')
         endpoint = f'/channels/{channel_id}/messages'
         payload = {'content': content or ''}
         if msg_id:
             payload['msg_id'] = msg_id
         if buttons:
             payload['keyboard'] = build_keyboard(buttons, self._appid)
-        payload.update(kwargs)
+        _merge_message_fields(payload, kwargs)
         _reject_rich_send_check(payload, send_check)
         if sensitive or sensitive_actor.get() is not None:
             return await self._send_sensitive(endpoint, payload, send_check, operation='proactive', actor_id=sensitive_actor_id)
@@ -560,7 +660,7 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
     async def send_image(self, target_type, target_id, image_data, content='', *, msg_id=None):
         """主动推送图片 (target_type: 'group' 或 'user')"""
         prefix = 'groups' if target_type == 'group' else 'users'
-        file_info = await upload_media_bytes(self, image_data, 1, f'/v2/{prefix}/{target_id}/files')
+        file_info = await self._upload_with_preview(image_data, 1, f'/v2/{prefix}/{target_id}/files')
         if not file_info:
             return False, {'message': '图片上传失败'}
         payload = {
@@ -621,17 +721,46 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
             return False, {'message': 'no interaction_id'}
         return await self.put(f'/interactions/{iid}', json={'code': code})
 
+    async def close(self):
+        tasks, self._recall_tasks = self._recall_tasks, None
+        if tasks:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        await super().close()
+
     async def recall(self, event, message_id=None):
         mid = message_id or event.message_id
         if not mid:
             return False
-        template = event.recall_endpoint
+        return await self._recall_message(event.recall_endpoint, mid, getattr(event, '_reply_plugin_name', ''))
+
+    async def _recall_message(self, template, mid, handler):
         if not template:
             return False
-        success, _ = await self.delete(template.format(message_id=mid))
+        details = {'handler': handler or '未知', 'message_id': str(mid)}
+        with _send_log_context('消息撤回', details):
+            success, _ = await self.delete(template.format(message_id=mid))
         return success
 
     # ==================== 工具 ====================
+
+    async def get_user_info(self, user_openid, *, return_error=False):
+        """按指定的用户 OpenID 查询基本信息。"""
+        user_openid = user_openid.strip() if isinstance(user_openid, str) else ''
+        if not user_openid or user_openid in ('.', '..'):
+            error = self._api_error('无效的 user_openid')
+            return (None, error) if return_error else None
+
+        try:
+            success, data = await self.get_json(f'/v2/users/{quote(user_openid, safe="")}/info')
+        except Exception as error:
+            success, data = False, self._api_error(str(error))
+        if not isinstance(data, dict):
+            success, data = False, self._api_error('用户资料接口响应格式无效')
+        if not success:
+            return (None, data) if return_error else None
+        return (data, None) if return_error else data
 
     async def get_share_link(self, callback_data=None):
         """生成添加机器人好友的分享链接，callback_data 最长 32 字符。"""
@@ -829,9 +958,7 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
         if not group_id or not member_id:
             return None
         success, data = await self.get_json(f'/v2/groups/{group_id}/members/{member_id}')
-        if success and isinstance(data, dict):
-            return data
-        return None
+        return data if success and isinstance(data, dict) else None
 
     get_group_member_info = get_group_member
 
@@ -842,7 +969,6 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
             group_id,
             'members',
             params=params,
-            handle_error=not return_error,
         )
         if not success:
             return (None, data) if return_error else None
@@ -859,65 +985,43 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
         if not group_id or not isinstance(members, list) or self._log_service is None:
             return
 
-        lock = self._group_member_sync_locks.setdefault(group_id, asyncio.Lock())
-        async with lock:
-            try:
-                if not hasattr(self._log_service, 'group_member_rows'):
+        try:
+            merge_page = getattr(self._log_service, 'group_members_merge_page', None)
+            if merge_page is None and not hasattr(self._log_service, 'group_member_rows'):
+                async with self._group_member_sync_locks.setdefault(group_id, asyncio.Lock()):
                     await self._sync_legacy_group_members(group_id, members)
-                    return
+                return
 
-                rows = await self._log_service.group_member_rows(group_id)
-                user_map = {}
-                for row in rows:
-                    user_map[row['user_id']] = build_member_entry(
-                        row['user_id'], row['last_active'],
-                        row['member_role'], row['extra'],
-                    )
+            updates, bot_ids = {}, set()
+            for member in members:
+                if not isinstance(member, dict):
+                    continue
+                uid = str(member.get('member_openid') or '').strip()
+                if not uid:
+                    continue
+                username = clean_display_name(member.get('username', ''))
+                if username:
+                    queue_member_name(self._log_service, uid, username)
+                updates.setdefault(uid, {}).update({
+                    key: value for key in ('username', 'member_role', 'joined_at', 'union_openid')
+                    if (value := member.get(key)) not in (None, '')
+                })
+                if member.get('bot'):
+                    bot_ids.add(uid)
 
-                for member in members:
-                    if not isinstance(member, dict):
-                        continue
-                    member_openid = str(member.get('member_openid') or '').strip()
-                    if not member_openid:
-                        continue
-                    username = clean_display_name(member.get('username', ''))
-                    if username:
-                        queue_member_name(self._log_service, member_openid, username)
-                    entry = user_map.setdefault(
-                        member_openid,
-                        {'userid': member_openid, 'last_active': ''},
-                    )
-                    entry['userid'] = member_openid
-                    entry.update({
-                        key: value
-                        for key in ('username', 'member_role', 'joined_at', 'union_openid')
-                        if (value := member.get(key)) not in (None, '')
-                    })
-
-                payload = [
-                    (
-                        group_id,
-                        uid,
-                        str(entry.get('last_active') or ''),
-                        str(entry.get('member_role') or ''),
-                        member_extra_json(entry),
-                    )
-                    for uid, entry in user_map.items()
-                ]
-                await self._log_service.group_members_write(payload)
-                self._forget_group_record(group_id)
-
-                bots = [
-                    str(member.get('member_openid'))
-                    for member in members
-                    if isinstance(member, dict)
-                    and member.get('bot')
-                    and member.get('member_openid')
-                ]
-                for uid in bots:
-                    await self._log_service.group_bot_mark(uid)
-            except Exception as error:
-                log.warning(f'[{self._appid}] 群成员列表写入数据库失败 group={group_id}: {error}')
+            if merge_page is not None:
+                await merge_page(group_id, updates, bot_ids)
+            else:
+                # 兼容仅提供整群读取接口的行表适配器，仅提交本页变化。
+                async with self._group_member_sync_locks.setdefault(group_id, asyncio.Lock()):
+                    rows = await self._log_service.group_member_rows(group_id)
+                    existing = ((r['user_id'], r['last_active'], r['member_role'], r['extra']) for r in rows)
+                    await self._log_service.group_members_write(merge_member_page_rows(group_id, updates, existing))
+                    for uid in bot_ids:
+                        await self._log_service.group_bot_mark(uid)
+            self._forget_group_record(group_id)
+        except Exception as error:
+            log.warning(f'[{self._appid}] 群成员列表写入数据库失败 group={group_id}: {error}')
 
     async def _sync_legacy_group_members(self, group_id, members):
         """兼容仍以 groups_users.users JSON 列存储成员的旧日志服务。"""
@@ -998,14 +1102,26 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
         member_openids, error = self._normalize_group_member_openids(member_openids)
         if error:
             return False, error
-        payload = {'member_openids': member_openids}
-        if add_to_member_blacklist:
-            payload['add_to_member_blacklist'] = True
-        return await self._request_group(
+        success, data = await self._request_group(
             group_id,
             'batch_remove_members',
-            payload=payload,
+            payload={'member_openids': member_openids},
         )
+        if not success or not add_to_member_blacklist:
+            return success, data
+
+        blacklist_ok, blacklist = await self.operate_group_member_blacklist(group_id, 'add', member_openids)
+        removal_result = data.get('remove_members_result', 'success')
+        if not blacklist_ok:
+            return False, {**blacklist, 'remove_members_result': removal_result}
+        failed_openids = blacklist.get('fail_openids')
+        if failed_openids:
+            return False, {
+                **self._api_error('群成员已移除，部分成员加入黑名单失败'),
+                'remove_members_result': removal_result,
+                'fail_openids': failed_openids,
+            }
+        return True, data
 
     remove_group_members = batch_remove_group_members
 
@@ -1018,22 +1134,24 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
         return_error=False,
     ):
         """分页查询群黑名单，limit 范围为 1 到 100。"""
+        return await self._get_group_page(group_id, 'member_blacklist', 'users', cursor, limit, return_error, default=20, maximum=100)
+
+    async def _get_group_page(self, group_id, endpoint, items_key, cursor, limit, return_error, *, default, maximum):
         try:
-            limit = max(1, min(int(limit), 100))
-        except (TypeError, ValueError):
-            limit = 20
+            limit = max(1, min(int(limit), maximum))
+        except (TypeError, ValueError, OverflowError):
+            limit = default
         params = {'limit': limit}
         if cursor:
             params['cursor'] = str(cursor)
         success, data = await self._request_group(
             group_id,
-            'member_blacklist',
+            endpoint,
             params=params,
-            handle_error=not return_error,
         )
         if not success:
             return (None, data) if return_error else None
-        data.setdefault('users', [])
+        data.setdefault(items_key, [])
         data.setdefault('next_cursor', '')
         return (data, None) if return_error else data
 
@@ -1067,23 +1185,20 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
         return normalized, None
 
     _GROUP_RECORD_TTL = 30
-    _GROUP_RECORD_MAX = 512
 
     async def get_group_record(self, group_id):
         """从 data.db 读取完整群记录 (成员来自 group_members)，不调用平台接口。"""
         if not group_id or self._log_service is None:
             return None
         group_id = str(group_id)
-        now = time.time()
         cached = self._group_record_cache.get(group_id)
-        if cached is not None and now < cached[0]:
+        if cached is not None:
             counter('group_record_cache_hit')
-            return cached[1]
+            return cached
         counter('group_record_cache_miss')
+        revision = self._group_record_revision
         row = await self._log_service.db_fetch_one(
-            'SELECT group_id, group_name, group_member_num, is_admin, '
-            'is_full_access, allow_proactive_msg, in_group '
-            'FROM groups_users WHERE group_id=?',
+            f'SELECT {GROUP_RECORD_COLUMNS} FROM groups_users WHERE group_id=?',
             (group_id,),
         )
         if not row:
@@ -1093,46 +1208,34 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
             'group_name': str(row.get('group_name') or ''),
             'users': await self._log_service.group_member_entries(group_id),
             'group_member_num': int(row.get('group_member_num') or 0),
-            'is_admin': bool(row.get('is_admin')),
+            **group_bot_fields(row),
             'is_full_access': bool(row.get('is_full_access')),
             'allow_proactive_msg': bool(row.get('allow_proactive_msg')),
             'in_group': bool(row.get('in_group')),
+            **group_profile_fields(row),
         }
-        self._remember_group_record(group_id, now, record)
+        # 成员读取期间可能已经收到权限变更，不能把失效的快照重新写回缓存。
+        if revision == self._group_record_revision:
+            self._group_record_cache.put(group_id, record, self._GROUP_RECORD_TTL, 1 + len(record['users']))
         return record
 
-    def _remember_group_record(self, group_id, now, record):
-        cache = self._group_record_cache
-        cache[group_id] = (now + self._GROUP_RECORD_TTL, record)
-        excess = len(cache) - self._GROUP_RECORD_MAX
-        if excess > 0:
-            for key in list(cache)[:excess]:
-                cache.pop(key, None)
-
     def _forget_group_record(self, group_id):
-        self._group_record_cache.pop(str(group_id), None)
+        self._group_record_revision += 1
+        self._group_record_cache.discard(str(group_id))
 
-    async def _handle_group_error(self, group_id, error):
-        state = _group_error_state(error)
-        if not state or self._log_service is None:
+    async def _mark_group_left(self, group_id):
+        if self._log_service is None:
             return
-        group_id = str(group_id)
-        if state == 'removed':
-            await self._log_service.group_row_delete(group_id)
-        else:
-            await self._log_service.db_execute(
-                'INSERT INTO groups_users '
-                '(group_id, is_admin, is_full_access, allow_proactive_msg, in_group) '
-                'VALUES (?, 0, 0, 0, 0) ON CONFLICT(group_id) DO UPDATE SET '
-                'is_admin=0, is_full_access=0, allow_proactive_msg=0, in_group=0',
-                (group_id,),
-            )
-        action = '已清理群成员和全量群记录' if state == 'removed' else '已标记退群并移出全量群'
+        await self._log_service.db_execute(
+            'INSERT INTO groups_users (group_id, in_group) VALUES (?, 0) '
+            'ON CONFLICT(group_id) DO UPDATE SET is_admin=0, is_full_access=0, allow_proactive_msg=0, '
+            "in_group=0, bot_member_role='', recv_msg_setting='', admin_permissions='[]'",
+            (group_id,),
+        )
         self._forget_group_record(group_id)
-        log.info(f'[{self._appid}] 群 {group_id} {action}')
 
     async def _request_group(
-        self, group_id, endpoint, *, payload=None, params=None, handle_error=True,
+        self, group_id, endpoint, *, payload=None, params=None, defer_cleanup=False,
     ):
         """请求群接口并统一处理错误，返回 (是否成功, 响应 JSON)。"""
         if not group_id:
@@ -1140,89 +1243,164 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
         try:
             url = f'/v2/groups/{group_id}/{endpoint}'
             if payload is None:
-                success, data = await self.get_json(url, **({'params': params} if params else {}))
+                options = {'params': params} if params else {}
+                if defer_cleanup:
+                    options['_defer_cleanup'] = True
+                success, data = await self.get_json(url, **options)
             else:
                 success, data = await self.post_json(url, payload)
         except Exception as e:
             success, data = False, {'message': str(e), 'code': -1}
-        data = data if isinstance(data, dict) else {'message': str(data), 'code': -1}
-        if not success and handle_error:
-            await self._handle_group_error(group_id, data)
+        if not isinstance(data, dict):
+            return False, self._api_error('群接口响应格式无效')
         return success, data
+
+    async def _save_group_profile(self, sql, params, *, require_in_group):
+        if not require_in_group:
+            await self._log_service.db_execute(sql, params)
+            return True
+        # 请求发出后也可能退群。让 SQLite 在写入时检查状态，避免旧响应恢复群权限。
+        changed = await self._log_service.db_execute_ops(((sql + ' WHERE groups_users.in_group=1', params),))
+        return bool(changed)
 
     async def get_group_info(self, group_id, *, return_error=False):
         """获取群资料，写入 data.db，成功时返回接口数据。"""
-        success, data = await self._request_group(
-            group_id, 'info', handle_error=not return_error)
+        success, data = await self._request_group(group_id, 'info')
         if not success:
             return (None, data) if return_error else None
+        await self._store_group_info(group_id, data, require_in_group=False)
+        return (data, None) if return_error else data
+
+    async def _store_group_info(self, group_id, data, *, require_in_group):
         group_name = clean_display_name(data.get('group_name', ''))
         try:
             member_num = max(0, int(data.get('group_member_num') or 0))
         except (TypeError, ValueError):
             member_num = 0
         if self._log_service is not None:
-            await self._log_service.db_execute(
+            profile = group_profile_fields(data)
+            saved = await self._save_group_profile(
                 """
-                INSERT INTO groups_users (group_name, group_id, group_member_num, in_group)
-                VALUES (?, ?, ?, 1)
+                INSERT INTO groups_users (
+                    group_name, group_id, group_member_num, in_group,
+                    group_finger_memo, group_class_text, group_tags, owner_openid, owner_union_openid
+                )
+                VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?)
                 ON CONFLICT(group_id) DO UPDATE SET
                     group_name=excluded.group_name,
                     group_member_num=excluded.group_member_num,
-                    in_group=1
+                    in_group=1,
+                    group_finger_memo=excluded.group_finger_memo,
+                    group_class_text=excluded.group_class_text,
+                    group_tags=excluded.group_tags,
+                    owner_openid=excluded.owner_openid,
+                    owner_union_openid=excluded.owner_union_openid
                 """,
-                (group_name, str(group_id), member_num),
+                (
+                    group_name, str(group_id), member_num,
+                    profile['group_finger_memo'],
+                    profile['group_class_text'], json.dumps(profile['group_tags'], ensure_ascii=False),
+                    profile['owner_openid'], profile['owner_union_openid'],
+                ),
+                require_in_group=require_in_group,
             )
+            if not saved:
+                return False
         self._forget_group_record(group_id)
-        return (data, None) if return_error else data
+        return True
+
+    async def get_group_announces(self, group_id, *, cursor='', limit=10, return_error=False):
+        """按平台顺序查询群公告和首页入群须知，每页最多 50 条。"""
+        return await self._get_group_page(group_id, 'announces', 'announces', cursor, limit, return_error, default=10, maximum=50)
+
+    get_group_announcements = get_group_announces
 
     async def get_group_bot_state(self, group_id, *, return_error=False):
         """获取机器人群状态，并同步 data.db 中的群权限字段。"""
-        success, data = await self._request_group(
-            group_id, 'bot_state', handle_error=not return_error)
+        success, data = await self._request_group(group_id, 'bot_state')
         if not success:
             return (None, data) if return_error else None
+        await self._store_group_bot_state(group_id, data, require_in_group=False)
+        return (data, None) if return_error else data
+
+    async def _store_group_bot_state(self, group_id, data, *, require_in_group):
         if self._log_service is not None:
             group_id = str(group_id)
             role = str(data.get('member_role') or '')
-            is_full_access = data.get('recv_msg_setting') == 'all'
-            await self._log_service.db_execute(
+            scope = str(data.get('recv_msg_setting') or '')
+            permissions = admin_permissions(data.get('admin_permissions'))
+            saved = await self._save_group_profile(
                 """
                 INSERT INTO groups_users (
-                    group_id, is_admin, is_full_access, allow_proactive_msg, in_group
-                ) VALUES (?, ?, ?, ?, 1)
+                    group_id, is_admin, is_full_access, allow_proactive_msg, in_group,
+                    bot_member_role, recv_msg_setting, admin_permissions
+                ) VALUES (?, ?, ?, ?, 1, ?, ?, ?)
                 ON CONFLICT(group_id) DO UPDATE SET
                     is_admin=excluded.is_admin,
                     is_full_access=excluded.is_full_access,
                     allow_proactive_msg=excluded.allow_proactive_msg,
+                    bot_member_role=excluded.bot_member_role,
+                    recv_msg_setting=excluded.recv_msg_setting,
+                    admin_permissions=excluded.admin_permissions,
                     in_group=1
                 """,
                 (
                     group_id,
                     1 if role in ('admin', 'owner') else 0,
-                    1 if is_full_access else 0,
+                    1 if scope == 'all' else 0,
                     1 if data.get('allow_proactive_msg') else 0,
+                    role, scope, json.dumps(permissions, ensure_ascii=False),
                 ),
+                require_in_group=require_in_group,
             )
+            if not saved:
+                return False
         self._forget_group_record(group_id)
-        return (data, None) if return_error else data
+        return True
 
-    async def refresh_group_info(self, group_id):
-        """同时刷新群资料和机器人群状态，并返回两个接口的结果。"""
-        (group_info, group_error), (bot_state, bot_state_error) = await asyncio.gather(
-            self.get_group_info(group_id, return_error=True),
-            self.get_group_bot_state(group_id, return_error=True),
+    async def refresh_group_info(self, group_id, *, allow_left=False):
+        """并发刷新群资料和机器人状态。手动复查时允许查询本地已标记退群的群聊。"""
+        was_left = False
+        if self._log_service is not None:
+            in_group = await self._log_service.db_fetch_value('SELECT in_group FROM groups_users WHERE group_id=?', (str(group_id),))
+            was_left = in_group == 0
+            if was_left and not allow_left:
+                return {
+                    'group_info': None,
+                    'bot_state': None,
+                    'removed': False,
+                    'left_group': True,
+                    'errors': {'group_info': None, 'bot_state': None},
+                }
+        # 两个请求都完成后再写入，退群或群不存在的响应优先于另一接口的成功。
+        (info_ok, info), (state_ok, state) = await asyncio.gather(
+            self._request_group(group_id, 'info', defer_cleanup=True),
+            self._request_group(group_id, 'bot_state', defer_cleanup=True),
         )
-        states = {_group_error_state(error) for error in (group_error, bot_state_error)}
-        state = 'removed' if 'removed' in states else 'left_group' if 'left_group' in states else ''
-        if state:
-            source_error = group_error if _group_error_state(group_error) == state else bot_state_error
-            await self._handle_group_error(group_id, source_error)
+        group_error = None if info_ok else info
+        bot_state_error = None if state_ok else state
+        failure = group_refresh_error(group_id, group_error, bot_state_error)
+        action = failure.action if failure else None
+        left_group = action == Action.MARK_LEFT
+        group_info = bot_state = None
+        # 复查已退群的群时，必须先通过机器人状态接口确认在群，再写入群资料。
+        if not left_group and action != Action.REMOVE_GROUP and (not was_left or state_ok):
+            if state_ok:
+                if await self._store_group_bot_state(group_id, state, require_in_group=not was_left):
+                    bot_state = state
+                else:
+                    left_group = True
+            if info_ok and not left_group:
+                if await self._store_group_info(group_id, info, require_in_group=True):
+                    group_info = info
+                else:
+                    left_group = True
+        await self._apply_target_error(failure)
         return {
             'group_info': group_info,
             'bot_state': bot_state,
-            'removed': state == 'removed',
-            'left_group': state == 'left_group',
+            'removed': action == Action.REMOVE_GROUP,
+            'left_group': left_group,
             'errors': {
                 'group_info': {
                     'endpoint': f'/v2/groups/{group_id}/info',
@@ -1241,24 +1419,7 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
 
     async def get_group_join_requests(self, group_id, *, cursor='', limit=20, return_error=False):
         """分页获取入群申请；成功返回接口数据，失败返回 None。"""
-        try:
-            limit = max(1, min(int(limit), 50))
-        except (TypeError, ValueError):
-            limit = 20
-        params = {'limit': limit}
-        if cursor:
-            params['cursor'] = str(cursor)
-        success, data = await self._request_group(
-            group_id,
-            'join_request_list',
-            params=params,
-            handle_error=not return_error,
-        )
-        if not success:
-            return (None, data) if return_error else None
-        data.setdefault('list', [])
-        data.setdefault('next_cursor', '')
-        return (data, None) if return_error else data
+        return await self._get_group_page(group_id, 'join_request_list', 'list', cursor, limit, return_error, default=20, maximum=50)
 
     async def review_group_join_request(
         self,
@@ -1295,7 +1456,6 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
         success, data = await self._request_group(
             group_id,
             'restrict_chat_setting',
-            handle_error=not return_error,
         )
         if not success:
             return (None, data) if return_error else None
@@ -1326,26 +1486,31 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
 
     async def get_image_size(self, image_input):
         client = await self._ensure_client()
-        return await _get_image_size(client, image_input)
+        return await _get_image_size(client, image_input, appid=self._appid)
 
     async def upload_media(self, event, file_bytes, file_type, *, file_name=None):
         endpoint = event.media_upload_endpoint
         if not endpoint:
             return None
-        return await upload_media_bytes(self, file_bytes, file_type, endpoint, file_name=file_name)
+        return await self._upload_with_preview(file_bytes, file_type, endpoint, file_name=file_name)
+
+    async def _upload_with_preview(self, file_bytes, file_type, endpoint, *, file_name=None):
+        file_info = await upload_media_bytes(self, file_bytes, file_type, endpoint, file_name=file_name)
+        if file_info:
+            if isinstance(file_bytes, bytes):
+                await bind_preview(self, file_info, await self._save_media(file_bytes, file_type))
+            else:
+                remember_preview(self._appid, file_info, file_type, file_bytes)
+        return file_info
 
     # ==================== 载荷构建 ====================
 
-    def _build_payload(self, event, content, buttons, media, msg_type, *, prompt_buttons=None, **kwargs):
-        payload = self._build_core_payload(content, buttons, media, msg_type, **kwargs)
+    def _build_payload(self, event, content, buttons, media, msg_type, **kwargs):
+        payload = self._build_core_payload(content, buttons, media, msg_type, endpoint=event.reply_endpoint, **kwargs)
         _set_msg_or_event_id(payload, event)
-        if prompt_buttons:
-            pk = build_prompt_keyboard(prompt_buttons)
-            if pk:
-                payload['prompt_keyboard'] = pk
         return payload
 
-    def _build_core_payload(self, content, buttons, media, msg_type, **kwargs):
+    def _build_core_payload(self, content, buttons, media, msg_type, *, endpoint='', suggest_prompt=None, **kwargs):
         """统一载荷构建 (回复/推送共用)"""
         skip_suffix = kwargs.pop('skip_suffix', False)
         force_verify_image_resource = kwargs.pop('force_verify_image_resource', False)
@@ -1355,6 +1520,12 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
         button_style = kwargs.pop('button_style', None)
         use_md = cfg.get_bot_setting(self._appid, 'message.use_markdown', True)
         payload = {'msg_seq': _msg_seq()}
+        if kwargs.get('msg_id') and kwargs.get('event_id'):
+            raise ValueError('msg_id 与 event_id 只能提供一个')
+        if suggest_prompt is not None:
+            if not endpoint.startswith('/v2/users/') or media or msg_type not in (None, MSG_TYPE_TEXT, MSG_TYPE_MARKDOWN):
+                raise ValueError('suggest_prompt 仅支持单聊文本或 Markdown 消息')
+            payload['suggest_prompt'] = _suggest_prompts(suggest_prompt)
         for k in ('msg_id', 'event_id'):
             v = kwargs.pop(k, None)
             if v:
@@ -1388,5 +1559,5 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
                 'message_id': str(message_reference_id),
                 'ignore_get_message_error': True,
             }
-        payload.update(kwargs)
+        _merge_message_fields(payload, kwargs)
         return payload

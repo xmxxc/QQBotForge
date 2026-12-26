@@ -5,6 +5,8 @@ import html
 import re
 from urllib.parse import unquote
 
+from core.message.nudge import targets_self
+
 
 class MessageUtils:
     """消息解析静态工具类 — 不可实例化，仅容纳无状态纯函数和正则模式"""
@@ -38,6 +40,46 @@ class MessageUtils:
                 url = att.get('url') or ''
                 return html.unescape(str(url)) or None
         return None
+
+    @staticmethod
+    def _media_url(value):
+        if not isinstance(value, str):
+            return ''
+        url = html.unescape(value).strip()
+        if url.startswith(('http://', 'https://')) and not any(char.isspace() for char in url):
+            return url
+        return ''
+
+    @staticmethod
+    def video_attachment_label(attachments):
+        """取第一个可用的视频 URL，转为面板识别的媒体标记。"""
+        if not isinstance(attachments, list):
+            return ''
+        for att in attachments:
+            if not isinstance(att, dict) or not str(att.get('content_type') or '').lower().startswith('video/'):
+                continue
+            if url := MessageUtils._media_url(att.get('url')):
+                return f'[视频]{url}'
+        return ''
+
+    @staticmethod
+    def media_attachment_label(attachments):
+        """面板只展示一个媒体附件，保留已有的视频优先级。"""
+        if not isinstance(attachments, list) or not attachments:
+            return ''
+        if video := MessageUtils.video_attachment_label(attachments):
+            return video
+        for att in attachments:
+            if not isinstance(att, dict):
+                continue
+            content_type = str(att.get('content_type') or '').lower()
+            if content_type != 'voice' and not content_type.startswith('audio/'):
+                continue
+            # QQ 的原始语音通常是 AMR，优先使用浏览器可播放的 WAV。
+            url = MessageUtils._media_url(att.get('voice_wav_url')) or MessageUtils._media_url(att.get('url'))
+            if url:
+                return f'[语音]{url}'
+        return ''
 
     @staticmethod
     def extract_msg_idx(scene):
@@ -87,6 +129,10 @@ def _parse_common_fields(event, d):
     """提取公共字段 (id/author/content/group/image)"""
     event.message_id = d.get('id', '')
     event.message_type = d.get('message_type')
+    nudge = d.get('nudge')
+    if isinstance(nudge, dict) and event.is_nudge:
+        event.nudge = nudge
+        event.is_nudge_self = targets_self(event.nudge_to, direct=event.is_direct)
     ark_data = d.get('ark_data')
     event.ark_data = ark_data if isinstance(ark_data, dict) else {}
     ark_type = event.ark_data.get('ark_type')
@@ -107,7 +153,12 @@ def _parse_common_fields(event, d):
     author = author if isinstance(author, dict) else {}
     event.user_id = author.get('member_openid') or author.get('id', '')
     event.raw_user_id = event.user_id
-    event.username = author.get('username', '')
+    member_nickname = author.get('member_nickname')
+    event.member_nickname = member_nickname if isinstance(member_nickname, str) else ''
+    username = author.get('username')
+    event.username = username if isinstance(username, str) else ''
+    avatar = author.get('avatar')
+    event.avatar = avatar if isinstance(avatar, str) else ''
     event.member_role = author.get('member_role', '')
     event.union_openid = author.get('union_openid', '')
     event.is_bot = author.get('bot', False)

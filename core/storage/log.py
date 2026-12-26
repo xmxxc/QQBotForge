@@ -2,22 +2,28 @@
 """SQLite 日志 + 数据服务 — LogService / SharedLogService"""
 
 import asyncio
+import json
 import os
+import sqlite3
 from collections import Counter
 from datetime import datetime, timedelta
 from itertools import groupby
 from queue import Full
 
+from core.base.cache import ExpiringCache
 from core.base.logger import SERVICE, get_logger, now_str, on_error
 from core.base.metrics import counter
 from core.base.tasks import spawn
-from core.storage._base import _BaseLogService, _BatchQueue
+from core.storage._base import _DATE_DIR_RE, _BaseLogService, _BatchQueue
 from core.storage._schema import (
     _QUEUE_MAXSIZE,
     ALL_TYPES,
+    CommandUse,
     _json_field,
 )
-from core.storage.members import build_member_entry
+from core.storage.chat_index_cleanup import clean_chat_indexes
+from core.storage.group_profile import admin_permissions
+from core.storage.members import build_member_entry, merge_member_page_rows
 from core.storage.message_stats import backfill_message_stats, empty_message_stats, read_message_stats
 from core.storage.share import ShareMixin
 from core.storage.subscribe import SubscribeMixin
@@ -25,12 +31,34 @@ from core.storage.wakeup import WakeupMixin
 
 log = get_logger(SERVICE, '日志')
 _DATA_BATCH_SIZE = 1000  # 后台事务分批提交，让插件确认写入有机会穿插执行。
+# 回复使用原生 OpenID。先利用反向索引确认已知地址，避免缓存未命中时逐日扫描历史消息。
+# Union ID 映射优先，空字符串仍表示已失效。
+_C2C_OPENID_QUERY = """
+    SELECT COALESCE(
+        (SELECT user_openid FROM c2c_openids WHERE union_openid=?1),
+        (SELECT user_openid FROM c2c_openids WHERE user_openid=?1 LIMIT 1)
+    ) AS user_openid
+"""
+_C2C_OPENID_LOG_QUERY = """
+    WITH received AS (
+        SELECT id, CASE WHEN json_valid(raw_message) THEN raw_message END AS raw
+        FROM log
+        WHERE user_id=? AND group_id IN ('', 'c2c') AND direction='receive' AND raw_message<>''
+    )
+    SELECT openid FROM (
+        SELECT id, COALESCE(NULLIF(json_extract(raw, '$.d.author.user_openid'), ''),
+                            json_extract(raw, '$.d.author.id')) AS openid
+        FROM received
+        WHERE json_extract(raw, '$.t')='C2C_MESSAGE_CREATE'
+          AND json_extract(raw, '$.d.author.union_openid')=?
+    )
+    WHERE typeof(openid)='text' AND openid NOT IN ('', ?)
+    ORDER BY id DESC LIMIT 1
+"""
 
 
 class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
     """SQLite 日志服务 (每个 bot 一个实例, 异步)"""
-
-    _global_callbacks_registered = False
 
     def __init__(
         self,
@@ -52,20 +80,20 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
         self._appid = str(appid)
         self._log_tag = self._appid
         self._data_write_queue = _BatchQueue(maxsize=_QUEUE_MAXSIZE)
+        self._flush_queues['_data'] = self._data_write_queue
         self._data_pending = []
+        self._track_batch = None
         self._message_stats_loop = None
         self._message_stats_jobs = {}
         self._sensitive_refs: set[str] = set()
         self._pending_sensitive_refs: set[str] = set()
         self._pending_sensitive_sends: dict[str, int] = {}
         self._pending_sensitive_targets: dict[str, Counter[tuple[str, str]]] = {}
+        self._c2c_openids = ExpiringCache(4096, adaptive=True)
 
     async def start(self):
         """启动日志服务"""
         self._message_stats_loop = asyncio.get_running_loop()
-        if not LogService._global_callbacks_registered:
-            LogService._global_callbacks_registered = True
-            on_error(LogService._global_error_dispatch)
         await self._run_io(self._ensure_today_message_schema)
         self._sensitive_refs.update(await self._run_io(self._load_sensitive_references))
         # 昨日库结构/索引后台预热, 避免首次统计查询时现场建索引
@@ -223,6 +251,8 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
         """dict → INSERT 参数元组"""
         ts = data['timestamp'] if 'timestamp' in data else now_str()
         if log_type == 'message':
+            if isinstance(data.get('_command_use'), CommandUse):
+                return data['_command_use']
             def _s(v): return str(v) if not isinstance(v, str) else v
             return (
                 ts,
@@ -236,6 +266,8 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
                 _s(data.get('direction', '')),
                 1 if data.get('at_bot', True) else 0,
                 _json_field(data, 'context', ''),
+                int(bool(data.get('command_tracked'))),
+                _json_field(data, 'nudge') if data.get('nudge') else None,
             )
         common = self._extract_common_row(log_type, data, ts)
         if common:
@@ -267,11 +299,33 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
             )
         return None
 
-    async def _flush_all(self):
-        return all(await asyncio.gather(super()._flush_all(), self._flush_data_queue(), self._flush_type('_sensitive_refs')))
+    def record_command(self, timestamp, user_id, group_id, name):
+        """已入队时立即返回；队列满时由处理该消息的协程等待准入。"""
+        entry = {'timestamp': timestamp, '_command_use': CommandUse(user_id, group_id, name, timestamp)}
+        if self.add_sync('message', entry):
+            return True
+        return self._admit_command(entry)
+
+    async def _admit_command(self, entry):
+        delay = 0.1
+        while self._accepting:
+            flushed = await self._flush_type('message')
+            if self.add_sync('message', entry):
+                return True
+            if not flushed:
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 5)
+        raise RuntimeError('命令记账在日志服务关闭后仍未能入队')
 
     def _has_backlog(self):
         return super()._has_backlog() or bool(self._data_pending or self._pending_sensitive_refs) or not self._data_write_queue.empty()
+
+    def _pending_details(self):
+        details = super()._pending_details()
+        if self._data_pending or not self._data_write_queue.empty():
+            path = self._resolve_db_path('data')
+            details.append(f'{path} (未提交 {len(self._data_pending)} 条，待分批 {self._data_write_queue.qsize()} 条)')
+        return details
 
     def db_queue(self, sql, params=()):
         """非阻塞入队；返回是否接受。需提交确认/原子事务时用 db_execute / db_execute_ops。"""
@@ -285,14 +339,11 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
                 counter('data_queue_rejected')
                 return False
 
-    async def _flush_data_queue(self):
-        return await self._flush_type('_data')
-
     async def _flush_type_inner(self, log_type):
-        if log_type == '_sensitive_refs':
-            return await self._flush_sensitive_references()
         if log_type != '_data':
             return await super()._flush_type_inner(log_type)
+        if not await self._flush_sensitive_references():
+            return False
         ops = self._data_pending
         if not ops and self._data_write_queue.empty():
             return True
@@ -325,10 +376,211 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
         """执行写操作, 返回 lastrowid"""
         return await self._run_write(self._resolve_db_path('data'), self._db_execute_sync, sql, params)
 
+    async def _flush_before_removal(self):
+        """先落盘已排队的用户或群登记，防止旧 INSERT 在删除后重建记录。"""
+        if '_data' in self._flush_jobs:
+            await self._flush_type('_data')
+        pending = len(self._data_pending) + self._data_write_queue.qsize()
+        for _ in range(0, pending, self._batch_size or 10000):
+            if not await self._flush_type('_data'):
+                raise RuntimeError('清理失效记录前写入 data.db 失败')
+
+    async def friend_row_delete(self, user_id, *, delete_user=False, invalidate_mapping=True):
+        """移除好友及其别名。仅用户不存在时删除资料。"""
+        if not user_id:
+            return
+        if delete_user:
+            await self._flush_before_removal()
+        aliases = await self._run_write(
+            self._resolve_db_path('data'), self._delete_friend_sync, user_id, delete_user, invalidate_mapping,
+        )
+        for alias in aliases:
+            self._c2c_openids.put(alias, '', 3600)
+
+    def _delete_friend_sync(self, user_id, delete_user, invalidate_mapping):
+        with self._transaction(self._resolve_db_path('data'), 'data') as conn:
+            aliases = [row[0] for row in conn.execute('SELECT union_openid FROM c2c_openids WHERE user_openid=?', (user_id,))]
+            ids = [(user_id,), *((alias,) for alias in aliases)]
+            conn.executemany('DELETE FROM members WHERE user_id=?', ids)
+            if delete_user:
+                conn.executemany('DELETE FROM users WHERE user_id=?', ids)
+            if not invalidate_mapping:
+                return ()
+            if aliases:
+                # 空值表示关系已失效，防止从旧日志重新补出过期地址。收到新的单聊后再覆盖。
+                conn.execute("UPDATE c2c_openids SET user_openid='' WHERE user_openid=?", (user_id,))
+            return aliases
+
+    async def set_private_push(self, user_id, enabled):
+        """单聊推送开关事件同时确认好友关系，名单统一使用原始 OpenID。"""
+        if not user_id:
+            return
+        await self.db_execute_ops((
+            ('INSERT INTO members (user_id, allow_proactive_msg) VALUES (?, ?) '
+             'ON CONFLICT(user_id) DO UPDATE SET allow_proactive_msg=excluded.allow_proactive_msg',
+             (user_id, int(enabled))),
+            # 清除旧名单中的 Union ID 别名，避免同一好友收到两条推送。
+            ('DELETE FROM members WHERE user_id<>? AND user_id IN '
+             '(SELECT union_openid FROM c2c_openids WHERE user_openid=?)', (user_id, user_id)),
+        ))
+
+    async def can_push_to_friend(self, user_id):
+        """按好友名单查询推送资格，同时支持已映射的 Union ID。"""
+        if not user_id:
+            return False
+        return bool(await self.db_fetch_value(
+            'SELECT allow_proactive_msg FROM members WHERE user_id=COALESCE('
+            '(SELECT user_openid FROM c2c_openids WHERE union_openid=?), ?)', (user_id, user_id),
+        ))
+
+    async def _store_c2c_openid(self, union_openid, user_openid, *, from_history=False):
+        sql = (
+            'INSERT INTO c2c_openids (union_openid, user_openid) VALUES (?, ?) '
+            'ON CONFLICT(union_openid) DO UPDATE SET user_openid=excluded.user_openid '
+            'WHERE NOT ? AND user_openid<>excluded.user_openid'
+        )
+        # 开关事件可能早于映射。原始 OpenID 已有好友记录时，旧别名不能绕过推送开关。
+        await self.db_execute_ops(
+            ((sql, (union_openid, user_openid, from_history)),),
+            on_change=(
+                'DELETE FROM members WHERE user_id=?1 AND ?1<>?2 AND EXISTS (SELECT 1 FROM members WHERE user_id=?2)',
+                (union_openid, user_openid),
+            ),
+        )
+
+    async def remember_c2c_openid(self, union_openid, user_openid):
+        """保存当前机器人的单聊地址，独立于原始消息日志的保留设置。"""
+        if self._c2c_openids.get(union_openid) == user_openid:
+            return
+        await self._store_c2c_openid(union_openid, user_openid)
+        self._c2c_openids.put(union_openid, user_openid, 3600)
+
+    async def resolve_c2c_openid(self, user_id):
+        """未知 ID 原样发送，已明确失效的 Union ID 返回 None。"""
+        cached = self._c2c_openids.get(user_id)
+        if cached is not None:
+            return cached or None
+        openid = await self.db_fetch_value(_C2C_OPENID_QUERY, (user_id,))
+        if openid is None:
+            logged_openid = await self._run_io(self._find_logged_c2c_openid, user_id)
+            if logged_openid:
+                # 收到新消息时可能已写入更新的映射，历史记录只用于补空。
+                await self._store_c2c_openid(user_id, logged_openid, from_history=True)
+                openid = await self.db_fetch_value(_C2C_OPENID_QUERY, (user_id,))
+        cached = self._c2c_openids.get(user_id)
+        if cached is not None:
+            return cached or None
+        if openid is None:
+            self._c2c_openids.put(user_id, user_id, 30)
+            return user_id
+        self._c2c_openids.put(user_id, openid, 3600)
+        return openid or None
+
+    def _find_logged_c2c_openid(self, union_openid):
+        try:
+            days = sorted(os.listdir(self._base_dir), reverse=True)
+        except FileNotFoundError:
+            return None
+        for day in days:
+            if _DATE_DIR_RE.fullmatch(day):
+                rows = self.query('message', _C2C_OPENID_LOG_QUERY, (union_openid,) * 3, date=day)
+                if rows:
+                    return rows[0]['openid']
+        return None
+
+    async def write_track_overflow(self, ops):
+        """同一轮事件循环的溢出写入共用事务。每个调用者等待提交并获得自己的新增数。"""
+        if not self._accepting:
+            raise RuntimeError('SQLite 日志服务正在关闭')
+        if self._track_batch is None:
+            rows = []
+            task = self._track_io(asyncio.create_task(self._commit_track_batch(rows)))
+            self._track_batch = rows, task
+        else:
+            rows, task = self._track_batch
+        index = len(rows)
+        rows.append(ops)
+        if len(rows) >= 64:
+            self._track_batch = None
+        try:
+            return (await asyncio.shield(task))[index]
+        except (sqlite3.IntegrityError, sqlite3.DataError, sqlite3.ProgrammingError, OverflowError):
+            # 整批已回滚，隔离单条异常，其他用户仍能入队。
+            return await self.db_execute_ops(ops)
+
+    async def _commit_track_batch(self, rows):
+        await asyncio.sleep(0)
+        if self._track_batch is not None and self._track_batch[0] is rows:
+            self._track_batch = None
+        path = self._resolve_db_path('data')
+
+        def commit():
+            inserted = []
+            with self._transaction(path, 'data') as conn:
+                for insert, update in rows:
+                    inserted.append(conn.execute(*insert).rowcount)
+                    conn.execute(*update)
+            return inserted
+
+        return await self._run_write(path, commit, draining=True)
+
+    async def read_track_overflow(self, *, count=False):
+        """使用已初始化的连接，区分无待办数据与读盘失败。"""
+        path = self._resolve_db_path('data')
+        def read():
+            with self._locked_conn(path, 'data') as conn:
+                if count:
+                    return conn.execute('SELECT COUNT(*) FROM track_overflow').fetchone()[0]
+                cursor = conn.cursor()
+                cursor.row_factory = sqlite3.Row
+                return cursor.execute('SELECT * FROM track_overflow ORDER BY rowid LIMIT 32').fetchall()
+        return await self._run_write(path, read)
+
+    async def replay_group_tracking(self, rows, user_sql):
+        """一页普通群消息在同一事务中登记并确认。单条数据异常时回到原逐条路径。"""
+        path = self._resolve_db_path('data')
+
+        def replay():
+            added = removed = 0
+            with self._transaction(path, 'data') as conn:
+                for row in rows:
+                    uid, gid = row['uid'], row['gid']
+                    conn.execute(user_sql, (uid, row['username']))
+                    ops = self._member_ops(gid, uid, row['active_date'], row['role'], '', row['is_bot'], keep_extra=True)
+                    added += conn.execute(*ops[0]).rowcount
+                    for op in ops[1:]:
+                        conn.execute(*op)
+                    removed += conn.execute(
+                        'DELETE FROM track_overflow WHERE uid=? AND gid=? AND revision=?',
+                        (uid, gid, row['revision']),
+                    ).rowcount
+            counter('group_member_writes', len(rows))
+            if added:
+                counter('group_member_new', added)
+            return removed
+
+        try:
+            return await self._run_write(path, replay)
+        except (sqlite3.IntegrityError, sqlite3.DataError):
+            return None
+
     def _db_execute_sync(self, sql, params):
         with self._transaction(self._resolve_db_path('data'), 'data') as conn:
             cursor = conn.execute(sql, params)
             return cursor.lastrowid
+
+    async def register_user_for_welcome(self, user_id, name):
+        """仅首次登记返回包含该用户的总数，供欢迎消息使用。"""
+        return await self._run_write(self._resolve_db_path('data'), self._register_user_for_welcome_sync, user_id, name)
+
+    def _register_user_for_welcome_sync(self, user_id, name):
+        with self._transaction(self._resolve_db_path('data'), 'data') as conn:
+            inserted = conn.execute('INSERT OR IGNORE INTO users (user_id, name) VALUES (?, ?)', (user_id, name))
+            if inserted.rowcount:
+                return conn.execute('SELECT COUNT(*) FROM users').fetchone()[0]
+            if name:
+                conn.execute("UPDATE users SET name=? WHERE user_id=? AND (name='' OR name IS NULL)", (name, user_id))
+            return None
 
     async def db_execute_many(self, sql, params_list):
         return await self._run_write(self._resolve_db_path('data'), self._db_execute_many_sync, sql, params_list)
@@ -337,20 +589,22 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
         with self._transaction(self._resolve_db_path('data'), 'data') as conn:
             conn.executemany(sql, params_list)
 
-    async def db_execute_ops(self, ops):
+    async def db_execute_ops(self, ops, *, on_change=None):
         """在单个事务中执行多条语句, 返回首条语句的 rowcount。
 
-        用于"插入判定 + 条件更新"这类需要原子完成、又要拿到影响行数的写入。
+        首条语句影响了行时，在同一事务末尾执行可选的 on_change 语句。
         """
-        return await self._run_write(self._resolve_db_path('data'), self._db_execute_ops_sync, ops)
+        return await self._run_write(self._resolve_db_path('data'), self._db_execute_ops_sync, ops, on_change)
 
-    def _db_execute_ops_sync(self, ops):
+    def _db_execute_ops_sync(self, ops, on_change=None):
         with self._transaction(self._resolve_db_path('data'), 'data') as conn:
             first = 0
             for index, (sql, params) in enumerate(ops):
                 cursor = conn.execute(sql, params)
                 if index == 0:
                     first = cursor.rowcount
+            if first > 0 and on_change is not None:
+                conn.execute(*on_change)
             return first
 
     async def db_execute_script(self, script):
@@ -416,7 +670,7 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
         'UPDATE group_members SET last_active=?, '
         "member_role=CASE WHEN ?<>'' THEN ? ELSE member_role END "
         'WHERE group_id=? AND user_id=? '
-        "AND (last_active<>? OR (?<>'' AND member_role<>?))"
+        "AND (last_active<? OR (last_active=? AND ?<>'' AND member_role<>?))"
     )
     # 成员同步路径: 整行覆盖 (含 extra), 角色为空时保留原值
     _MEMBER_UPDATE_SQL = (
@@ -451,7 +705,7 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
             ops.append((
                 LogService._MEMBER_TOUCH_SQL,
                 (last_active, member_role, member_role, group_id, user_id,
-                 last_active, member_role, member_role),
+                 last_active, last_active, member_role, member_role),
             ))
         else:
             ops.append((
@@ -463,10 +717,10 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
         return tuple(ops)
 
     async def group_member_touch(self, group_id, user_id, last_active,
-                                 member_role='', is_bot=False):
+                                 member_role='', is_bot=False, *, adjust_count=False):
         """记录成员活跃 (消息热路径)。返回是否为新成员。
 
-        只更新活跃时间与角色, 保留成员同步写入的其他字段 (extra)。
+        保留成员同步写入的其他字段 (extra)。仅明确的入群通知同步更新群人数。
         """
         group_id, user_id = str(group_id or ''), str(user_id or '')
         if not group_id or not user_id:
@@ -475,7 +729,10 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
             group_id, user_id, str(last_active or ''),
             str(member_role or ''), '', is_bot, keep_extra=True,
         )
-        added = await self.db_execute_ops(ops) == 1
+        increment = None
+        if adjust_count:
+            increment = ('UPDATE groups_users SET group_member_num=COALESCE(group_member_num,0)+1 WHERE group_id=?', (group_id,))
+        added = await self.db_execute_ops(ops, on_change=increment) == 1
         counter('group_member_writes')
         if added:
             counter('group_member_new')
@@ -495,12 +752,16 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
         counter('group_member_writes')
         return added
 
-    async def group_member_remove(self, group_id, user_id):
+    async def group_member_remove(self, group_id, user_id, *, adjust_count=False):
         """移除一个群成员, 返回该成员此前是否存在。"""
+        group_id = str(group_id or '')
+        decrement = None
+        if adjust_count:
+            decrement = ('UPDATE groups_users SET group_member_num=MAX(COALESCE(group_member_num,0)-1,0) WHERE group_id=?', (group_id,))
         removed = await self.db_execute_ops((
             ('DELETE FROM group_members WHERE group_id=? AND user_id=?',
-             (str(group_id or ''), str(user_id or ''))),
-        )) == 1
+             (group_id, str(user_id or ''))),
+        ), on_change=decrement) == 1
         if removed:
             counter('group_member_removes')
         return removed
@@ -513,6 +774,20 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
             (str(group_id or ''),),
         )
 
+    async def group_moderation_info(self, group_id, user_id):
+        """单次索引点查同时读取机器人在群内的权限和目标成员的角色。"""
+        row = await self.db_fetch_one(
+            'SELECT g.in_group, g.is_admin, m.member_role, m.extra, '
+            'b.user_id IS NOT NULL AS is_bot FROM groups_users g '
+            'LEFT JOIN group_members m ON m.group_id=g.group_id AND m.user_id=? '
+            'LEFT JOIN bots b ON b.user_id=? WHERE g.group_id=?',
+            (user_id, user_id, group_id),
+        )
+        if not row:
+            return None
+        member = build_member_entry(user_id, member_role=row['member_role'], extra=row['extra'], is_bot=row['is_bot'])
+        return row['in_group'], row['is_admin'], member
+
     async def group_members_write(self, rows):
         """批量整行写入成员 (user_id, last_active, member_role, extra), 单事务。"""
         if not rows:
@@ -524,9 +799,38 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
     def _group_members_write_sync(self, rows):
         """批量写成员并确保群元数据行存在。"""
         with self._transaction(self._resolve_db_path('data'), 'data') as conn:
-            for group_id, *_ in rows:
-                conn.execute(self._GROUP_ENSURE_SQL, (str(group_id),))
+            groups = dict.fromkeys(str(row[0]) for row in rows)
+            conn.executemany(self._GROUP_ENSURE_SQL, ((gid,) for gid in groups))
             conn.executemany(self._MEMBER_SET_SQL, rows)
+
+    async def group_members_merge_page(self, group_id, updates, bot_ids):
+        """在一个写事务中按本页成员的主键读取、合并资料并登记机器人。"""
+        if updates:
+            written = await self._run_write(
+                self._resolve_db_path('data'), self._merge_member_page_sync, group_id, updates, bot_ids
+            )
+            counter('group_member_writes', written)
+
+    def _merge_member_page_sync(self, group_id, updates, bot_ids):
+        with self._transaction(self._resolve_db_path('data'), 'data') as conn:
+            # 先取得写事务，避免读到的 last_active/extra 被并发事件更新后再覆盖。
+            conn.execute(self._GROUP_ENSURE_SQL, (group_id,))
+            ids = list(updates)
+            written = 0
+            for offset in range(0, len(ids), 900):
+                page = ids[offset:offset + 900]
+                existing = conn.execute(
+                    'SELECT user_id, last_active, member_role, extra FROM group_members '
+                    'WHERE group_id=? AND user_id IN (SELECT value FROM json_each(?))',
+                    (group_id, json.dumps(page, ensure_ascii=False)),
+                )
+                rows = merge_member_page_rows(group_id, {uid: updates[uid] for uid in page}, existing)
+                conn.executemany(self._MEMBER_SET_SQL, rows)
+                written += len(rows)
+            if bot_ids:
+                timestamp = now_str()
+                conn.executemany(self._BOT_MARK_SQL, ((uid, timestamp) for uid in bot_ids))
+            return written
 
     async def group_bot_mark(self, user_id):
         """登记机器人账号 (全局去重)。"""
@@ -534,6 +838,36 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
         if not user_id:
             return
         await self.db_execute(self._BOT_MARK_SQL, (user_id, now_str()))
+
+    async def group_bot_role_change(self, group_id, member_openid, role, permissions):
+        """角色变更替换权限快照，同步机器人角色但不改变活跃日期和群人数。"""
+        is_admin = role in ('admin', 'owner')
+        snapshot = admin_permissions(permissions) if is_admin else []
+        await self.db_execute_ops((
+            ('INSERT INTO groups_users (group_id, is_admin, bot_member_role, admin_permissions) VALUES (?, ?, ?, ?) '
+             'ON CONFLICT(group_id) DO UPDATE SET is_admin=excluded.is_admin, '
+             'bot_member_role=excluded.bot_member_role, admin_permissions=excluded.admin_permissions',
+             (group_id, int(is_admin), role, json.dumps(snapshot, ensure_ascii=False))),
+            ('INSERT INTO group_members (group_id, user_id, member_role) VALUES (?, ?, ?) '
+             'ON CONFLICT(group_id, user_id) DO UPDATE SET member_role=excluded.member_role',
+             (group_id, member_openid, role)),
+            (self._BOT_MARK_SQL, (member_openid, now_str())),
+        ))
+        return snapshot
+
+    async def group_bot_permission_change(self, group_id, changes):
+        """在同一个写事务中合并增量，避免并发的不同权限变更互相覆盖。"""
+        path = self._resolve_db_path('data')
+
+        def merge():
+            with self._transaction(path, 'data') as conn:
+                conn.execute(self._GROUP_ENSURE_SQL, (group_id,))
+                row = conn.execute('SELECT admin_permissions FROM groups_users WHERE group_id=?', (group_id,)).fetchone()
+                snapshot = admin_permissions(row[0], changes)
+                conn.execute('UPDATE groups_users SET admin_permissions=? WHERE group_id=?', (json.dumps(snapshot, ensure_ascii=False), group_id))
+                return snapshot
+
+        return await self._run_write(path, merge)
 
     # ---- 读取接口 ----
     # 每个接口都提供同步实现 (插件在工作线程中直接调用) 与异步包装 (框架内部用),
@@ -649,17 +983,13 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
         return await self._run_read('data', self.group_member_count_sync, group_id)
 
     async def group_row_delete(self, group_id):
-        """机器人退群: 单事务清掉群记录与其成员行。"""
+        """群资源失效时，单事务清掉群记录与其成员行。"""
         group_id = str(group_id or '')
+        await self._flush_before_removal()
         await self.db_execute_ops((
             ('DELETE FROM group_members WHERE group_id=?', (group_id,)),
             ('DELETE FROM groups_users WHERE group_id=?', (group_id,)),
         ))
-
-    @staticmethod
-    def _global_error_dispatch(error_data):
-        if SharedLogService._instance:
-            SharedLogService._instance.add_sync('error', error_data)
 
     @staticmethod
     def _global_framework_dispatch(log_data):
@@ -673,9 +1003,10 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
 class SharedLogService(_BaseLogService):
     """通用日志服务 — framework.db / error.db, 不分机器人"""
 
-    _instance = None  # 单例, 供 LogService 回调桥接使用
+    _instance = None
+    _error_registered = False
 
-    def __init__(self, base_dir, wal_mode=True, insert_interval=2, retention_days=5):
+    def __init__(self, base_dir, wal_mode=True, insert_interval=2, retention_days=5, *, chat_index_dir=None):
         super().__init__(
             base_dir,
             wal_mode,
@@ -685,10 +1016,22 @@ class SharedLogService(_BaseLogService):
             ('framework', 'error'),
         )
         self._log_tag = '通用日志'
+        self._chat_index_dir = chat_index_dir
+
+    @staticmethod
+    def _record_error(error_data):
+        if SharedLogService._instance:
+            SharedLogService._instance.add_sync('error', error_data)
 
     async def start(self):
         SharedLogService._instance = self
+        # 令牌请求早于首个机器人的 LogService.start，面板也允许在零机器人时使用。
+        if not SharedLogService._error_registered:
+            on_error(SharedLogService._record_error)
+            SharedLogService._error_registered = True
         await self._start_tasks()
+        if self._chat_index_dir:
+            self._tasks.append(asyncio.create_task(clean_chat_indexes(self._chat_index_dir, self._stop, self._run_io)))
 
     async def shutdown(self):
         SharedLogService._instance = None
