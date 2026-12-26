@@ -384,9 +384,10 @@ class ModuleManager:
                 await _await_if_coro(teardown_fn())
         except Exception as e:
             report_error(EXTENSION, name, e)
-        self._hook_manager._unregister_token(info.ctx)
-        info.instance = info.ctx = None
-        self._forget_imports(name)
+        finally:
+            self._hook_manager._unregister_token(info.ctx)
+            info.module = info.instance = info.ctx = None
+            self._forget_imports(name)
         if _persist:
             self.set_module_enabled_persist(name, False)
             log.info(f'模块 [{info.display_name or name}] 已禁用')
