@@ -6,6 +6,8 @@ specify `--repo xmxxc/QQBotForge` where supported.
 
 ## Branch workflow
 
+See [framework maintenance](framework-maintenance.md) for the upstream sync checklist and extension boundaries.
+
 - `main` maintains the reusable framework, including system plugins and examples.
 - `personal` includes the framework plus self-use plugins, modules, business tests,
   and business documentation.
