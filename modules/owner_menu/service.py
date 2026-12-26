@@ -294,7 +294,10 @@ class OwnerMenu:
             await self.reply(event, '确认已失效，请按当前状态重新操作')
             await self.ninja_home(event, saved['group'], *saved['action'][2:])
             return
-        if saved['action'][0] == 'select' or event.group_id and saved['action'][0] in {'batch_review', 'password_select'}:
+        if saved['action'][0] == 'password_select' and (event.group_id or choice == 'no'):
+            await self.unavailable(event, '确认已失效，请重新选择账号')
+            return
+        if saved['action'][0] == 'select' or event.group_id and saved['action'][0] == 'batch_review':
             await self.unavailable(event, '确认已失效，请重新选择批次')
             return
         if choice == 'no':
@@ -746,6 +749,7 @@ class OwnerMenu:
                 and ninja.unchanged(event.appid, revision))
 
     async def offer_password_change(self, event, group, account, version=None, back=('password_accounts', 0)):
+        from plugins.ninja3.account_details import password_impact
         from plugins.ninja3.owner_commands import TargetStateChangedError
         from plugins.ninja3.password_tasks import TaskError
         from plugins.ninja3.service import PASSWORD_UNAVAILABLE
@@ -761,6 +765,18 @@ class OwnerMenu:
         revision = ninja.revision(bot)
         guard = self.account_guard(event, ninja, targets)
 
+        def snapshot(conn):
+            guard(conn)
+            if not ninja.account_details.allowed(event):
+                raise TargetStateChangedError
+            row = ninja.store._account_row(conn, bot, account, fields=('open_groups', 'scope_version'))
+            data = json.loads(row)
+            return data['scope_version'], tuple(data['open_groups'])
+
+        def unchanged(conn):
+            if snapshot(conn) != scope:
+                raise TargetStateChangedError
+
         def deliverable():
             return not event.group_id or self.group_delivery(event, ninja, revision)
 
@@ -768,7 +784,8 @@ class OwnerMenu:
             await self.dispatch(click, group, back, {})
 
         try:
-            task = await tasks.select(bot, account, actor, guard=guard)
+            scope = await ninja.store.atomic(snapshot)
+            task = await tasks.select(bot, account, actor, guard=unchanged)
         except TargetStateChangedError:
             await self.unavailable(event, '账号范围已变化，请重新选择')
             return
@@ -778,7 +795,7 @@ class OwnerMenu:
             return
 
         async def state():
-            await ninja.store.atomic(guard)
+            await ninja.store.atomic(unchanged)
             current = await tasks.get(bot, task['id'])
             return current['id'] if current['state'] == 'selected' else None
 
@@ -786,30 +803,40 @@ class OwnerMenu:
             await self.reply(click, '账号范围或改密状态已变化，请重新选择')
             await refresh(click)
 
-        async def run(click, offered):
-            claim_guard = self.account_guard(click, ninja, targets)
+        async def cancel():
+            def selection_guard(current):
+                if (current['state'] != 'selected' or current['active'] or current['actor'] != actor
+                        or current['account'] != account or current.get('admin_group') is not None
+                        or not self.active or self.ninja(bot) is not ninja or not ninja.account_details.allowed(event)):
+                    raise TargetStateChangedError
 
+            await tasks.cancel(bot, task['id'], selection_guard=selection_guard)
+
+        async def run(click, offered):
             def start_guard(conn, _submitting):
                 try:
-                    claim_guard(conn)
+                    unchanged(conn)
                 except TargetStateChangedError:
                     return False
                 return True
 
             try:
-                result = await tasks.confirm(bot, offered, actor, guard=claim_guard,
+                result = await tasks.confirm(bot, offered, actor, guard=unchanged,
                                              start_guard=start_guard if click.group_id else None,
                                              guard_account_scope=bool(click.group_id))
             except TaskError as error:
                 await self.reply(click, '改密暂未完成，请查看改密记录' if click.group_id else str(error))
                 return
+            if result['state'] == 'cancelled':
+                raise TargetStateChangedError
             await self.reply(click, '改密请求已记录，请查看改密记录。' if click.group_id else ninja.password_summary(result))
 
+        impact = password_impact(scope[1])
         await self.confirmations.offer(
-            event, f'单账号改密 · 为 {format_group(account, task["account_name"])} 换一个随机密码？',
+            event, f'单账号改密 · 为 {format_group(account, task["account_name"])} 换一个随机密码？{impact}',
             label='单账号改密', confirm_label='确认', state=state, expected_snapshot=task['id'], run=run,
             business_group=group, fallback='可到后台「忍者必须死3」操作', delivery_gate=deliverable,
-            after=refresh, on_changed=changed,
+            after=refresh, on_changed=changed, before_cancel=cancel,
         )
 
     async def offer_emergency_change(self, event, group, kind, transition, back=None):
@@ -928,6 +955,8 @@ class OwnerMenu:
             label = format_group(task['account'], name) + ' · ' if name else ''
             if task['state'] == 'selected':
                 lines.append(label + '没有改（尚未提交）。请重新选择单账号改密并确认。')
+            elif task['state'] == 'cancelled':
+                lines.append(label + '已取消，未提交改密。')
             else:
                 summary = ('改密成功' if task['local'] == 'committed' else '改密尚未完成') if grouped else ninja.password_summary(task).split('。', 1)[0]
                 lines.append(label + summary)

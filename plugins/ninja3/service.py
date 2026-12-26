@@ -979,6 +979,8 @@ class Ninja3:
     def password_summary(task):
         if task['state'] == 'selected':
             return '等待确认。确认后才会换密码。'
+        if task['state'] == 'cancelled':
+            return '已取消，未提交改密。'
         if task['local'] == 'committed':
             return '已改好。'
         if task['state'] in {'prepared', 'preparing', 'submitting', 'verifying'} and task['error'] != 'result_not_persisted':
