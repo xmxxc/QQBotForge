@@ -82,18 +82,17 @@ async def test_async_start_restores_host_signal_state(monkeypatch, tmp_path, leg
     def config_get(*args):
         return args[2] if len(args) > 2 else None
 
-    monkeypatch.setattr(application, 'cfg', SimpleNamespace(init=MagicMock(), get=config_get, get_bot_configs=list, on_change=MagicMock()))
+    monkeypatch.setattr(application, 'cfg', SimpleNamespace(init=MagicMock(), get=config_get, get_bot_configs=list, on_change=MagicMock(), off_change=MagicMock()))
     monkeypatch.setattr('core.plugin._blacklist.migrate_blacklist_config', lambda: None)
     monkeypatch.setattr('web.tools._updater.handlers.get_updater', lambda _: MagicMock())
     monkeypatch.setattr(application, 'setup_logger', lambda **_: None)
     monkeypatch.setattr(application, '_tune_gc', lambda: None)
     for name, methods in {
         'ModuleManager': ('start_enabled', 'shutdown'),
-        'PluginManager': ('load_all',),
+        'PluginManager': ('load_all', 'unload_all'),
         'SharedLogService': ('start', 'shutdown'),
         'DAUService': ('start', 'stop'),
         'StatisticsService': ('start', 'stop'),
-        'BotRegistry': ('shutdown',),
         'ConfigWatcherService': (),
         'MediaCleanupService': (),
         'RestartScheduler': (),
