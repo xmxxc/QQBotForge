@@ -14,7 +14,7 @@ env:
   # Pinned test assets (ci-assets branch of this repository). Bump the SHA
   # to take new assets.
   CI_ASSETS_REPOSITORY: xmxxc/QQBotForge
-  CI_ASSETS_SHA: 7c6e832712146d6431804f469351a5d3895db302
+  CI_ASSETS_SHA: a67acef2303afa5124b61787f50533e52005d5ed
 
 jobs:
   check:
