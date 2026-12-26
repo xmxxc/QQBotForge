@@ -17,6 +17,7 @@ import core.message._http as http_mod
 from core.message.sender import MessageSender
 from core.module.hook import reset_hook_manager
 from core.network.access import TokenManager
+from core.network.api_errors import TOKEN_EXPIRED
 
 SECRET = 'fake-password-7f3a'
 
@@ -77,7 +78,7 @@ def ok_response():
 
 
 def err_response(code):
-    return SimpleNamespace(status_code=400, content=json.dumps({'code': code, 'message': 'err'}).encode())
+    return SimpleNamespace(status_code=400, content=json.dumps({'err_code' if code == TOKEN_EXPIRED else 'code': code, 'message': 'err'}).encode())
 
 
 class Grant:
@@ -348,7 +349,7 @@ async def test_blocked_send_skips_failure_handling_and_reports(hooks, monkeypatc
     hooks.register('after_send', after_send, owner='t')
     monkeypatch.setattr(sender, '_report_send_error', lambda *a, **k: calls.append('report'))
     reported = []
-    monkeypatch.setattr('core.message.sender.report_error_raw', lambda *a, **k: reported.append(k))
+    monkeypatch.setattr('core.message._http.report_api_error', lambda *a, **k: reported.append(k))
     assert blocked(await sender.reply(make_event(), SECRET, send_check=lambda: False), attempted=False)
     ok, data, _ = await sender.send_to_user('U1', SECRET, send_check=lambda: False)
     assert not ok and blocked(data, attempted=False)
@@ -537,7 +538,7 @@ async def test_token_expired_retry_rechecks_and_reports_attempted(hooks):
 
     def first():
         grant.valid = False  # 第一次业务请求在途时失效
-        return err_response(http_mod._TOKEN_EXPIRED_CODE)
+        return err_response(TOKEN_EXPIRED)
 
     wire.responses = [first]
     data = await sender.reply(make_event(), SECRET, send_check=grant)
@@ -550,7 +551,7 @@ async def test_token_expired_retry_control_sends_again(hooks):
     wire = Wire()
     sender, _ = make_sender(wire)
     grant = Grant(wire)
-    wire.responses = [err_response(http_mod._TOKEN_EXPIRED_CODE)]
+    wire.responses = [err_response(TOKEN_EXPIRED)]
     assert await sender.reply(make_event(), SECRET, send_check=grant) == {'id': 'msg-1'}
     assert wire.trace == ['check-a', 'request', 'token', 'check-a', 'request']
 

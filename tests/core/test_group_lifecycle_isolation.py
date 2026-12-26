@@ -172,6 +172,10 @@ async def test_lifecycle_backlog_uses_bounded_scheduler_tasks(lifecycle_app):
     for bot in app._bots.values():
         bot.log_service.group_member_remove = AsyncMock(return_value=False)
     client = ws_client(app)
+    # Isolate scheduler fan-out from the transport's new bounded disk queue.
+    # Provision the test burst up front so a deliberately stalled group cannot block the producer.
+    client._event_slots = asyncio.BoundedSemaphore(10002)
+    client._event_queue = asyncio.Queue(maxsize=10002)
     receipts = []
     original_receive = client._on_event_received
 

@@ -3,6 +3,7 @@
 import asyncio
 import json
 import shutil
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -12,6 +13,7 @@ from aiohttp.test_utils import make_mocked_request
 
 from core.application import Application
 from core.base.config import cfg
+from core.base.sign import generate_signature
 from core.bot.registry import BotRegistry
 from core.module.manager import ModuleManager
 from core.plugin.manager import PluginManager
@@ -25,6 +27,7 @@ async def lifecycle_app(tmp_path, sample_config_dir):
     # 仅替换平台与存储边界，使用独立临时数据。
     store = SimpleNamespace(
         add=AsyncMock(), add_sync=Mock(), db_queue=Mock(),
+        friend_row_delete=AsyncMock(), group_member_touch=AsyncMock(), group_member_remove=AsyncMock(), db_execute_ops=AsyncMock(),
         db_fetch_one=AsyncMock(return_value=None), db_execute=AsyncMock(),
     )
     app._bot_registry = BotRegistry(str(tmp_path / 'logs'), on_event=app._on_event, on_event_received=app._prepare_event)
@@ -32,7 +35,7 @@ async def lifecycle_app(tmp_path, sample_config_dir):
         app._bot_registry._bots[appid] = SimpleNamespace(
             appid=appid, name=appid, secret='fake-secret',
             log_service=store, token_manager=SimpleNamespace(),
-            sender=SimpleNamespace(refresh_group_info=AsyncMock(), ack_interaction=AsyncMock()),
+            sender=SimpleNamespace(_forget_group_record=Mock(), refresh_group_info=AsyncMock(), ack_interaction=AsyncMock()),
         )
     module_dir = tmp_path / 'modules'
     shutil.copytree(Path(__file__).parents[1] / 'fixtures/modules/lifecycle_consumer', module_dir / 'consumer')
@@ -49,10 +52,19 @@ async def lifecycle_app(tmp_path, sample_config_dir):
     cfg._ready = False
 
 
+def signed_request(app, payload, appid='123456'):
+    body = json.dumps(payload)
+    timestamp = str(int(time.time()))
+    signature = generate_signature(app.bot_registry.get(appid).secret, timestamp, body)['signature']
+    request = make_mocked_request('POST', '/', headers={
+        'X-Bot-Appid': appid, 'X-Signature-Timestamp': timestamp, 'X-Signature-Ed25519': signature,
+    })
+    request._read_bytes = body.encode()
+    return request
+
+
 async def webhook(app, payload, appid='123456'):
-    request = make_mocked_request('POST', '/', headers={'X-Bot-Appid': appid})
-    request._read_bytes = json.dumps(payload).encode()
-    return await app._handle_webhook(request)
+    return await app._handle_webhook(signed_request(app, payload, appid))
 
 
 async def eventually(predicate):
@@ -433,8 +445,7 @@ async def test_result_history_is_bounded_and_receipts_are_waiter_safe(lifecycle_
         captured.set()
         await app._on_event(event)
     handler = WebhookHandler(app.bot_registry, dispatch, on_event_received=app._prepare_event)
-    request = make_mocked_request('POST', '/', headers={'X-Bot-Appid': '123456'})
-    request._read_bytes = json.dumps(lifecycle()).encode()
+    request = signed_request(app, lifecycle())
     try:
         await handler.handle(request)
         await captured.wait()

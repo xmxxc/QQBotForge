@@ -1,8 +1,11 @@
 """_EventDedup 去重逻辑单元测试"""
 
 import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
-from core.bot.event import _EventDedup
+from core.bot.event import EventHandlerMixin, _EventDedup
+from core.message.event import Event
 
 
 class TestEventDedup:
@@ -76,6 +79,26 @@ class TestDedupSelfCollision:
 class TestDedupTTL:
     """TTL 过期清除"""
 
+    def test_expired_before_cleanup_and_active_secondary_id(self):
+        dedup = _EventDedup()
+        now = time.time()
+        dedup._next_purge = now + 60
+        dedup._seen.update(expired=now - 1, active=now + 60)
+        assert dedup.is_dup('expired', 'active') is True
+        assert dedup.is_dup('expired', 'expired') is False
+        assert dedup.is_dup('expired') is True
+        assert list(dedup._seen) == ['active', 'expired']
+
+    def test_expired_backlog_is_drained_in_batches(self):
+        dedup = _EventDedup()
+        past = time.time() - 1
+        dedup._seen.update(dict.fromkeys(range(1, 30001), past))
+        assert not dedup.is_dup(30000)
+        assert 1 < len(dedup._seen) < 30000
+        for _ in range(20):
+            assert dedup.is_dup(30000)
+        assert list(dedup._seen) == [30000]
+
     def test_expired_id_not_dup(self):
         dedup = _EventDedup()
         assert dedup.is_dup('msg_001') is False
@@ -94,3 +117,88 @@ class TestDedupTTL:
         # 下次调用会因 len > 5000 触发清理
         assert dedup.is_dup('new_msg') is False
         assert len(dedup._seen) == 1  # 只剩 new_msg
+
+
+async def test_c2c_message_index_dedup_is_scoped_to_sender(monkeypatch):
+    monkeypatch.setattr('core.bot.event.cfg', SimpleNamespace(get_bot_setting=lambda *_: True))
+    pipeline = AsyncMock(return_value=(None, "test"))
+    emit = AsyncMock()
+    handler = EventHandlerMixin()
+    handler.get_bot = lambda _: SimpleNamespace(name='bot', log_service=SimpleNamespace(add_sync=lambda *_: True))
+    handler._push_web_log = lambda *_: None
+    handler._hook_manager = SimpleNamespace(
+        group_lifecycle=SimpleNamespace(prepare=lambda *_, **__: None, wait=AsyncMock()),
+        has=lambda _: True,
+        recovery=SimpleNamespace(prepare=lambda _: None),
+        pipeline_with_owner=pipeline,
+        emit=emit,
+    )
+    handler._init_event_state()
+
+    for index, sender in enumerate(('user-1', 'user-1', 'user-2')):
+        await handler._on_event(Event.from_websocket('app', {
+            'id': f'event-{index}',
+            't': 'C2C_MESSAGE_CREATE',
+            'd': {
+                'id': f'msg-{index}',
+                'author': {'user_openid': sender},
+                'message_scene': {'ext': ['msg_idx=REFIDX_same']},
+            },
+        }))
+
+    assert [call.args[1].raw_user_id for call in pipeline.await_args_list] == ['user-1', 'user-2']
+    assert [call.args for call in emit.await_args_list] == [('after_event', call.args[1]) for call in pipeline.await_args_list]
+
+
+def test_sharded_multi_id_matches_exact_ttl_reference(monkeypatch):
+    import random
+
+    from core.bot import event
+
+    monkeypatch.setattr(event, '_DEDUP_SHARD_THRESHOLD', 32)
+    monkeypatch.setattr(event, 'time', SimpleNamespace(time=lambda: now))
+    dedup = _EventDedup()
+    rng = random.Random(71019)
+    expected = {}
+    now = 10_000
+    for i in range(8000):
+        now += rng.choice((0, .05, .1, .2, .4))
+        first = str(rng.randrange(8000))
+        second = str(rng.randrange(8000)) if i % 5 else first
+        extra = ('c2c_msg_idx', str(i % 3), str(i % 691)) if i % 4 == 0 else None
+        ids = (first if i % 11 else '', second, extra)
+        duplicate = any(k and expected.get(k, 0) > now for k in ids)
+        assert dedup.is_dup(*ids) == duplicate
+        if not duplicate:
+            for k in ids:
+                if k:
+                    expected[k] = now + event._DEDUP_TTL
+    assert isinstance(dedup._seen, event._DedupBuckets)
+    assert all(key in dedup._seen for key, expiry in expected.items() if expiry > now)
+
+
+async def test_dedup_sharded_idle_expiry_returns_to_single_dict(monkeypatch):
+    from core.bot import event
+
+    monkeypatch.setattr(event, '_DEDUP_SHARD_THRESHOLD', 64)
+    monkeypatch.setattr(event, 'time', SimpleNamespace(time=lambda: now))
+    h = EventHandlerMixin()
+    h._init_event_state()
+    dedup = h._dedup['bot'] = _EventDedup()
+    now = 20000
+    for i in range(512):
+        assert not dedup.is_dup(str(i), 'other-' + str(i), None)
+    now += 1
+    assert dedup.is_dup('other-1')
+    assert isinstance(dedup._seen, event._DedupBuckets)
+    now += event._DEDUP_TTL - 1
+    assert not dedup.is_dup('other-1', 'other-1', None)
+    assert dedup.is_dup('unseen', 'other-1', None)
+    assert 'unseen' not in dedup._seen
+    assert not dedup.is_dup('unseen')
+    await h._expire_idle_event_caches()
+    assert isinstance(dedup._seen, dict)
+    assert set(dedup._seen) == {'unseen', 'other-1'}
+    now += event._DEDUP_TTL
+    await h._expire_idle_event_caches()
+    assert not h._dedup

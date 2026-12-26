@@ -339,7 +339,7 @@ async def test_max_pending_fails_closed_without_blocking_ordinary_dispatch(wired
     assert sub.establish(sub.get_status('sample-bot'))
     for sequence in range(2, 12):
         first.feed(0, t='GUILD_UPDATE', s=sequence, d={'id': 'guild'})
-    await until(lambda: len(ordinary) == 10)
+    await until(lambda: len(ordinary) == 10 and len(called) == 2)
     assert len(called) == 2
     assert sub.get_status('sample-bot').pending == 2
     assert sub.get_status('sample-bot').reason == 'overflow'
@@ -688,8 +688,14 @@ async def test_invalid_session_revokes_established_state(wired):
     first = await login(ctx, platform)
     assert sub.establish(sub.get_status('sample-bot'))
     second = await resume(ctx, platform, first)
+    transitions = []
+
+    async def observe(status):
+        transitions.append(status.phase)
+
+    ctx.subscribe_connection_status(observe)
     second.feed(9, d=False)
-    await until(lambda: ctx.get_connection_status('sample-bot').phase == 'resume_failed')
+    await until(lambda: 'resume_failed' in transitions)
     assert not sub.get_status('sample-bot').ready
     assert sub.get_status('sample-bot').reason == 'invalid_session'
     assert not sub.establish(sub.get_status('sample-bot'))

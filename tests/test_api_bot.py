@@ -1,6 +1,11 @@
 """API 测试: 机器人模块 (bots, robot/info, robot/qrcode, bot/restart)"""
 
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+
 from tests.helpers import assert_success_response
+from web.tools._bot import info as robot_info
 
 
 class TestBots:
@@ -21,14 +26,35 @@ class TestBots:
 class TestRobotInfo:
     """机器人信息接口测试"""
 
-    async def test_get_robot_info(self, api_client, auth_cookies):
-        resp = await api_client.get('/api/robot/info', cookies=auth_cookies)
-        # 无 _bot_manager 时可能返回各种状态
-        assert resp.status in (200, 404, 500)
+    @pytest.fixture
+    async def fake_robot_info_api(self, monkeypatch):
+        async def share_info(request):
+            return web.json_response({
+                'retcode': 0,
+                'data': {'robot_data': {'appid': request.query['robot_appid'], 'robot_name': '测试机器人'}},
+            })
 
-    async def test_get_robot_info_with_appid(self, api_client, auth_cookies):
+        app = web.Application()
+        app.router.add_get('/share-info', share_info)
+        async with TestServer(app) as server:
+            monkeypatch.setattr(robot_info, '_API_URL', f'{server.make_url("/share-info")}?robot_appid={{}}')
+            yield
+
+    async def test_get_robot_info(self, api_client, auth_cookies, fake_robot_info_api):
+        resp = await api_client.get('/api/robot/info', cookies=auth_cookies)
+        assert resp.status == 200
+        data = await resp.json()
+        assert_success_response(data)
+        assert data['name'] == '测试机器人'
+        assert data['appid'] == ''
+
+    async def test_get_robot_info_with_appid(self, api_client, auth_cookies, fake_robot_info_api):
         resp = await api_client.get('/api/robot/info?appid=123456', cookies=auth_cookies)
-        assert resp.status in (200, 404, 500)
+        assert resp.status == 200
+        data = await resp.json()
+        assert_success_response(data)
+        assert data['name'] == '测试机器人'
+        assert data['appid'] == '123456'
 
     async def test_get_robot_info_no_auth(self, api_client):
         resp = await api_client.get('/api/robot/info')
@@ -59,3 +85,45 @@ class TestBotRestart:
     async def test_restart_no_auth(self, api_client):
         resp = await api_client.post('/api/bot/restart', json={})
         assert resp.status == 401
+
+
+async def test_toggle_bot_replace_failure(api_client, auth_cookies, api_config_dir, monkeypatch):
+    import os
+    from pathlib import Path
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    import yaml
+
+    from core.base.config import cfg
+
+    path = Path(api_config_dir, 'config', 'bot.yaml')
+    original = path.read_bytes()
+    previous = cfg.get_bot_config('123456')
+    assert cfg.get_bot_setting('123456', 'enabled') is True
+    sync = AsyncMock()
+    monkeypatch.setattr('web.api.get_app', lambda: SimpleNamespace(bot_registry=SimpleNamespace(_sync=sync)))
+    replace = os.replace
+
+    def deny_bot_replace(source, destination):
+        if Path(destination) == path:
+            raise PermissionError('simulated replacement failure')
+        return replace(source, destination)
+
+    payload = {'appid': '123456', 'enabled': False}
+    with monkeypatch.context() as disk:
+        disk.setattr(os, 'replace', deny_bot_replace)
+        response = await api_client.post('/api/bots/toggle', json=payload, cookies=auth_cookies)
+    assert response.status == 500
+    assert (await response.json())['success'] is False
+    assert path.read_bytes() == original
+    assert cfg.get_bot_config('123456') is previous
+    assert cfg.get_bot_setting('123456', 'enabled') is True
+    sync.assert_not_awaited()
+
+    response = await api_client.post('/api/bots/toggle', json=payload, cookies=auth_cookies)
+    assert response.status == 200
+    assert (await response.json())['success'] is True
+    assert cfg.get_bot_setting('123456', 'enabled') is False
+    assert yaml.safe_load(path.read_text(encoding='utf-8'))['bots'][0]['enabled'] is False
+    sync.assert_awaited_once_with(report_appid='123456')

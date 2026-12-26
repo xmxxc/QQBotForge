@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from core.application import Application
-from core.display import display_group, display_group_for_bot, display_member, format_group, format_member
+from core.display import USER_NAME_UPSERT_SQL, display_group, display_group_for_bot, display_member, format_group, format_member
 from core.message.event import Event
 from core.message.sender import MessageSender
 from tests.core.test_connection_status import Platform, until
@@ -129,7 +129,7 @@ async def test_events_consumed_or_dropped_by_hooks_still_record_names(stored_nam
     event.username = '发送者'
     event.mentions = [{'id': 'mentioned', 'username': '被提及'}]
     await app._on_event(event)
-    await service._flush_data_queue()
+    await service._flush_type('_data')
     assert consumed == ['native-sender']
     assert await display_member('app', 'native-sender') == '发送者（…nder）'
     assert await display_member('app', 'mentioned') == '被提及（…oned）'
@@ -145,7 +145,7 @@ class _NameLog(_FakeLogService):
 
 
 def name_writes(store, member):
-    return [call.args[1][1] for call in store.db_queue.call_args_list if 'INTO users' in call.args[0] and call.args[1][0] == member]
+    return [call.args[1][1] for call in store.db_queue.call_args_list if call.args[0] == USER_NAME_UPSERT_SQL and call.args[1][0] == member]
 
 
 def message(name, group='g', member='member-x'):

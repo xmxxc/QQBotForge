@@ -53,6 +53,9 @@ class Platform:
     async def get_token(self):
         return "sample-token"
 
+    async def get_api_resource(self, url, *, required):
+        return True, (await self.get(url)).json()
+
     async def get_client(self):
         return self
 
@@ -291,7 +294,15 @@ async def test_registry_webhook_has_unknown_continuity_without_ws_events(registr
     async def receive(event):
         events.append(event)
 
-    response = await WebhookHandler(registry, receive).handle(Request())
+    import time
+
+    from core.base.sign import generate_signature
+
+    request = Request()
+    timestamp = str(int(time.time()))
+    signature = generate_signature(registry.get('123456').secret, timestamp, (await request.read()).decode())
+    request.headers.update({'X-Signature-Timestamp': timestamp, 'X-Signature-Ed25519': signature['signature']})
+    response = await WebhookHandler(registry, receive).handle(request)
     assert response.status == 200
     await until(lambda: bool(events))
     assert events[0].connection_context.transport == "webhook"
@@ -915,7 +926,7 @@ async def test_start_failure_is_stopped_and_does_not_leave_unknown_running_bot(
         )
 
     monkeypatch.setattr(HttpPlatform, "post", refuse)
-    monkeypatch.setattr("core.network.access._RETRY_DELAYS", (0, 0, 0))
+    monkeypatch.setattr("core.network.access.qq_retry_delay", lambda _: 0)
     await registry.start_all()
     assert len(registry) == 0
     status = ctx.get_connection_status("123456", transport="webhook")
@@ -999,10 +1010,14 @@ async def test_resumable_invalid_session_retries_same_session_with_new_attempt(w
     second.feed(10, d={"heartbeat_interval": 45000})
     await until(lambda: any(f["op"] == 6 for f in second.sent))
     attempt = ctx.get_connection_status("sample-bot").context.resume_attempt_id
+    phases = []
+
+    async def observe(status):
+        phases.append(status.phase)
+
+    ctx.subscribe_connection_status(observe)
     second.feed(9, d=True)
-    await until(
-        lambda: ctx.get_connection_status("sample-bot").phase == "resume_failed"
-    )
+    await until(lambda: "resume_failed" in phases)
     third = platform.add()
     third.feed(10, d={"heartbeat_interval": 45000})
     async with asyncio.timeout(5):

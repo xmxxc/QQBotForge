@@ -210,7 +210,7 @@ async def test_queued_names_persist_and_rename_without_changing_native_ids(store
         handler._enqueue_track(bot, event, 'app')
         await handler._track_queue.join()
         # Production SQL and queue, flushed only by this test's storage harness.
-        await service._flush_data_queue()
+        await service._flush_type('_data')
         assert await display_member('app', 'sender') == name + '（…nder）'
         assert await display_member('app', 'member-81CB') == name + '（…81CB）'
         assert event.user_id == 'sender'
@@ -225,7 +225,7 @@ async def test_name_writes_are_queued_before_any_tracking_worker_runs(stored_nam
     handler._enqueue_track(bot, _message('发送者', [{'id': 'member', 'username': '成员'}]), 'app')
     # No await has let a worker or DB operation run yet.
     assert service._data_write_queue.qsize() == 2
-    await service._flush_data_queue()
+    await service._flush_type('_data')
     assert await display_member('app', 'member') == '成员（…mber）'
 
 
@@ -353,7 +353,7 @@ async def test_application_observes_names_before_async_hooks_reorder_events(stor
         release.set()
         await old_task
     await app._track_queue.join()
-    await service._flush_data_queue()
+    await service._flush_type('_data')
     effective_id = 'union' if use_union_id else 'native'
     assert await display_member('app', effective_id) == '新名（…' + effective_id[-4:] + '）'
     assert await display_member('app', 'mentioned') == '新名（…oned）'

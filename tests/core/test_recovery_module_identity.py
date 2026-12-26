@@ -15,6 +15,25 @@ from tests.core.test_resume_processing import login
 wired = recovery_helpers.wired
 
 
+@pytest.fixture(autouse=True)
+def directory_link_support(monkeypatch):
+    if os.name != 'nt':
+        return
+    from pathlib import Path
+
+    create = Path.symlink_to
+
+    def link(path, target, **kwargs):
+        try:
+            create(path, target, **kwargs)
+        except OSError as exc:
+            if getattr(exc, 'winerror', None) == 1314:
+                pytest.skip('Windows requires permission to create directory symlinks')
+            raise
+
+    monkeypatch.setattr(Path, 'symlink_to', link)
+
+
 @pytest.fixture
 def writer_state(monkeypatch):
     state = SimpleNamespace(

@@ -56,8 +56,8 @@ class TestUpdateStart:
 
     async def test_start_update_empty_body(self, api_client, auth_cookies):
         resp = await api_client.post('/api/update/start', json={}, cookies=auth_cookies)
-        # updater 可能未初始化 (返回 500) 或成功启动 (200)
-        assert resp.status in (200, 500)
+        # QQBotForge requires the verified target commit before starting an update.
+        assert resp.status == 400
 
 
 class TestUpdateMirrors:
