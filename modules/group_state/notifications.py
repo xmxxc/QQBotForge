@@ -7,6 +7,7 @@ from collections import deque
 from dataclasses import dataclass
 from types import MappingProxyType
 
+
 def freeze(value):
     if isinstance(value, dict):
         return MappingProxyType({key: freeze(item) for key, item in value.items()})

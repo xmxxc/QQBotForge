@@ -238,7 +238,12 @@ async def test_final_gate_during_selection(ninja, change, monkeypatch):
         await h.click(payload, user='MEMBERA', group='group-a')
     finally:
         set_blacklist_map('bot-a', 'user', users)
-    assert h.texts() == ['账号或授权刚刚变化，请重新发送查询']
+    if change == 'binding':
+        # A live rebind immediately hides bot-a from the running plugin, even for a notice.
+        assert h.plugins.get_plugin_bots()['ninja3'] == ['bot-b']
+        assert h.texts() == []
+    else:
+        assert h.texts() == ['账号或授权刚刚变化，请重新发送查询']
 
 
 @pytest.mark.parametrize('result,attempts', [({'code': 'denied'}, 2), ({'code': -1}, 1), ({'code': 502}, 1), (None, 1), ({'id': 'sent'}, 1), (True, 1)])

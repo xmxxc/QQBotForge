@@ -561,6 +561,9 @@ async def test_ws_toggle_with_slow_replacement_keeps_one_owner(wired, first_ws):
     assert wired.state.fact_current(proof_b)
     if first_ws:
         assert wired.registry.get('bot-a').ws_client is None
+        # A disabled client may never have consumed its reserved mock socket.
+        while not wired.gateways['bot-a'].sockets.empty():
+            wired.gateways['bot-a'].sockets.get_nowait()
     else:
         assert serving == ws_owner
         await wired.ready_ws('bot-a', session='session-a-2')

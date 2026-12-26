@@ -303,7 +303,7 @@ async def test_explicit_new_owner_confirmation_after_revoke_keeps_old_import_blo
         ('err_code_only', 'platform_rejected', '40054010'),
         ('message_only', 'platform_rejected', 'unknown'),
         ('network', 'send_failed', 'network_error'),
-        ('suppressed', 'send_failed', 'no_response'),
+        ('platform_11293', 'platform_rejected', '11293'),
         ('raises', 'send_failed', 'RuntimeError'),
     ],
 )
@@ -332,7 +332,7 @@ async def test_binding_receipt_follows_real_sender_reply_result(access_host, mon
                 'http_status': Response(502, b'bad gateway'),
                 'err_code_only': Response(400, b'{"err_code": 40054010, "message": "denied"}'),
                 'message_only': Response(400, b'{"message": "denied"}'),
-                'suppressed': Response(400, b'{"code": 11293, "message": "ignored by framework"}'),
+                'platform_11293': Response(400, b'{"code": 11293, "message": "platform rejection"}'),
             }[outcome]
 
     class Tokens:
