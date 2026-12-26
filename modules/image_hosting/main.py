@@ -13,9 +13,6 @@
         url = await hosting.upload_bilibili(image_bytes)
         url = await hosting.upload_qq(image_bytes)
         result = await hosting.upload_qq_file(file_bytes, file_type=1)  # {'url', 'ttl', ...}
-        url = await hosting.upload_chatglm(image_bytes)
-        url = await hosting.upload_xingye(image_bytes)
-        url = await hosting.upload_nature(image_bytes)
         url = await hosting.upload_self_hosted(image_bytes, "test.png")
         url = await hosting.upload_cnb(image_bytes, "test.png")
         records = await hosting.list_cnb_assets(limit=10)
@@ -28,8 +25,8 @@
 
 __module_meta__ = {
     'name': '图床服务',
-    'description': '统一图床上传 (CNB / ChatGLM / 星野 / Nature / QQ分片 / COS / B站 / QQ频道 / 自身图床)',
-    'version': '2.3.0',
+    'description': '统一图床上传 (QQ分片 / CNB / COS / B站 / QQ频道 / 自身图床)',
+    'version': '2.5.0',
     'author': 'ElainaBot',
 }
 
@@ -38,7 +35,7 @@ import inspect
 from core.base.logger import EXTENSION, get_logger
 
 from . import public_server
-from .beds import discover_beds
+from .beds import RETIRED_BEDS, discover_beds
 from .beds._common import init_executor, parse_dimensions_from_filename, shutdown_executor  # noqa: F401
 
 log = get_logger(EXTENSION, "图床服务")
@@ -68,15 +65,18 @@ async def setup(ctx):
     }
     cfg = ctx.ensure_config(defaults, comments=comments)
     retired_changed = _remove_retired_cnb_config(cfg)
-    # 老配置里没有 priority 键: 补上内置值, 让优先级可以直接改
-    priority_filled = False
+    # ensure_config 只补顶层配置段，已有图床需要单独补齐新增的选项。
+    fields_filled = False
     for cls in bed_classes:
         section = cfg.setdefault(cls.name, {})
-        if isinstance(section, dict) and 'priority' not in section:
-            section['priority'] = cls.priority
-            priority_filled = True
+        if not isinstance(section, dict):
+            continue
+        for key in ('priority', 'upload_host'):
+            if key in defaults[cls.name] and key not in section:
+                section[key] = defaults[cls.name][key]
+                fields_filled = True
     ordered_cfg = _order_bed_config(cfg, bed_classes)
-    if retired_changed or priority_filled or list(ordered_cfg) != list(cfg):
+    if retired_changed or fields_filled or list(ordered_cfg) != list(cfg):
         ctx.save_config(ordered_cfg, comments=comments)
         cfg = ordered_cfg
         log.info('图床配置已更新')
@@ -108,6 +108,15 @@ class ImageHosting:
         self._cfg = cfg
         self._ctx = ctx
         self._beds = beds
+        cos = cfg.get('cos')
+        if 'qq_file' in beds and isinstance(cos, dict):
+            beds['qq_file'].cos_region = cos.get('region')
+
+    @property
+    def qq_file_upload_host(self):
+        """供框架媒体上传读取，停用 QQ 分片图床时沿用平台地址。"""
+        bed = self.get_bed('qq_file')
+        return bed.upload_host if bed and bed.is_available() else None
 
     def initialize(self):
         status = []
@@ -239,8 +248,7 @@ def _order_bed_config(cfg, bed_classes):
         for cls in sorted(bed_classes,
                           key=lambda c: (_section_priority(cfg.get(c.name) or {}, c.priority), c.name))
     }
-    retired = {'qiniu', 'xinyew'}
-    ordered.update((name, value) for name, value in cfg.items() if name not in ordered and name not in retired)
+    ordered.update((name, value) for name, value in cfg.items() if name not in ordered and name not in RETIRED_BEDS)
     return ordered
 
 

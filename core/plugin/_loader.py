@@ -11,6 +11,8 @@ import time
 import core.plugin.context as _ctx_mod
 from core.base.logger import FRAMEWORK, PLUGIN, get_logger, report_error
 from core.base.pip_helper import install_requirements as _install_deps
+from core.base.tasks import finish_in_thread, shutdown_thread, wait_for_cleanup
+from core.plugin.bot_scope import plugin_bot_scope
 from core.plugin.context import PluginContext, PluginInfo
 from core.plugin.decorators import (
     _pending_handlers,
@@ -22,6 +24,8 @@ from core.plugin.decorators import (
 log = get_logger(FRAMEWORK, '插件管理')
 
 _ENTRY_NAMES = frozenset({'index.py', 'app.py', 'main.py'})
+_SOURCE_SETTLE_DELAY = 0.25
+_SHUTDOWN_HOOK_TIMEOUT = 3
 
 
 def _clear_pending():
@@ -31,22 +35,42 @@ def _clear_pending():
     _pending_interceptors.clear()
 
 
-def _collect_pending():
+def _collect_pending(file_name=''):
+    for callback in (*_pending_handlers, *_pending_interceptors):
+        callback['_file'] = file_name
     return (
         list(_pending_handlers),
-        list(_pending_on_load),
-        list(_pending_on_unload),
+        [(func, is_coro, file_name) for func, is_coro in _pending_on_load],
+        [(func, is_coro, file_name) for func, is_coro in _pending_on_unload],
         list(_pending_interceptors),
     )
 
 
-async def _run_hooks(funcs, name):
-    loop = asyncio.get_running_loop()
-    for func, is_coro in funcs:
+async def _run_hooks(manager, funcs, name, *, strict=False, strict_hooks=None, shutdown=False):
+    for hook in funcs:
+        # 兼容旧版 SDK 模块直接注册的 (callback, is_coro)。
+        func, is_coro, file_name = (*hook, '') if len(hook) == 2 else hook
         try:
-            await func() if is_coro else await loop.run_in_executor(None, func)
+            with plugin_bot_scope(manager, name, file_name):
+                if shutdown:
+                    work = func() if is_coro else shutdown_thread(func)
+                    await wait_for_cleanup(work, _SHUTDOWN_HOOK_TIMEOUT)
+                elif is_coro:
+                    await func()
+                else:
+                    await finish_in_thread(func)
         except Exception as e:
             report_error(PLUGIN, name, e)
+            if strict and (strict_hooks is None or func in strict_hooks):
+                raise
+
+
+async def _run_load_hooks(manager, plugin, strict, strict_hooks=None):
+    try:
+        await _run_hooks(manager, plugin.on_load_funcs, plugin.name, strict=strict, strict_hooks=strict_hooks)
+    except BaseException:
+        await _run_hooks(manager, plugin.on_unload_funcs, plugin.name)
+        raise
 
 
 def _read_plugin_meta(module):
@@ -67,16 +91,26 @@ def _read_plugin_meta(module):
     return {k: str(v) for k, v in raw.items() if k in allowed and v}
 
 
-def _sub_key(func, plugin_name, prefix):
-    """从 handler 函数的 __module__ 提取子模块禁用 key (如 system/app/stats)"""
-    mod = getattr(func, '__module__', '') or ''
-    if mod.startswith(prefix):
-        return f'{plugin_name}/{mod[len(prefix):].replace(".", "/")}'
-    return ''
-
-
 class _LoaderMixin:
     """插件加载/卸载/导入逻辑"""
+
+    def is_load_disabled(self, name):
+        entry = self._find_large_entry(os.path.join(self._dir, name))
+        return name in self._disabled_plugins or bool(entry and f'{name}/{os.path.basename(entry)[:-3]}' in self._disabled_plugins)
+
+    def is_callback_disabled(self, name, callback, file_name=''):
+        """普通插件按文件判断，包式插件还需识别入口导入的子模块。"""
+        if not self._disabled_plugins:
+            return False
+        if name in self._disabled_plugins:
+            return True
+        if not file_name:
+            module = getattr(callback, '__module__', '') or ''
+            prefix = f'plugins.{name}.'
+            if not module.startswith(prefix):
+                return False
+            file_name = module[len(prefix):].replace('.', '/')
+        return f'{name}/{file_name}' in self._disabled_plugins
 
     async def load_all(self):
         if not os.path.isdir(self._dir):
@@ -89,112 +123,140 @@ class _LoaderMixin:
             try:
                 entry = self._find_large_entry(os.path.join(self._dir, name))
                 # 禁用检查: 目录级 or 入口文件级
-                entry_key = f'{name}/{os.path.basename(entry)[:-3]}' if entry else ''
-                if name in self._disabled_plugins or (entry_key and entry_key in self._disabled_plugins):
+                if self.is_load_disabled(name):
                     log.info(f'插件 [{name}] 已禁用, 跳过')
                     skipped += 1
                     continue
-                if entry:
-                    await self._load_large(name)
-                    large += 1
-                else:
-                    if not self._list_py_files(os.path.join(self._dir, name)):
-                        continue
-                    await self.load(name)
-                loaded += 1
+                if await self.load(name):
+                    large += bool(entry)
+                    loaded += 1
             except Exception as e:
                 report_error(PLUGIN, name, e)
         self._rebuild_handler_list()
         self._snapshot_all_mtimes()
         log.info(f'插件加载完成: {loaded}/{len(dirs)} 个 (大型 {large}, 跳过 {skipped}), 共 {self.handler_count} 个处理器')
 
-    async def load(self, name):
+    async def load(self, name, *, strict=False, strict_files=None):
         plugin_dir = os.path.join(self._dir, name)
-        if not os.path.isdir(plugin_dir):
-            get_logger(PLUGIN, name).error(f'[{name}]插件所在目录不存在: {plugin_dir}')
-            return
-        py_files = self._list_py_files(plugin_dir)
-        if not py_files:
-            get_logger(PLUGIN, name).error(f'[{name}]插件所在目录中无可用 .py 文件: {plugin_dir}')
-            return
-        py_files = [p for p in py_files if f'{name}/{os.path.basename(p)[:-3]}' not in self._disabled_plugins]
-        if not py_files:
-            await self.unload(name)
-            return
         async with self._lock:
+            entry, py_files = self._find_sources(plugin_dir)
+            if not entry and not py_files and name in self._plugins:
+                # 编辑器或安装器替换文件/目录时可能短暂缺失，复核后才卸载。
+                await asyncio.sleep(_SOURCE_SETTLE_DELAY)
+                entry, py_files = self._find_sources(plugin_dir)
+            if not entry and not py_files:
+                if name in self._plugins:
+                    self._missing_sources.add(name)
+                await self._unload_plugin(name)
+                self._rebuild_handler_list()
+                if strict:
+                    raise FileNotFoundError(f'插件 [{name}] 缺少源文件: {plugin_dir}')
+                return False
+            py_files = [p for p in py_files if f'{name}/{os.path.basename(p)[:-3]}' not in self._disabled_plugins]
+            if self.is_load_disabled(name) or not (entry or py_files):
+                self._missing_sources.discard(name)
+                await self._unload_plugin(name)
+                self._rebuild_handler_list()
+                return False
+            if not await _install_deps(name, plugin_dir, skip_if_met=True):
+                raise RuntimeError(f'插件 [{name}] 依赖未就绪，请查看依赖安装日志')
             if name in self._plugins:
                 await self._unload_plugin(name)
-            await _install_deps(name, plugin_dir, skip_if_met=True)
-            plugin_ctx = PluginContext(name, plugin_dir)
-            _ctx_mod.ctx = plugin_ctx
-            start = time.time()
-            all_h, all_load, all_unload, all_ic = [], [], [], []
-            first_module = None
-            for py_path in py_files:
+            if self.is_load_disabled(name):
+                # 依赖安装和旧插件的卸载钩子均可挂起，停用后不再导入新代码。
+                self._rebuild_handler_list()
+                return False
+            try:
+                if entry:
+                    await self._load_large(name, plugin_dir, entry, strict=strict)
+                else:
+                    await self._load_files(name, plugin_dir, py_files, strict=strict, strict_files=strict_files)
+            except BaseException:
+                self._clear_imports(name)
+                self._rebuild_handler_list()
+                raise
+            finally:
+                _ctx_mod.ctx = None
                 _clear_pending()
-                fname = os.path.basename(py_path)[:-3]
-                mod_name = f'plugins.{name}.{fname}'
-                try:
-                    spec = importlib.util.spec_from_file_location(mod_name, py_path, submodule_search_locations=[plugin_dir])
-                    module = importlib.util.module_from_spec(spec)
-                    sys.modules[mod_name] = module
-                    spec.loader.exec_module(module)
-                    if first_module is None:
-                        first_module = module
-                    h, lo, ul, ic = _collect_pending()
-                    for item in h:
-                        item['_file'] = fname
-                    all_h.extend(h)
-                    all_load.extend(lo)
-                    all_unload.extend(ul)
-                    all_ic.extend(ic)
-                except Exception as e:
-                    report_error(PLUGIN, f'{name}/{fname}', e)
-            error = '未注册任何处理器 (可能存在导入错误)' if not all_h and py_files else ''
-            plugin = _finalize_plugin(
-                name,
-                plugin_dir,
-                first_module,
-                plugin_ctx,
-                all_h,
-                all_load,
-                all_unload,
-                all_ic,
-                start,
-                error=error,
-            )
-            await _run_hooks(plugin.on_load_funcs, name)
-            self._plugins[name] = plugin
-            get_logger(PLUGIN, name).info(f'加载完成 ({len(py_files)} 个文件, {len(plugin.handlers)} 个处理器, {plugin.load_time:.2f}s)')
-
-    async def _load_large(self, name):
-        plugin_dir = os.path.join(self._dir, name)
-        entry = self._find_large_entry(plugin_dir)
-        if not entry:
-            get_logger(PLUGIN, name).error(f'[{name}]大型插件入口不存在: {plugin_dir}')
-            return
-        async with self._lock:
-            if name in self._plugins:
+            # 启动钩子运行期间收到的停用也要在发布处理器前生效。
+            if self.is_load_disabled(name):
                 await self._unload_plugin(name)
-            await _install_deps(name, plugin_dir, skip_if_met=True)
-            _clear_pending()
-            plugin_ctx = PluginContext(name, plugin_dir)
-            _ctx_mod.ctx = plugin_ctx
-            start = time.time()
-            module = self._import_plugin(name, plugin_dir, entry)
-            h, lo, ul, ic = _collect_pending()
-            # 过滤禁用子模块
-            prefix = f'plugins.{name}.'
-            h = [x for x in h if _sub_key(x['func'], name, prefix) not in self._disabled_plugins]
-            ic = [x for x in ic if _sub_key(x['func'], name, prefix) not in self._disabled_plugins]
-            plugin = _finalize_plugin(name, plugin_dir, module, plugin_ctx, h, lo, ul, ic, start, is_large=True)
-            await _run_hooks(plugin.on_load_funcs, name)
-            self._plugins[name] = plugin
-            get_logger(PLUGIN, name).info(f'大型插件加载完成 ({len(h)} 个处理器, {plugin.load_time:.2f}s)')
+                self._rebuild_handler_list()
+                return False
+            self._missing_sources.discard(name)
+            return True
 
-    async def reload(self, name):
-        is_large = bool(self._find_large_entry(os.path.join(self._dir, name)))
-        await (self._load_large(name) if is_large else self.load(name))
+    async def _load_files(self, name, plugin_dir, py_files, *, strict, strict_files):
+        plugin_ctx = PluginContext(name, plugin_dir)
+        _ctx_mod.ctx = plugin_ctx
+        start = time.time()
+        all_h, all_load, all_unload, all_ic = [], [], [], []
+        strict_hooks = set() if strict_files is not None else None
+        first_module = None
+        for py_path in py_files:
+            _clear_pending()
+            fname = os.path.basename(py_path)[:-3]
+            mod_name = f'plugins.{name}.{fname}'
+            try:
+                spec = importlib.util.spec_from_file_location(mod_name, py_path, submodule_search_locations=[plugin_dir])
+                module = importlib.util.module_from_spec(spec)
+                sys.modules[mod_name] = module
+                with plugin_bot_scope(self, name, fname):
+                    spec.loader.exec_module(module)
+                if first_module is None:
+                    first_module = module
+                h, lo, ul, ic = _collect_pending(fname)
+                if strict_hooks is not None and fname in strict_files:
+                    strict_hooks.update(func for func, _, _ in lo)
+                all_h.extend(h)
+                all_load.extend(lo)
+                all_unload.extend(ul)
+                all_ic.extend(ic)
+            except Exception as e:
+                self._clear_registrations(name, fname)
+                sys.modules.pop(mod_name, None)
+                report_error(PLUGIN, f'{name}/{fname}', e)
+                if strict and (strict_files is None or fname in strict_files):
+                    _clear_pending()
+                    raise
+        # 只注册 Hook 的插件没有消息处理器，按文件是否成功导入判断加载结果。
+        error = '未成功导入任何插件文件' if first_module is None and py_files else ''
+        plugin = _finalize_plugin(
+            name,
+            plugin_dir,
+            first_module,
+            plugin_ctx,
+            all_h,
+            all_load,
+            all_unload,
+            all_ic,
+            start,
+            error=error,
+        )
+        await _run_load_hooks(self, plugin, strict, strict_hooks)
+        self._plugins[name] = plugin
+        get_logger(PLUGIN, name).info(f'加载完成 ({len(py_files)} 个文件, {len(plugin.handlers)} 个处理器, {plugin.load_time:.2f}s)')
+
+    async def _load_large(self, name, plugin_dir, entry, *, strict):
+        _clear_pending()
+        plugin_ctx = PluginContext(name, plugin_dir)
+        _ctx_mod.ctx = plugin_ctx
+        start = time.time()
+        with plugin_bot_scope(self, name):
+            module = self._import_plugin(name, plugin_dir, entry)
+        h, lo, ul, ic = _collect_pending()
+        # 过滤禁用子模块
+        h = [x for x in h if not self.is_callback_disabled(name, x['func'])]
+        ic = [x for x in ic if not self.is_callback_disabled(name, x['func'])]
+        plugin = _finalize_plugin(name, plugin_dir, module, plugin_ctx, h, lo, ul, ic, start, is_large=True)
+        await _run_load_hooks(self, plugin, strict)
+        self._plugins[name] = plugin
+        get_logger(PLUGIN, name).info(f'大型插件加载完成 ({len(h)} 个处理器, {plugin.load_time:.2f}s)')
+
+    async def reload(self, name, *, strict=False, strict_files=None):
+        loaded = await self.load(name, strict=strict, strict_files=strict_files)
+        if not loaded:
+            return False
         self._rebuild_handler_list()
         pdir = os.path.join(self._dir, name)
         if os.path.isdir(pdir):
@@ -205,25 +267,63 @@ class _LoaderMixin:
 
     async def unload(self, name):
         async with self._lock:
+            self._missing_sources.discard(name)
             if name not in self._plugins:
                 return False
             await self._unload_plugin(name)
             self._rebuild_handler_list()
             return True
 
-    async def _unload_plugin(self, name):
+    async def unload_all(self):
+        """所有机器人排空后按加载的逆序卸载，最后统一清理分发索引。"""
+        async with self._lock:
+            try:
+                for name in reversed(tuple(self._plugins)):
+                    await self._unload_plugin(name, shutdown=True)
+            finally:
+                self._rebuild_handler_list()
+
+    async def _unload_plugin(self, name, *, shutdown=False):
         plugin = self._plugins.pop(name, None)
         if not plugin:
             return
-        await _run_hooks(plugin.on_unload_funcs, name)
-        from core.plugin.web_pages import clear_routes_by_owner
+        try:
+            await _run_hooks(self, plugin.on_unload_funcs, name, shutdown=shutdown)
+        finally:
+            self._clear_imports(name)
 
-        clear_routes_by_owner(name)
+    def _clear_registrations(self, name, file_name=None):
+        from core.base.config import cfg
+        from core.module.hook import get_hook_manager
+        from core.plugin.web_pages import clear_plugin_registrations
+
+        def owns(scope):
+            return scope is not None and scope[0] is self and scope[1] == name and (file_name is None or scope[2] == file_name)
+
+        cfg.remove_plugin_callbacks(owns)
+        get_hook_manager().unregister_plugin(owns)
+        clear_plugin_registrations(owns)
+
+    def _clear_imports(self, name):
+        self._clear_registrations(name)
         prefix = f'plugins.{name}'
+        parent = sys.modules.get('plugins')
+        module = sys.modules.get(prefix)
+        if parent is not None and module is not None and vars(parent).get(name) is module:
+            delattr(parent, name)
         for k in [k for k in sys.modules if k == prefix or k.startswith(prefix + '.')]:
             sys.modules.pop(k, None)
 
     # ==================== 发现与导入 ====================
+
+    def _find_sources(self, plugin_dir):
+        entry = self._find_large_entry(plugin_dir)
+        if entry:
+            return entry, []
+        try:
+            return None, self._list_py_files(plugin_dir)
+        except (FileNotFoundError, NotADirectoryError):
+            return None, []
 
     @staticmethod
     def _list_py_files(plugin_dir):

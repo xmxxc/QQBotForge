@@ -10,7 +10,7 @@ import pytest
 
 @pytest.mark.skipif(not shutil.which('node'), reason='Node unavailable')
 def test_update_page_shows_commit_ci_gap_and_manual_action(tmp_path):
-    asset = Path(__file__).parents[1] / 'web/dist/assets/Update.js'
+    asset = Path(__file__).parents[1] / 'web/forge/Update.js'
     source = asset.read_text()
 
     source = re.sub(r'import[^;]+;', '', source)
@@ -57,7 +57,7 @@ visit(tree);
 
 
 def test_update_log_has_desktop_height_and_contained_scrolling():
-    css = (Path(__file__).parents[1] / 'web/dist/assets/Update.css').read_text()
+    css = (Path(__file__).parents[1] / 'web/forge/Update.css').read_text()
     # Desktop must reserve space even when the log card is not a flex container.
     desktop = css.split('@media')[0]
     wrap = re.search(r'\.upd-log-wrap\[data-v-0f90cad8\]\{([^}]+)\}', desktop).group(1)
@@ -72,7 +72,7 @@ def test_update_log_has_desktop_height_and_contained_scrolling():
 @pytest.mark.parametrize('scenario', ['completed', 'transient', 'idle', 'failed', 'refresh-retry', 'unmount', 'reentry', 'outage', 'available', 'inflight-unmount', 'check-error'])
 def test_update_page_restart_refreshes_without_manual_reload(tmp_path, scenario):
     """171-page-restart: render actual module through its API/lifecycle boundary."""
-    source = (Path(__file__).parents[1] / 'web/dist/assets/Update.js').read_text()
+    source = (Path(__file__).parents[1] / 'web/forge/Update.js').read_text()
     source = re.sub(r'import[^;]+;', '', source)
     harness = r"""
 const mounted = [], unmounted = [], timers = [];

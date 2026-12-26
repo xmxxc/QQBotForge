@@ -64,15 +64,20 @@ Windows 没有等价的继承式文件锁交接；检查、更新到最新、指
 
 ## 上游同步
 
-`sync-upstream.yml` 每周一 05:23 UTC 检查 ElainaCore/ElainaBot_v2 main。仓库与上游属于同一 fork 网络，因此直接用 `ElainaCore:main` 为 head 开 PR 到本仓库 main；已有 PR 则复用，无新提交则退出。不创建或推送同步分支，不合并 PR。
+`sync-upstream.yml` 每周一 05:23 UTC 检查 ElainaCore/ElainaBot_v2 main。提议脚本从工作流所在的提交检出。脚本先固定上游提交，与本仓库 main 比较。无新提交即结束。有新提交时，依次查找从 `ElainaCore:main` 和从本仓库预备分支发出的打开 PR，核对两端的仓库、分支和提交后复用。
 
-仅 proposal/report job 获得 `contents: read` 与 `pull-requests: write`，不执行上游代码；验证 job 只有 `contents: read`，检出 PR 合并提交，核对两个父 SHA，再叠加固定 CI 资产运行 Ruff/Mypy/Pytest。新增 action 引用固定完整 SHA，不使用 PAT、发布密钥或 `secrets: inherit`。仓库需允许 GitHub Actions 创建 PR。
+需要创建 PR 时，由维护者事先在 `xmxxc/QQBotForge` 准备 `sync/upstream-<上游完整 SHA>` 分支并使其指向该上游提交。工作流核对分支后，在发送同仓创建请求前紧接着重查两条路线，优先复用符合条件的打开 PR。若分支尚未准备，工作流会复核 main 并只读模拟合并，在运行摘要中列出提交数量、冲突路径和准备分支的命令。命令仅在目标分支不存在时创建它。预览不运行上游代码，也不代表测试通过。若 main 无法核对或版本已变化，工作流仍会失败。遇到 HTTP 422 时，工作流重查两条路线，复用符合条件的打开 PR。失败日志记录路线、API 状态、可公开的原因类别和后续动作。[#197](https://github.com/xmxxc/QQBotForge/issues/197) 的历史 HTTP 422 发生在创建 PR 时，具体原因仍待证实。
 
-GITHUB_TOKEN 创建的 PR 不触发普通 pull_request workflow，因此上述只读 job 显式跑 CI 并把日志链接和精确 SHA 写回 PR。该 run 绑定定时工作流的 main 版本，不冒充 PR 的必需检查；合并前主人仍需安排并核对必需检查。
+GitHub 的 PR 列表查询和创建是独立请求，API 未提供按两端提交 SHA 跨来源分支执行「查无即建」的原子操作。工作流并发组只覆盖同组运行，外部参与者仍可在两个请求之间用不同来源分支创建 PR。成功创建并核对同仓 PR 后，工作流只读检查一次跨仓候选。若当次读到两个来源均有相同 base 和 head SHA 的打开 PR，日志记录两个 PR 链接、来源和目标分支以及精确 SHA，由维护者协调取舍。当次查询只能观察已经可见的候选。 [GitHub PR API](https://docs.github.com/en/rest/pulls/pulls#list-pull-requests) · [工作流并发组](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency)
+
+遇到合并冲突，由维护者另建解决冲突的 PR 并验证该候选。GitHub 仍在计算可合并性时，工作流有限重查。若仍未确定，则回写待计算状态并跳过合并树 CI，维护者可稍后重新运行。所有同步 PR 都由主人审查后决定是否合并。
+
+仅 proposal/report job 获得 `contents: read` 与 `pull-requests: write`。验证 job 只有 `contents: read`，检出 PR 合并提交，核对两个父 SHA，再叠加固定 CI 资产运行 Ruff/Mypy/Pytest。仓库需允许 GitHub Actions 创建 PR。每次运行都把只读验证结果和精确 SHA 写回 PR。若普通 PR 检查等待批准，请由主人批准运行并核对必需检查。
+
 
 ## 前端维护
 
-本仓库只提供编译后的 `web/dist`。旧 Update 模块不能显示 CI/差距且固定渲染镜像和上传控件，因此直接将 `web/dist/assets/Update.js` 改为可读 ES module，复用现有 Vue 运行时、请求客户端、CSS 和组件 scope ID；没有新增构建链或依赖。Node 渲染探针验证 pending CI 时禁用更新按钮及页面字段。
+上游发布的 web/dist 整体同步。QQBotForge 的更新页源码放在 web/forge，面板仅为内置版本的 Update.js 和 Update.css 提供专用文件。同步后要核对 vendor.js 和 index.js 的导出名，运行更新页测试。
 
 插件市场继续沿用自身历史镜像设置，传输代码已移至 `_market/`；旧 Python 镜像配置读写方法仅作市场兼容，不参与框架更新。
 

@@ -14,7 +14,7 @@ import web.api as _panel_api
 import web.auth as _auth
 import web.ws as _ws
 from core.base import console as _console
-from core.base.logger import on_error
+from core.base.logger import off_error, on_error
 from core.base.sensitive import REDACTED_MESSAGE, sensitive_actor
 from core.storage.log import SharedLogService
 
@@ -42,7 +42,7 @@ class _WebPanelLogHandler(logging.Handler):
             msg = REDACTED_MESSAGE if sensitive_actor.get() is not None else record.getMessage()
             level = record.levelname
             entry = {
-                'timestamp': datetime.fromtimestamp(record.created).strftime('%Y-%m-%d %H:%M:%S'),
+                'timestamp': datetime.fromtimestamp(record.created).isoformat(' ', 'seconds'),
                 'content': msg,
                 'source': record.name,
                 'level': level,
@@ -98,8 +98,8 @@ async def _noindex_middleware(request: web.Request, handler):
 _ROBOTS_TXT = 'User-agent: *\nDisallow: /\n'
 
 
-def setup_web(app: web.Application, bot_manager, base_dir: str):
-    """将 Web 面板挂载到 aiohttp 应用"""
+def setup_web(app: web.Application, bot_manager, base_dir: str) -> str | None:
+    """将 Web 面板挂载到 aiohttp 应用，返回已挂载的静态资源目录。"""
     _disable_sendfile_on_windows()
     app.middlewares.append(_api_no_cache_middleware)
     app.middlewares.append(_noindex_middleware)
@@ -136,14 +136,21 @@ def setup_web(app: web.Application, bot_manager, base_dir: str):
                 },
             )
 
-        on_error(_push_error)
-
         _console.install()
         _console.on_line(_push_console_line)
 
         _handler = _WebPanelLogHandler(_ws)
         _handler.setLevel(logging.INFO)
-        logging.getLogger('ElainaBot').addHandler(_handler)
+        logger = logging.getLogger('ElainaBot')
+
+        async def _detach_logging(_app):
+            off_error(_push_error)
+            logger.removeHandler(_handler)
+            _handler.close()
+
+        app.on_cleanup.append(_detach_logging)
+        on_error(_push_error)
+        logger.addHandler(_handler)
     except Exception as e:
         logging.getLogger('ElainaBot.web').debug(f'面板日志推送安装失败: {e}')
     app.router.add_routes(_panel_api.get_routes())
@@ -162,15 +169,18 @@ def setup_web(app: web.Application, bot_manager, base_dir: str):
     app.router.add_get('/web', _redirect_to_web)
 
     if os.path.isdir(dist_dir):
+        app.router.add_get('/web/connection-status.js', _connection_script)
         app.router.add_get('/web/{path:.*}', _make_spa_handler(dist_dir))
-        log.info(f'Web 面板已挂载 (dist: {dist_dir})')
-    else:
-        app.router.add_get('/web/{path:.*}', _dev_placeholder)
-        log.warning(f'Web 面板未找到编译产物 (期望路径: {dist_dir})')
+        return dist_dir
+
+    app.router.add_get('/web/{path:.*}', _dev_placeholder)
+    log.warning(f'Web 面板未找到编译产物 (期望路径: {dist_dir})')
+    return None
 
 
 _MIME = {
     '.js': 'application/javascript',
+    '.wasm': 'application/wasm',
     '.css': 'text/css',
     '.html': 'text/html',
     '.json': 'application/json',
@@ -190,11 +200,12 @@ def _make_media_handler(media_dir: str):
     async def handler(request: web.Request):
         filename = request.match_info['filename']
         path = os.path.realpath(os.path.join(media_root, filename))
-        if os.path.basename(filename) != filename or not path.startswith(media_root + os.sep) or not os.path.isfile(path):
+        if filename.lower().endswith('.ref') or os.path.basename(filename) != filename or not path.startswith(media_root + os.sep) or not os.path.isfile(path):
             raise web.HTTPNotFound()
         return web.FileResponse(path, headers={'Cache-Control': 'private, no-store'})
 
     return handler
+
 
 _ASSET_REF_PATTERN = re.compile(r'(?:/web/)?assets/[A-Za-z0-9_.-]+\.(?:css|js)')
 
@@ -234,30 +245,18 @@ def _select_dist_dir(project_dir: str, web_dir: str) -> str:
     return existing[0] if existing else candidates[0]
 
 
-_ASSET_REF_RE = re.compile(r'((?:src|href)=")(/web/assets/[^"?]+)(")')
+async def _connection_script(request: web.Request):
+    path = os.path.join(os.path.dirname(__file__), 'connection-status.js')
+    return web.FileResponse(path, headers={'Cache-Control': 'no-cache, must-revalidate', 'Content-Type': 'text/javascript'})
 
 
-def _dist_version(dist_root: str) -> int:
-    """以产物文件最新修改时间作为版本号"""
-    latest = 0
-    assets = os.path.join(dist_root, 'assets')
-    for d in (dist_root, assets):
-        if not os.path.isdir(d):
-            continue
-        for name in os.listdir(d):
-            p = os.path.join(d, name)
-            if os.path.isfile(p):
-                latest = max(latest, int(os.path.getmtime(p)))
-    return latest
-
-
-def _serve_index(dist_root: str, index_path: str):
-    """返回 index.html, 给资源引用附加 ?v=版本号 使更新后自动拉取新文件"""
+def _serve_index(index_path: str):
+    """Inject the independent connection indicator without rewriting module URLs."""
     try:
         with open(index_path, encoding='utf-8') as f:
             html = f.read()
-        ver = _dist_version(dist_root)
-        html = _ASSET_REF_RE.sub(lambda m: f'{m.group(1)}{m.group(2)}?v={ver}{m.group(3)}', html)
+        if os.path.basename(index_path) == 'index.html' and 'id="app"' in html:
+            html = html.replace('</head>', '<script defer src="/web/connection-status.js"></script>\n</head>', 1)
         return web.Response(text=html, content_type='text/html', headers={'Cache-Control': 'no-store'})
     except OSError:
         return web.FileResponse(index_path, headers={'Content-Type': 'text/html', 'Cache-Control': 'no-store'})
@@ -271,10 +270,16 @@ def _make_spa_handler(dist_dir: str):
         if not path or path == '/':
             path = 'index.html'
 
+        # The fork's update API requires its own page. Only these exact asset names can
+        # resolve outside the upstream bundle, and only for the bundled panel.
+        if path in ('assets/Update.js', 'assets/Update.css') and dist_root == os.path.realpath(os.path.join(os.path.dirname(__file__), 'dist')):
+            page = os.path.join(os.path.dirname(__file__), 'forge', os.path.basename(path))
+            return web.FileResponse(page, headers={'Cache-Control': 'no-cache, must-revalidate'})
+
         file_path = os.path.join(dist_root, path.replace('/', os.sep))
         real_path = os.path.realpath(file_path)
         if real_path != dist_root and not real_path.startswith(dist_root + os.sep):
-            return _spa_index_or_404(dist_root)
+            raise web.HTTPForbidden()
 
         if os.path.isfile(real_path):
             file_path = real_path
@@ -284,7 +289,7 @@ def _make_spa_handler(dist_dir: str):
             if ct:
                 headers['Content-Type'] = ct
             if ext == '.html':
-                return _serve_index(dist_root, file_path)
+                return _serve_index(file_path)
             if '/assets/' in path or path.startswith('assets/'):
                 # 产物文件名不带 hash, 更新后强缓存会导致新旧分块混用报错; 用协商缓存 (304)
                 headers['Cache-Control'] = 'no-cache, must-revalidate'
@@ -302,7 +307,7 @@ def _spa_index_or_404(dist_root: str):
     """SPA 回退: 返回 index.html, 不存在则 404"""
     index = os.path.join(dist_root, 'index.html')
     if os.path.isfile(index):
-        return _serve_index(dist_root, index)
+        return _serve_index(index)
     return web.Response(text='Not Found', status=404)
 
 

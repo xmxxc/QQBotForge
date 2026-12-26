@@ -18,8 +18,6 @@ bots:
       enabled: true                   # 是否启用 WS 连接
       subscribe_channel_events: false # 是否订阅公域频道事件，默认关闭 1/10/29/30 intents
       custom_url: ""                   # 自定义 WS 地址(留空则自动获取网关)
-      reconnect_interval: 5            # 重连间隔(秒)
-      max_reconnects: -1               # 最大重连次数(-1 无限)
       # WS 握手 User-Agent 上报的客户端名称, QQ 前端据此显示「ws 连接客户端」(仅 WS 模式; 版本固定 9.9.9)
       identify:
         name: ""                       # 客户端名称(留空默认 ElainaBot)
@@ -29,9 +27,16 @@ bots:
       use_markdown: true               # 使用原生 Markdown 格式发送消息
       markdown_suffix: ""              # Markdown 消息全局后缀
       button_enter_to_send: false      # 按钮自动发送转换为回调
+      interaction_explicit_only: false # 回调事件需显式订阅 INTERACTION_CREATE，默认无需声明
       send_default_response: false     # 无匹配命令时发送默认回复
+      default_response_on_nudge: false # 未匹配戳一戳处理器时发送默认回复，需同时开启 send_default_response
+      send_error_response: true        # 消息发送失败且未补救时是否回复错误模板
       default_response_excluded_regex: []  # 排除默认回复的正则列表
       suppress_bot_system_reply: true  # 抑制其他机器人导致的默认回复 (所有消息类型)
+
+    # QQ 开放平台设置为单次授权的模板 ID，可以使用公共模板 ID 或自定义模板 ID
+    subscribe:
+      once_template_ids: []  # 例：["102134274_1749040268"]，用引号保留 ID 中的下划线
 
     # 用户ID模式
     identity:
@@ -54,6 +59,7 @@ bots:
       enabled: false
     # 黑名单 (非空即生效, 格式 {ID: 理由}, 理由可为空)
     blacklist:
+      reply: true                      # 是否回复黑名单模板，同一用户或群每 60 秒最多触发一次
       user_list: {}                    # 用户黑名单 {OpenID: 理由}
       group_list: {}                   # 群黑名单 {群 OpenID: 理由}
 
@@ -64,7 +70,7 @@ bots:
       ignore_at_other_bot: true        # 忽略仅@其他机器人的消息 (未@自己时静默跳过)
       ignore_at_other_user: true       # 忽略仅@其他用户的消息 (未@自己时静默跳过)
       ignore_bot_sender: true          # 屏蔽其他机器人发送的消息 (author.bot=true)
-      quiet_at_self: false             # 全量消息中@机器人时, 抑制黑名单/维护等默认回复 (仍匹配插件)
+      quiet_at_self: false             # 全量群中 @ 或戳当前机器人时，抑制黑名单、维护等默认回复 (仍匹配插件)
       strip_bot_name_at: false         # 全量消息匹配前, 消除 @机器人名 文本
 
   # 添加更多机器人只需复制上方配置块:
