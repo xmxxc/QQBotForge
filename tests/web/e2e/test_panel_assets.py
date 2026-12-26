@@ -12,7 +12,13 @@ async def test_panel_asset_urls(e2e_client, dist_dir):
     assert not list(Path(dist_dir).rglob('*.gz'))
     response = await e2e_client.get('/web/messages')
     assert response.headers['Cache-Control'] == 'no-store'
-    assert await response.read() == (Path(dist_dir) / 'index.html').read_bytes()
+    html = await response.read()
+    script = b'<script defer src="/web/connection-status.js"></script>\n'
+    assert html.count(script) == 1
+    assert html.replace(script, b'') == (Path(dist_dir) / 'index.html').read_bytes()
+    for asset in ('Update.js', 'Update.css'):
+        response = await e2e_client.get('/web/assets/' + asset)
+        assert await response.read() == (Path(dist_dir).parent / 'forge' / asset).read_bytes()
     missing = await e2e_client.get('/web/assets/missing.js')
     assert missing.status == 404
 

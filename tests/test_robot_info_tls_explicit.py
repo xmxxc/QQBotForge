@@ -56,6 +56,11 @@ print(json.dumps({
 @pytest.mark.parametrize('factory', ['normal', 'weakened'])
 def test_robot_info_requires_server_verification(factory):
     env = {key: value for key, value in os.environ.items() if not key.startswith(('SSL_CERT', 'REQUESTS_CA'))}
+    # Some Python builds load only a certificate directory lazily. Use the system
+    # bundle when present so this offline probe can count CAs without connecting.
+    bundle = '/etc/ssl/certs/ca-certificates.crt'
+    if not ssl.get_default_verify_paths().cafile and os.path.isfile(bundle):
+        env['SSL_CERT_FILE'] = bundle
     env['PYTHONDONTWRITEBYTECODE'] = '1'
     result = subprocess.run(
         [sys.executable, '-c', _PROBE, str(_ROOT), factory],

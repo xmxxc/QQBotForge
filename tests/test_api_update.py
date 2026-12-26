@@ -54,10 +54,20 @@ class TestUpdateProgress:
 class TestUpdateStart:
     """开始更新接口测试"""
 
-    async def test_start_update_empty_body(self, api_client, auth_cookies):
+    async def test_start_update_empty_body(self, api_client, auth_cookies, monkeypatch):
+        from unittest.mock import AsyncMock, Mock
+
+        from web.tools._updater import handlers
+
+        updater = Mock()
+        updater.supported.return_value = True
+        updater.lock_active.return_value = False
+        updater.update_to_latest = AsyncMock(return_value={'success': True})
+        monkeypatch.setattr(handlers, 'get_updater', lambda: updater)
         resp = await api_client.post('/api/update/start', json={}, cookies=auth_cookies)
-        # QQBotForge requires the verified target commit before starting an update.
-        assert resp.status == 400
+        assert resp.status == 200 and (await resp.json())['success']
+        await handlers._update_task
+        updater.update_to_latest.assert_awaited_once_with()
 
 
 class TestUpdateMirrors:
