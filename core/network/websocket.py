@@ -10,6 +10,8 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 import websockets
+from websockets.asyncio.client import ClientConnection
+from websockets.asyncio.messages import Assembler
 
 from core.base.logger import SERVICE, get_logger
 from core.base.tasks import spawn
@@ -50,6 +52,15 @@ def build_user_agent(client_name=''):
     """构建 WS 握手 User-Agent, QQ 前端据末段 {名称}/{版本} 显示连接客户端。"""
     name = str(client_name).strip() or 'ElainaBot'
     return f'{_UA_PLUGIN_TAG} ({_UA_RUNTIME}; {name}/{_CLIENT_VERSION})'
+
+
+class _GatewayConnection(ClientConnection):
+    def connection_lost(self, exc: Exception | None) -> None:
+        # CONNECT tunnels can disappear during start_tls, before connection_made
+        # creates the reader. Keep the library's EOF, ping and close-waiter cleanup.
+        if not hasattr(self, 'recv_messages'):
+            self.recv_messages = Assembler()
+        super().connection_lost(exc)
 
 
 class WSClient:
@@ -168,7 +179,7 @@ class WSClient:
                     _ssl = _ssl_mod.create_default_context() if url.startswith('wss://') else None
                     ua = build_user_agent(self._client_name)
                     kw = {'ssl': _ssl, 'additional_headers': {'User-Agent': ua}}
-                    async with websockets.connect(url, **kw) as ws:
+                    async with websockets.connect(url, create_connection=_GatewayConnection, **kw) as ws:
                         self._ws = ws
                         opened = True
                         self._auth_mode = None
