@@ -1,5 +1,13 @@
 # 前端构建来源与同步流程
 
+## 机器人连接状态扩展（#158）
+
+按 [ADR 0002 修订](adr/0002-upstream-frontend-source-and-build.md)，框架在提供面板首页和单页路由时加载同源脚本 `web/connection-status.js`。脚本直接随框架发布，无需 Node 构建，仓库中的 `web/dist` 保持上游产物。后续上游同步要同时保留 `web/setup.py` 的入口和脚本路由。
+
+面板可见时约每 5 秒读取已鉴权的 `/api/bots`，回到标签页时主动刷新。沿用服务端 `connection_status`，不改变 `connected` 的兼容语义。机器人按 AppID 区分，列表选中项决定顶部显示。关闭的机器人显示「已关闭」，多种状态并存时汇总圆点显示「多种状态」，请求失败时显示「状态未知」。面板自身的 WebSocket 圆点独立保留。
+
+上游可能调整页面结构。同步前安装 Playwright，设置 `PANEL_CHROME` 为本机 Chromium 路径，运行 `pytest -q tests/test_panel_connection_status.py tests/test_issue153_robot_connection_status.py` 并确认浏览器用例没有跳过。重点核对切换列表、顶部选择器、详情中的 AppID 和状态标签。页面改版时优先更新独立扩展和测试。若需回滚，可撤回本次脚本路由与首页加载改动。
+
 ## 固定来源
 
 - 上游后端：`ElainaCore/ElainaBot_v2`，观察基线 `53e6f74e112c56f35f85c49343a2d8ec3b2cfe65`。

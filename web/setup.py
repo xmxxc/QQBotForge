@@ -169,6 +169,7 @@ def setup_web(app: web.Application, bot_manager, base_dir: str) -> str | None:
     app.router.add_get('/web', _redirect_to_web)
 
     if os.path.isdir(dist_dir):
+        app.router.add_get('/web/connection-status.js', _connection_script)
         app.router.add_get('/web/{path:.*}', _make_spa_handler(dist_dir))
         return dist_dir
 
@@ -244,9 +245,21 @@ def _select_dist_dir(project_dir: str, web_dir: str) -> str:
     return existing[0] if existing else candidates[0]
 
 
+async def _connection_script(request: web.Request):
+    path = os.path.join(os.path.dirname(__file__), 'connection-status.js')
+    return web.FileResponse(path, headers={'Cache-Control': 'no-cache, must-revalidate', 'Content-Type': 'text/javascript'})
+
+
 def _serve_index(index_path: str):
-    # 入口预加载和 ES 模块导入须使用同一 URL，单独加 ?v 会重复下载并执行模块。
-    return web.FileResponse(index_path, headers={'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store'})
+    """Inject the independent connection indicator without rewriting module URLs."""
+    try:
+        with open(index_path, encoding='utf-8') as f:
+            html = f.read()
+        if os.path.basename(index_path) == 'index.html' and 'id="app"' in html:
+            html = html.replace('</head>', '<script defer src="/web/connection-status.js"></script>\n</head>', 1)
+        return web.Response(text=html, content_type='text/html', headers={'Cache-Control': 'no-store'})
+    except OSError:
+        return web.FileResponse(index_path, headers={'Content-Type': 'text/html', 'Cache-Control': 'no-store'})
 
 
 def _make_spa_handler(dist_dir: str):

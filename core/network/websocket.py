@@ -2,7 +2,6 @@
 """WebSocket 客户端 — 异步, 每个机器人独立 WS 连接接收事件"""
 
 import asyncio
-import inspect
 import json
 import platform as _platform
 import ssl as _ssl_mod
@@ -11,6 +10,8 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 import websockets
+from websockets.asyncio.client import ClientConnection
+from websockets.asyncio.messages import Assembler
 
 from core.base.logger import SERVICE, get_logger
 from core.base.metrics import counter
@@ -64,6 +65,15 @@ def websocket_options(config):
         'client_name': str(identify.get('name') or '').strip() or 'ElainaBot',
         'subscribe_channel_events': bool(config.get('subscribe_channel_events', False)),
     }
+
+
+class _GatewayConnection(ClientConnection):
+    def connection_lost(self, exc: Exception | None) -> None:
+        # CONNECT tunnels can disappear during start_tls, before connection_made
+        # creates the reader. Keep the library's EOF, ping and close-waiter cleanup.
+        if not hasattr(self, 'recv_messages'):
+            self.recv_messages = Assembler()
+        super().connection_lost(exc)
 
 
 class WSClient:
@@ -201,12 +211,8 @@ class WSClient:
                     log.info(f'[{self._appid}] 正在连接 WebSocket: {url}')
                     _ssl = _ssl_mod.create_default_context() if url.startswith('wss://') else None
                     ua = build_user_agent(self._client_name)
-                    # 新实现和 10.4 起的旧实现都有专用 UA 参数，更早版本使用 extra_headers。
-                    if 'user_agent_header' in inspect.signature(websockets.connect).parameters:
-                        kw = {'ssl': _ssl, 'user_agent_header': ua}
-                    else:
-                        kw = {'ssl': _ssl, 'extra_headers': {'User-Agent': ua}}
-                    async with websockets.connect(url, **kw) as ws:
+                    kw = {'ssl': _ssl, 'user_agent_header': ua}
+                    async with websockets.connect(url, create_connection=_GatewayConnection, **kw) as ws:
                         self._ws = ws
                         opened = True
                         failures = 0
