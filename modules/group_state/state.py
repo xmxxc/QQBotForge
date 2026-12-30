@@ -784,7 +784,9 @@ class GroupState:
         current = self.states[bot]['groups'][group]
         row = current['members'].get(member)
         return bool(
-            row and row.get('status') == 'pending' and row.get('reason') == 'join_requires_verification'
+            row and row.get('status') == 'pending' and row.get('state') == 'unknown'
+            # An inconclusive platform lookup does not contradict a trusted join.
+            and row.get('reason') in {'join_requires_verification', 'permission_denied', 'unsupported', 'query_failed', 'timeout', 'response_unknown'}
             and row.get('bot') is not True and not member_departed(row) and not row.get('transition_uncertain')
             and current.get('reliable') and current.get('status') == 'verified'
             and (current.get('bot_state') or {}).get('in_group') is not False

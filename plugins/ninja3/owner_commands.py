@@ -293,7 +293,7 @@ class OwnerCommands:
             log.error(f'[{bot}] {name}失败: {type(error).__name__}')
             await plugin.reply(event, f'{name}未完成：授权或群状态存储暂不可用，请检查后台')
 
-    async def execute(self, event, name, group, member, *, confirmations):
+    async def execute(self, event, name, group, member, *, confirmations, grant_stamp=None):
         """Menu adapter: original channel Event plus server-selected business group."""
         plugin, bot = self.plugin, event.appid
         if not plugin.is_owner(event):
@@ -317,6 +317,8 @@ class OwnerCommands:
         if name == '授权' and not proof.get('member'):
             await plugin.reply(event, '已记录成员状态已变化，请重新打开主人菜单')
             return
+        if grant_stamp and grant_stamp[:2] != (proof['generation'], proof['version']):
+            raise TargetStateChangedError
         if not plugin.is_owner(event):
             await plugin.reply(event, '仅主人可用')
             return
@@ -329,6 +331,7 @@ class OwnerCommands:
                 'facts': facts,
                 'proof': proof,
                 'confirmations': confirmations,
+                'grant_stamp': grant_stamp,
                 'who': await service.member_label(bot, member),
                 'where': await display_group(bot, group),
             }
@@ -356,11 +359,16 @@ class OwnerCommands:
         return current
 
     async def grant(self, t):
+        from modules.group_state.state import member_departed
+
         from .group_admin import existing_query_grant, existing_query_message
 
         plugin, event, acl, member = self.plugin, t['event'], t['acl'], t['member']
         bot, group = event.appid, t.get('group', event.group_id)
         who, where = t['who'], t['where']
+        if member_departed(t['proof'].get('member') or {}):
+            await plugin.reply(event, '该成员已退群，不能授权。')
+            return
 
         def owner_current():
             return (
@@ -371,6 +379,9 @@ class OwnerCommands:
         # An active automatic or delegated grant already covers this request.
         # Merely asking again must not turn a pending join into a verified member.
         decision = await acl.evaluate(bot, service.CONSUMER, service.FUNCTION, group, member, action='invoke')
+        stamp = t.get('grant_stamp')
+        if stamp and stamp[2:] != (decision['generation'], decision['version']):
+            raise TargetStateChangedError
         if grant := existing_query_grant(decision):
             await plugin.reply(
                 event, f'{who}在 {where} {existing_query_message(grant)}',
@@ -387,6 +398,8 @@ class OwnerCommands:
             return
         cycle = (proof['member'] or {}).get('cycle')
         snapshot = await acl.access_snapshot(bot, service.CONSUMER)
+        if stamp and stamp[2:] != (snapshot['generation'], snapshot['version']):
+            raise TargetStateChangedError
         if not owner_current() or not t['facts'].fact_current(proof):
             raise service.BusinessError('成员状态已变化，请重新确认')
         existing = next(

@@ -496,9 +496,14 @@ async def join_newcomer(h, *, automatic=False):
     return newcomer
 
 
-async def test_admin_revokes_then_restores_a_newcomer_without_confirming_membership(configured):
+@pytest.mark.parametrize('lookup', [None, 'permission_denied', 'timeout'])
+async def test_admin_revokes_then_restores_a_newcomer_without_confirming_membership(configured, monkeypatch, lookup):
     h = configured
     newcomer = await join_newcomer(h, automatic=True)
+    if lookup:
+        monkeypatch.setattr(h.state.reader, 'member', AsyncMock(return_value={'state': 'unknown', 'reason': lookup}))
+        await h.state.verify_member(BOT, GROUP, newcomer)
+        assert (await h.state.fact(BOT, GROUP, newcomer))['member']['reason'] == lookup
     assert SECRET in str(await h.say('账号 账号A', user=newcomer))
     await assert_existing_grant(h, FIRST, newcomer, automatic=True)
     assert '确认撤销查密' in str(await h.say('撤销', user=FIRST, mentions=[newcomer]))
@@ -518,6 +523,71 @@ async def test_admin_revokes_then_restores_a_newcomer_without_confirming_members
     await assert_existing_grant(h, FIRST, newcomer)
     assert SECRET in str(await h.say('账号 账号A', user=newcomer))
     assert not (await h.state.fact(BOT, GROUP, newcomer))['usable']
+
+
+@pytest.mark.parametrize('member', [FIRST, SECOND, MEMBER, 'NEWCOMER'])
+async def test_each_membership_cycle_gets_its_own_grant_and_no_inherited_admin_role(configured, member):
+    h = configured
+    await role(h)
+    await role(h, SECOND)
+    await toggle(h, 'member_query', True)
+    if member == MEMBER:
+        await h.say('授权', user=FIRST, mentions=[member])
+        assert '已授权查密' in str(await click(h, button(h, '确认'), user=FIRST))
+    assert (await h.ninja_api('POST', 'groups', {'group': GROUP, 'auto_grant': True}))[0] == 200
+    grants = set()
+    for seq in range(2, 8, 2):
+        h.lifecycle('GROUP_MEMBER_REMOVE', sequence=seq, timestamp=1000+seq, member=member)
+        await lifecycle_done(h, seq)
+        assert not await admins(h).identity(BOT, GROUP, member)
+        assert not any(g['member'] == member for g in (await h.access.access_snapshot(BOT, 'ninja3'))['grants'])
+        assert SECRET not in str(await h.say('账号 账号A', user=member))
+        h.lifecycle('GROUP_MEMBER_ADD', sequence=seq+1, timestamp=1001+seq, member=member)
+        await lifecycle_done(h, seq+1)
+        assert not await admins(h).identity(BOT, GROUP, member)
+        grant, = [g for g in (await h.access.access_snapshot(BOT, 'ninja3'))['grants'] if g['member'] == member]
+        assert grant['basis'] == 'native_join' and grant['cycle'] not in grants
+        grants.add(grant['cycle'])
+        assert SECRET in str(await h.say('账号 账号A', user=member))
+        assert await admins(h).identity(BOT, GROUP, SECOND if member == FIRST else FIRST)
+
+
+@pytest.mark.parametrize('blocked_by', ['group', 'framework', 'none'])
+async def test_rejoin_uses_current_rules_and_never_touches_another_group(configured, blocked_by):
+    from core.plugin._blacklist import get_blacklist_map, set_blacklist_map
+
+    h = configured
+    await h.setup(group='group-b', name='其他群账号')
+    for group in (GROUP, 'group-b'):
+        await h.say('授权', user=OWNER, group=group, mentions=[MEMBER])
+    assert (await h.ninja_api('POST', 'groups', {'group': GROUP, 'auto_grant': True}))[0] == 200
+    before = (await h.access.access_snapshot(BOT, 'ninja3'))['grants']
+    other, = [item for item in before if item['group'] == 'group-b']
+    prior, = [item for item in before if item['group'] == GROUP]
+    h.lifecycle('GROUP_MEMBER_REMOVE', sequence=2, timestamp=1000, member=MEMBER)
+    await lifecycle_done(h, 2)
+    assert (await h.access.access_snapshot(BOT, 'ninja3'))['grants'] == [other]
+    blacklist = get_blacklist_map(BOT, 'user')
+    if blocked_by == 'group':
+        await h.access.manage_access(BOT, 'ninja3', 'deny', function='query', group=GROUP, member=MEMBER)
+    elif blocked_by == 'framework':
+        set_blacklist_map(BOT, 'user', {**blacklist, MEMBER: 'synthetic denial'})
+    try:
+        h.lifecycle('GROUP_MEMBER_ADD', sequence=3, timestamp=1001, member=MEMBER)
+        await lifecycle_done(h, 3)
+        after = (await h.access.access_snapshot(BOT, 'ninja3'))['grants']
+        assert [item for item in after if item['group'] == 'group-b'] == [other]
+        if blocked_by == 'none':
+            fresh, = [item for item in after if item['group'] == GROUP]
+            assert fresh['basis'] == 'native_join' and fresh['cycle'] != prior['cycle']
+            assert SECRET in str(await h.say('账号 账号A', user=MEMBER))
+        else:
+            assert after == [other]
+            assert SECRET not in str(await h.say('账号 账号A', user=MEMBER))
+    finally:
+        if blocked_by == 'framework':
+            set_blacklist_map(BOT, 'user', blacklist)
+    assert (await h.access.evaluate(BOT, 'ninja3', 'query', 'group-b', MEMBER, action='invoke'))['allowed']
 
 
 async def test_verified_newcomer_keeps_one_effective_automatic_source(configured):
