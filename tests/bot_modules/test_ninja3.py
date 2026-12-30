@@ -136,7 +136,7 @@ async def test_owner_mention_grant_covers_future_accounts_and_member_queries_pub
     # A later account opened in this group is covered by the same grant; repeat grants add nothing.
     await host.setup(name='账号B', password='fake-b', description='说明B')
     assert await host.say('账号 账号B', user='MEMBERA', at_bot=False) == ['名称：账号B\n说明：说明B', 'fake-login', 'fake-b']
-    assert await grant(host) == ['显示名（…BERA）已有 未知群（…up-a） 的忍3查询授权']
+    assert await grant(host) == ['显示名（…BERA）在 未知群（…up-a） 已有查密授权，无需重复授权。']
     assert len(grants(await host.access.access_snapshot('bot-a', 'ninja3'))) == 1
     assert '账号查询 group=group-a member=MEMBERA result=sent' in caplog.text and SECRET not in caplog.text and 'fake-b' not in caplog.text
 
@@ -149,7 +149,7 @@ async def test_grant_requires_owner_native_single_mention_and_never_crosses_bot_
     await host.ninja_api('POST', 'groups', {'group': 'group-b', 'enabled': True})
     account = (await host.ninja_api())[1]['data'][0]
     await host.ninja_api('PATCH', 'accounts/' + account['id'], {'open_groups': ['group-a', 'group-b']})
-    assert await host.say('授权', user='MEMBERB', mentions=['MEMBERA']) == ['仅主人可以授权']
+    assert await host.say('授权', user='MEMBERB', mentions=['MEMBERA']) == ['只有主人和获得授权的管理员可以操作。']
     # A typed display name, several targets, or only the Bot mention are refused.
     assert await host.say('授权 @小号', user='owner-a') == ['请发送“授权”并 @ 一位要授权的成员']
     assert await host.say('授权', user='owner-a', mentions=['MEMBERA', 'MEMBERB']) == ['请发送“授权”并 @ 一位要授权的成员']

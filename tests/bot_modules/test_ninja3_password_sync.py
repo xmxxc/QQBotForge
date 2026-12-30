@@ -151,7 +151,7 @@ async def test_admin_named_shortcut_and_alias_share_group_authority(configured):
     assert not await host.say('没有此账号', user=FIRST)
     assert await host.say('账号A', user=FIRST, event_type='GROUP_MESSAGE_CREATE') == ['名称：账号A', 'fake-login', SECRET]
     await toggle(host, 'sync', False)
-    assert '未开放该管理权限' in str(await host.say('同步密码 账号A', user=FIRST))
+    assert await host.say('同步密码 账号A', user=FIRST) == ['本群暂未开启「同步密码」，请联系主人开启。']
     await toggle(host, 'sync', True)
     prompt, = await host.say('同步密码 账号A', user=FIRST, event_type='GROUP_MESSAGE_CREATE')
     assert '群里所有人都能看到' in prompt

@@ -59,8 +59,59 @@ async def test_grant_reply_names_member_and_group(ninja):
     host = ninja
     await host.setup()
     assert await grant(host) == [f'已授权 {MEMBER}在 {GROUP} 查询忍3开放账号，长期有效']
-    assert await grant(host) == [f'{MEMBER}已有 {GROUP} 的忍3查询授权']
+    assert await grant(host) == [f'{MEMBER}在 {GROUP} 已有查密授权，无需重复授权。']
     assert SECRET in str(await host.say('账号 账号A', user='MEMBERA'))
+
+
+@pytest.mark.parametrize('kind', ['invoke_disabled', 'expired', 'partial'])
+async def test_owner_grant_does_not_confuse_narrow_or_expired_grants_with_full_access(ninja, kind):
+    host = ninja
+    await host.setup()
+    await host.state.confirm_member('bot-a', 'group-a', 'MEMBERA', evidence='synthetic owner verification')
+    host.access.clock = lambda: 1000
+    data = {'mode': 'continuous', 'resource_scope': {'kind': 'all'}}
+    if kind == 'invoke_disabled':
+        data['invoke'] = False
+    elif kind == 'expired':
+        data['expires_at'] = 900
+    else:
+        data['resource_scope'] = {'kind': 'resources', 'ids': []}
+    await host.access.manage_access('bot-a', 'ninja3', 'grant', function='query', group='group-a', member='MEMBERA', **data)
+    assert '已授权' in str(await grant(host))
+    assert '已有查密授权' in str(await grant(host))
+    assert len((await acl_state(host))[0]) == 2
+    assert SECRET in str(await host.say('账号 账号A', user='MEMBERA'))
+
+
+async def test_owner_grant_rechecks_access_before_writing(ninja, monkeypatch):
+    host = ninja
+    await host.setup()
+    original = host.access.manage_access
+
+    async def race(*args, **kwargs):
+        if args[2] == 'grant':
+            await original('bot-a', 'ninja3', 'deny', function='query', group='group-a', member='MEMBERA')
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(host.access, 'manage_access', race)
+    assert '授权状态已变化' in str(await grant(host))
+    assert not (await acl_state(host))[0]
+
+
+async def test_owner_duplicate_never_reports_a_grant_revoked_before_delivery(ninja, monkeypatch):
+    host = ninja
+    await host.setup()
+    await grant(host)
+    original = host.ninja().reply
+
+    async def race(event, content, **kwargs):
+        if '已有查密授权' in content:
+            await host.access.manage_access('bot-a', 'ninja3', 'revoke', function='query', group='group-a', member='MEMBERA')
+        return await original(event, content, **kwargs)
+
+    monkeypatch.setattr(host.ninja(), 'reply', race)
+    assert '授权刚刚变化' in str(await grant(host))
+    assert not (await acl_state(host))[0]
 
 
 async def test_known_names_are_displayed(ninja):
@@ -155,8 +206,9 @@ async def test_confirm_in_group_records_owner_evidence(ninja):
 
 
 def refusals(name):
-    if name == '授权':
-        return '仅主人可以授权', '请发送“授权”并 @ 一位要授权的成员'
+    if name in {'授权', '撤销'}:
+        bad_target = '请发送“授权”并 @ 一位要授权的成员' if name == '授权' else '请发送“撤销”并 @ 一位成员'
+        return '只有主人和获得授权的管理员可以操作。', bad_target
     return f'仅主人可以使用“{name} @成员”', f'请发送“{name}”并 @ 一位成员'
 
 
@@ -470,9 +522,7 @@ async def test_mention_name_precedes_cache_and_is_neutralised(ninja, name):
     reply = await command(host, name, mention_name='**最新** <@all>')
     assert '＊＊最新＊＊ ＜＠all＞（…BERA）' in str(reply)
     assert '<@all>' not in str(reply) and '旧缓存' not in str(reply)
-    assert await command(host, name, user='MEMBERB') == [
-        '仅主人可以授权' if name == '授权' else f'仅主人可以使用“{name} @成员”'
-    ]
+    assert await command(host, name, user='MEMBERB') == [refusals(name)[0]]
 
 
 @pytest.mark.parametrize('cached, expected', [('缓存名', '缓存名（…BERA）'), ('', '未知成员（…BERA）')])

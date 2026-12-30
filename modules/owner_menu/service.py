@@ -233,6 +233,12 @@ class OwnerMenu:
             await self.reply(event, '名单状态已变化，已返回第一页')
             await self.listing(event, group, session['stamp'][0], 0)
             return
+        if action[0] == 'member' and action[1] == '授权':
+            if not session.get('stamp') or tuple(session['stamp'][1:3]) != (await self.stamp(event.appid, group))[:2]:
+                await self.unavailable(event, '名单状态已变化，请重新选择成员')
+                return
+            # A repeated click may report an active grant, but never recreate a revoked one.
+            action = (*action, tuple(session['stamp'][1:]))
         pending = set(self.confirmations.pending)
         from plugins.ninja3.owner_commands import TargetStateChangedError
 
@@ -404,7 +410,10 @@ class OwnerMenu:
             elif action[1] == '撤销':
                 await self.offer_revoke(event, group, action[2], ninja)
             else:
-                await ninja.owner_commands.execute(event, action[1], group, action[2], confirmations=self.confirmations)
+                await ninja.owner_commands.execute(
+                    event, action[1], group, action[2], confirmations=self.confirmations,
+                    grant_stamp=action[3] if action[1] == '授权' else None,
+                )
         elif kind == 'shortcut':
             await self.require_ninja(bot).menu(event)
         elif kind in {'ninja', 'ninja_bot'}:
@@ -1366,7 +1375,7 @@ class OwnerMenu:
         skipped = sum(departed for _, members in groups for _, _, departed in members)
         scope = (
             f'将恢复全部 {len(groups)} 个群。请确认记录中的 {count - skipped} 人一直在群。'
-            f'\n跳过 {skipped} 名已退群成员。确认后会恢复原有的自动查密授权。'
+            f'\n跳过 {skipped} 名已退群成员。确认后会恢复这次入群期间仍有效的查密授权。'
         )
         stamp = sha256(json.dumps((snapshot['generation'], groups)).encode()).hexdigest()
         return scope, stamp
@@ -1436,9 +1445,9 @@ class OwnerMenu:
             reason = str(error) if isinstance(error, ValueError) else type(error).__name__
         if confirm:
             if ready:
-                result = f'✅ {len(groups)} 个群已恢复。已确认 {count} 人，跳过 {skipped} 名已退群成员。\n原来有效的自动查密授权已恢复。'
+                result = f'✅ {len(groups)} 个群已恢复。已确认 {count} 人，跳过 {skipped} 名已退群成员。\n原来仍有效的查密授权已恢复。'
             else:
-                result = f'恢复未完成，已确认 {count}/{total} 人。{reason or "群状态待核验"}\n自动查密授权尚未恢复，请重新确认。'
+                result = f'恢复未完成，已确认 {count}/{total} 人。{reason or "群状态待核验"}\n查密授权尚未恢复，请重新确认。'
             await self.reply(event, result)
         elif ready:
             await self.reply(event, f'{len(groups)} 个群已恢复。')

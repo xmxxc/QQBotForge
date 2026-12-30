@@ -85,6 +85,22 @@ def active_grant(record, member, proof):
     return grant.get('active') is True and bool(observed.get('cycle')) and grant['cycle'] == observed['cycle'] and observed.get('status') != 'left'
 
 
+def existing_query_grant(decision):
+    """Only a current, equivalent grant covers all present and future accounts."""
+    if not decision.get('allowed') or decision.get('reason') != 'explicit':
+        return None
+    return next((
+        grant for grant in decision['sources']
+        if grant['status'] == 'active' and all(grant.get(key) == value for key, value in service.GRANT.items())
+    ), None)
+
+
+def existing_query_message(grant):
+    if grant.get('basis') == 'native_join' and not grant.get('granted_by'):
+        return '已有查密授权（入群自动授权），无需重复授权。'
+    return '已有查密授权，无需重复授权。'
+
+
 class GroupAdmins:
     def __init__(self, plugin):
         self.plugin = plugin
@@ -245,6 +261,22 @@ class GroupAdmins:
             return None
         return {key: value for key, (value, _) in switches.items()}
 
+    async def member_command_allowed(self, event):
+        """Explain explicit grant/revoke attempts without logging passive identity probes."""
+        try:
+            await self._authority(event.appid, event.group_id, event.raw_user_id, '')
+        except service.BusinessError as error:
+            if error.status == 403:
+                service.log.info('管理员操作拒绝 permission=member_query reason=not_admin')
+                message = '只有主人和获得授权的管理员可以操作。'
+            else:
+                service.log.info('管理员操作拒绝 permission=member_query reason=group_unavailable')
+                message = '群状态暂不可用，请稍后重试。'
+            if not self.plugin.emergency.active(event.appid):
+                await self.plugin.reply(event, message)
+            return False
+        return True
+
     def departures(self, bot, group, actor):
         plugin = self.plugin
         return (
@@ -266,24 +298,35 @@ class GroupAdmins:
         revision = plugin.revision(bot)
         departures = self.departures(bot, group, actor)
         record = await self.record(bot, group)
+        # Missing/revoked grants never need membership details, even during recovery.
+        if not permission and not record['members'].get(actor, {}).get('active'):
+            raise service.BusinessError('本群管理员身份已失效', 403)
         source, proof, members = await self.verified(bot, group)
         member = members.get(actor)
         if not (
-            plugin.unchanged(bot, revision)
-            and plugin.plugin_available(bot)
-            and self.source is source
-            and actor not in owner_ids(bot)
+            actor not in owner_ids(bot)
             and not blocked(bot, group, actor)
             and (bot, group) not in plugin.departed_groups
-            and departures == self.departures(bot, group, actor)
             and member
             and present(member)
             and active_grant(record, actor, member)
         ):
+            if permission in PERMISSIONS:
+                service.log.info(f'管理员操作拒绝 permission={permission} reason=not_admin')
             raise service.BusinessError('本群管理员身份已失效', 403)
+        if not (
+            plugin.unchanged(bot, revision)
+            and plugin.plugin_available(bot)
+            and self.source is source
+            and departures == self.departures(bot, group, actor)
+        ):
+            if permission in PERMISSIONS:
+                service.log.info(f'管理员操作拒绝 permission={permission} reason=group_unavailable')
+            raise service.BusinessError('群状态暂不可用，请稍后重试。', 409)
         switches = self.switches(record)
         if permission and not switches[permission][0]:
-            raise service.BusinessError('本群未开放该管理权限', 403)
+            service.log.info(f'管理员操作拒绝 permission={permission} reason=switch_disabled')
+            raise service.AdminPermissionDisabledError(permission)
         stamp = Authority(
             bot,
             group,
@@ -546,29 +589,54 @@ class GroupAdmins:
         acl = plugin.access()
         source, _, members = await self.verified(bot, group)
         target = members.get(member)
-        current_target = target and (present(target) or not granting and source.join_current(target))
-        if not current_target or active_grant(record, member, target):
-            raise service.BusinessError('仅可操作本群其他已核验在群的普通成员', 403)
+        row = (target or {}).get('member') or {}
+        if row.get('status') == 'left':
+            raise service.BusinessError('该成员已退群。', 403)
+        if row.get('bot') is True or target and active_grant(record, member, target):
+            raise service.BusinessError('只能给本群其他普通成员授权或撤销授权。', 403)
+        current_join = source.pending_join_current if granting else source.join_current
+        if not target or not (present(target) or current_join(target)):
+            raise service.BusinessError('暂时无法确认该成员在群，请主人先确认在群。', 403)
         decision = await acl.evaluate(bot, service.CONSUMER, service.FUNCTION, group, member, action='invoke')
         if granting:
             if decision['reason'] in {'denied', 'framework_denied'}:
                 raise service.BusinessError('该成员存在拒绝规则', 403)
             if decision['reason'] == 'scope_disabled':
                 raise service.BusinessError('本群未开放忍3查询', 403)
+            if decision['reason'] in {'state_changed', 'group_facts_processing', 'group_facts_recovery_required', 'group_facts_unavailable'}:
+                raise owner_commands.TargetStateChangedError
+            if not present(target) and decision.get('fact_kind') != 'native_join':
+                raise service.BusinessError('当前查密规则不支持入群后直接授权，请联系主人。', 403)
         if not plugin.unchanged(bot, revision) or not source.fact_current(actor_fact):
             raise owner_commands.TargetStateChangedError
-        return {
+        state = {
             'authority': stamp,
             'actor_fact': actor_fact,
             'fact': target,
             'acl_version': (decision['generation'], decision['version']),
             'target_version': (record['members'].get(member) or {}).get('version'),
         }
+        existing = existing_query_grant(decision) if granting else None
+        if existing:
+            state['existing'] = (existing, decision, acl)
+        return state
 
     async def offer_query(self, event, member, granting, *, after=None):
         plugin = self.plugin
         bot, group, actor = event.appid, event.group_id, event.raw_user_id
         initial = await self.query_state(event, member, granting)
+        if 'existing' in initial:
+            grant, decision, acl = initial['existing']
+            gate = await self.revalidate(initial['authority'], bot=bot, group=group, actor=actor, permission='member_query')
+
+            def current():
+                return (
+                    gate() and plugin.access_provider() is acl and acl.decision_current(bot, decision)
+                    and member not in owner_ids(bot) and plugin.emergency.current(bot, group)
+                )
+
+            await plugin.reply(event, existing_query_message(grant), gate=current)
+            return
         where, who = await display_group(bot, group), await service.member_label(bot, member)
         label = '授权查密' if granting else '撤销查密'
         effect = '涵盖当前及以后对本群开放的忍3账号，查询成功后的账密在群内公开可见。' if granting else '撤销该成员的本群忍3查询来源。'
@@ -615,7 +683,7 @@ class GroupAdmins:
                     queryable = await self.plugin.queryable_accounts(bot, group, member)
             service.log.info(f'[{bot}] {label} group={group} actor={actor} member={member} result={result.get("id") or result.get("revoked") or "unchanged"}')
             if granting:
-                status = '已有查询授权' if result.get('existing') else '已授权查密'
+                status = '已有查密授权' if result.get('existing') else '已授权查密'
             else:
                 status = '已撤销本群查密来源' if result['revoked'] else '没有可撤销的本群查密来源'
                 if remaining['allowed']:
@@ -643,8 +711,7 @@ class GroupAdmins:
         if role and not plugin.is_owner(event):
             await plugin.reply(event, '仅主人可用')
             return
-        if not role and await self.identity(event.appid, event.group_id, event.raw_user_id) is None:
-            await plugin.owner_commands.run(event, name)
+        if not role and not await self.member_command_allowed(event):
             return
         target = owner_commands.mention_target(event)
         bot_mentioned = any(isinstance(item, dict) and item.get('is_you') is True and item.get('bot') is True for item in event.mentions)

@@ -164,6 +164,12 @@ class AdminMenu:
                 await self.account_action(event, stamp, (value.id,), target=value)
             else:
                 await self.account_action(event, stamp, value)
+        except service.AdminPermissionDisabledError as error:
+            # A single-account batch may instead be missing the separate single permission.
+            if error.permission == stamp.permission:
+                await plugin.reply(event, f'「{authority.PERMISSIONS[error.permission]}」已关闭，请重新打开管理员菜单。')
+            else:
+                await plugin.reply(event, str(error))
         except (TaskError, service.BusinessError) as error:
             await plugin.reply(event, str(error))
         except (TargetStateChangedError, sqlite3.Error, OSError, RuntimeError, ValueError):
@@ -259,8 +265,8 @@ class AdminMenu:
 
     async def member_command(self, event, granting):
         try:
-            if await self.admins.identity(*self.context(event).values()) is None:
-                return False
+            if not await self.admins.member_command_allowed(event):
+                return True
             target = mention_target(event)
             if target is None:
                 await self.plugin.reply(event, '请在本群 @ 一位普通成员')

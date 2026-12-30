@@ -491,6 +491,37 @@ async def test_group_lists_private_delivery_and_safe_fallback(menu, monkeypatch,
                 assert '成员列表' in str(await press(h, '下一页', group=''))
 
 
+@pytest.mark.parametrize('change', ['leave', 'rejoin', 'revoked'])
+async def test_member_grant_card_never_reopens_a_departed_cycle_or_undoes_revocation(menu, change):
+    from test_access_control import lifecycle_done
+
+    h = menu
+    await members(h, 1)
+    await private_group(h)
+    await press(h, '授权管理', group='')
+    await press(h, '成员列表', group='')
+    stale = button(h, '授权')
+    if change == 'revoked':
+        await h.access.manage_access('bot-a', 'ninja3', 'grant', function='query', group='group-a', member='member-0')
+        await h.access.manage_access('bot-a', 'ninja3', 'revoke', function='query', group='group-a', member='member-0')
+    else:
+        h.lifecycle('GROUP_MEMBER_REMOVE', member='member-0', sequence=2, timestamp=1000)
+        await lifecycle_done(h, 2)
+        if change == 'rejoin':
+            h.lifecycle('GROUP_MEMBER_ADD', member='member-0', sequence=3, timestamp=1001)
+            await lifecycle_done(h, 3)
+    before = await h.state.fact('bot-a', 'group-a', 'member-0')
+    await h.click(stale, user='owner-a', group='')
+    assert '名单状态已变化' in str(h.texts())
+    if change == 'leave':
+        await private_group(h)
+        await press(h, '授权管理', group='')
+        await press(h, '成员列表', group='')
+        assert '已退群' in str(await press(h, '授权', group=''))
+    assert (await h.state.fact('bot-a', 'group-a', 'member-0'))['member'] == before['member']
+    assert not (await h.access.access_snapshot('bot-a', 'ninja3'))['grants']
+
+
 async def test_private_business_group_authorization_and_confirmation(menu):
     h = menu
     await members(h, 1)
