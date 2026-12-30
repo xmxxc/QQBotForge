@@ -130,6 +130,14 @@ class BusinessError(ValueError):
         super().__init__(message)
 
 
+class AdminPermissionDisabledError(BusinessError):
+    """An authenticated group admin attempted a disabled operation."""
+
+    def __init__(self, permission):
+        self.permission = permission
+        super().__init__(f'本群暂未开启「{group_admin.PERMISSIONS[permission]}」，请联系主人开启。', 403)
+
+
 def native(value, label):
     if not isinstance(value, str) or not value.strip() or len(value) > 256:
         raise BusinessError(f'{label}须为原生标识')
@@ -802,6 +810,9 @@ class Ninja3:
         owner = self.is_owner(event)
         try:
             admin_gate = None if owner else await self.group_admin.emergency_gate(bot, group, actor)
+        except AdminPermissionDisabledError as error:
+            await self.reply(event, str(error))
+            return None
         except (BusinessError, sqlite3.Error, OSError, RuntimeError, ValueError):
             return None
 

@@ -245,6 +245,22 @@ class GroupAdmins:
             return None
         return {key: value for key, (value, _) in switches.items()}
 
+    async def member_command_allowed(self, event):
+        """Explain explicit grant/revoke attempts without logging passive identity probes."""
+        try:
+            await self._authority(event.appid, event.group_id, event.raw_user_id, '')
+        except service.BusinessError as error:
+            if error.status == 403:
+                service.log.info('管理员操作拒绝 permission=member_query reason=not_admin')
+                message = '只有主人和获得授权的管理员可以操作。'
+            else:
+                service.log.info('管理员操作拒绝 permission=member_query reason=group_unavailable')
+                message = '群状态暂不可用，请稍后重试。'
+            if not self.plugin.emergency.active(event.appid):
+                await self.plugin.reply(event, message)
+            return False
+        return True
+
     def departures(self, bot, group, actor):
         plugin = self.plugin
         return (
@@ -266,24 +282,35 @@ class GroupAdmins:
         revision = plugin.revision(bot)
         departures = self.departures(bot, group, actor)
         record = await self.record(bot, group)
+        # Missing/revoked grants never need membership details, even during recovery.
+        if not permission and not record['members'].get(actor, {}).get('active'):
+            raise service.BusinessError('本群管理员身份已失效', 403)
         source, proof, members = await self.verified(bot, group)
         member = members.get(actor)
         if not (
-            plugin.unchanged(bot, revision)
-            and plugin.plugin_available(bot)
-            and self.source is source
-            and actor not in owner_ids(bot)
+            actor not in owner_ids(bot)
             and not blocked(bot, group, actor)
             and (bot, group) not in plugin.departed_groups
-            and departures == self.departures(bot, group, actor)
             and member
             and present(member)
             and active_grant(record, actor, member)
         ):
+            if permission in PERMISSIONS:
+                service.log.info(f'管理员操作拒绝 permission={permission} reason=not_admin')
             raise service.BusinessError('本群管理员身份已失效', 403)
+        if not (
+            plugin.unchanged(bot, revision)
+            and plugin.plugin_available(bot)
+            and self.source is source
+            and departures == self.departures(bot, group, actor)
+        ):
+            if permission in PERMISSIONS:
+                service.log.info(f'管理员操作拒绝 permission={permission} reason=group_unavailable')
+            raise service.BusinessError('群状态暂不可用，请稍后重试。', 409)
         switches = self.switches(record)
         if permission and not switches[permission][0]:
-            raise service.BusinessError('本群未开放该管理权限', 403)
+            service.log.info(f'管理员操作拒绝 permission={permission} reason=switch_disabled')
+            raise service.AdminPermissionDisabledError(permission)
         stamp = Authority(
             bot,
             group,
@@ -643,8 +670,7 @@ class GroupAdmins:
         if role and not plugin.is_owner(event):
             await plugin.reply(event, '仅主人可用')
             return
-        if not role and await self.identity(event.appid, event.group_id, event.raw_user_id) is None:
-            await plugin.owner_commands.run(event, name)
+        if not role and not await self.member_command_allowed(event):
             return
         target = owner_commands.mention_target(event)
         bot_mentioned = any(isinstance(item, dict) and item.get('is_you') is True and item.get('bot') is True for item in event.mentions)

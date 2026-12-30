@@ -231,7 +231,7 @@ async def test_auto_grant_stays_in_its_bot_group_and_consumer_and_never_lifts_de
     assert not (await host.access.access_snapshot('bot-a', 'account_sharing'))['grants']
     assert (await host.access.evaluate('bot-a', 'reports', 'read', 'group-a', 'MEMBERJ'))['reason'] == 'membership_unverified'
     # No management rights come with it.
-    assert await host.say('授权', user='MEMBERJ', mentions=['MEMBERK']) == ['仅主人可以授权']
+    assert await host.say('授权', user='MEMBERJ', mentions=['MEMBERK']) == ['只有主人和获得授权的管理员可以操作。']
     # A denied or blacklisted joiner gets no source; a later denial wins over an existing one.
     await host.access.manage_access('bot-a', 'ninja3', 'deny', function='query', group='group-a', member='MEMBERD')
     await settle(host, frames.feed('GROUP_MEMBER_ADD', 'MEMBERD'))

@@ -155,8 +155,9 @@ async def test_confirm_in_group_records_owner_evidence(ninja):
 
 
 def refusals(name):
-    if name == '授权':
-        return '仅主人可以授权', '请发送“授权”并 @ 一位要授权的成员'
+    if name in {'授权', '撤销'}:
+        bad_target = '请发送“授权”并 @ 一位要授权的成员' if name == '授权' else '请发送“撤销”并 @ 一位成员'
+        return '只有主人和获得授权的管理员可以操作。', bad_target
     return f'仅主人可以使用“{name} @成员”', f'请发送“{name}”并 @ 一位成员'
 
 
@@ -470,9 +471,7 @@ async def test_mention_name_precedes_cache_and_is_neutralised(ninja, name):
     reply = await command(host, name, mention_name='**最新** <@all>')
     assert '＊＊最新＊＊ ＜＠all＞（…BERA）' in str(reply)
     assert '<@all>' not in str(reply) and '旧缓存' not in str(reply)
-    assert await command(host, name, user='MEMBERB') == [
-        '仅主人可以授权' if name == '授权' else f'仅主人可以使用“{name} @成员”'
-    ]
+    assert await command(host, name, user='MEMBERB') == [refusals(name)[0]]
 
 
 @pytest.mark.parametrize('cached, expected', [('缓存名', '缓存名（…BERA）'), ('', '未知成员（…BERA）')])

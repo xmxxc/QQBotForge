@@ -149,7 +149,7 @@ async def test_grant_requires_owner_native_single_mention_and_never_crosses_bot_
     await host.ninja_api('POST', 'groups', {'group': 'group-b', 'enabled': True})
     account = (await host.ninja_api())[1]['data'][0]
     await host.ninja_api('PATCH', 'accounts/' + account['id'], {'open_groups': ['group-a', 'group-b']})
-    assert await host.say('授权', user='MEMBERB', mentions=['MEMBERA']) == ['仅主人可以授权']
+    assert await host.say('授权', user='MEMBERB', mentions=['MEMBERA']) == ['只有主人和获得授权的管理员可以操作。']
     # A typed display name, several targets, or only the Bot mention are refused.
     assert await host.say('授权 @小号', user='owner-a') == ['请发送“授权”并 @ 一位要授权的成员']
     assert await host.say('授权', user='owner-a', mentions=['MEMBERA', 'MEMBERB']) == ['请发送“授权”并 @ 一位要授权的成员']

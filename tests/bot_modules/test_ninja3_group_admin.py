@@ -1,6 +1,7 @@
 """Group-admin authority through simulated QQ and temporary databases."""
 
 import asyncio
+import logging
 from contextlib import asynccontextmanager
 from itertools import product
 from types import SimpleNamespace
@@ -125,8 +126,9 @@ async def test_all_switch_combinations_and_authorization_stamps(configured):
                 with pytest.raises(TargetStateChangedError):
                     await service.revalidate(stamp, bot=BOT, group=GROUP, actor=SECOND, permission=permission)
             else:
-                with pytest.raises(BusinessError, match='未开放'):
+                with pytest.raises(BusinessError, match=f'本群暂未开启「{PERMISSIONS[permission]}」，请联系主人开启。') as denied:
                     await service.authorize(BOT, GROUP, FIRST, permission)
+                assert denied.value.status == 403
         for person in (FIRST, SECOND):
             assert await service.identity(BOT, GROUP, person) == expected
     stamp = await service.authorize(BOT, GROUP, FIRST, 'single')
@@ -141,11 +143,86 @@ async def test_all_switch_combinations_and_authorization_stamps(configured):
     assert await admins(h).identity(BOT, GROUP, FIRST) is None
 
 
+@pytest.mark.parametrize('event_type', ['GROUP_AT_MESSAGE_CREATE', 'GROUP_MESSAGE_CREATE'])
+async def test_member_permission_denials_distinguish_identity_without_exposing_settings(configured, caplog, event_type):
+    h = configured
+    caplog.set_level(logging.INFO, logger='ElainaBot')
+    no_role = '只有主人和获得授权的管理员可以操作。'
+    disabled = '本群暂未开启「成员查密授权」，请联系主人开启。'
+
+    async def denied(reply, reason):
+        for command in ('授权', '授权查密', '撤销', '撤销查密'):
+            caplog.clear()
+            assert await h.say(command, user=FIRST, mentions=[MEMBER], event_type=event_type) == [reply]
+            audit, = [entry.getMessage() for entry in caplog.records if 'permission=member_query' in entry.getMessage()]
+            assert f'permission=member_query reason={reason}' in audit
+            assert all(value not in audit for value in (BOT, GROUP, FIRST, MEMBER, SECRET, 'fake-login', 'fake-message', '<@', '显示名'))
+        snapshot = await h.access.access_snapshot(BOT, 'ninja3')
+        assert not snapshot['grants'] and not snapshot['revocations'] and not snapshot['delegations']
+
+    await denied(no_role, 'not_admin')
+    await role(h)
+    await denied(disabled, 'switch_disabled')
+    assert (await h.say('账号 账号A', user=FIRST))[-1] == SECRET
+    await toggle(h, 'member_query', True)
+    await role(h, grant=False)
+    await denied(no_role, 'not_admin')
+
+
+async def test_only_recorded_admin_sees_unavailable_group_state(configured, caplog):
+    h = configured
+    await role(h)
+    caplog.set_level(logging.INFO, logger='ElainaBot')
+
+    async def temporarily_unavailable():
+        caplog.clear()
+        assert await h.say('授权', user=FIRST, mentions=[MEMBER]) == ['群状态暂不可用，请稍后重试。']
+        assert 'permission=member_query reason=group_unavailable' in caplog.text
+        assert 'reason=not_admin' not in caplog.text
+
+    with h.ninja().writing(BOT):
+        await temporarily_unavailable()
+    h.state.recovery.invalidate(BOT, reason='test_disconnect')
+    await temporarily_unavailable()
+    caplog.clear()
+    assert await h.say('授权查密', user=SECOND, mentions=[MEMBER]) == ['只有主人和获得授权的管理员可以操作。']
+    assert 'reason=group_unavailable' not in caplog.text
+    assert 'permission=member_query reason=not_admin' in caplog.text
+    assert not (await h.access.access_snapshot(BOT, 'ninja3'))['grants']
+
+
+async def test_old_admin_menu_identifies_the_closed_switch(configured):
+    from plugins.ninja3.group_admin import PERMISSIONS
+
+    h = configured
+    await role(h)
+    await toggle(h, 'member_query', True)
+    for permission, label in PERMISSIONS.items():
+        await h.say('管理员菜单', user=FIRST)
+        old_menu = button(h, '开启本群紧急模式' if permission == 'emergency' else label)
+        await toggle(h, permission, False)
+        assert await click(h, old_menu, user=FIRST) == [f'「{label}」已关闭，请重新打开管理员菜单。']
+
+
+async def test_closing_member_permission_invalidates_pending_grant(configured):
+    h = configured
+    await role(h)
+    await toggle(h, 'member_query', True)
+    assert '确认授权查密' in str(await h.say('授权查密', user=FIRST, mentions=[MEMBER]))
+    old_confirm = button(h, '确认')
+    await toggle(h, 'member_query', False)
+    await h.say('管理员菜单', user=FIRST)
+    assert '成员查密授权' not in {b['text'] for row in h.sender.keyboards[-1] for b in row}
+    await toggle(h, 'member_query', True)
+    assert await click(h, old_confirm, user=FIRST) == ['已失效']
+    assert not (await h.access.access_snapshot(BOT, 'ninja3'))['grants']
+
+
 async def test_delegated_query_authorization_uses_existing_sources(configured):
     h = configured
     await role(h)
     await role(h, SECOND)
-    assert '未开放' in str(await h.say('授权', user=FIRST, mentions=[MEMBER]))
+    assert await h.say('授权', user=FIRST, mentions=[MEMBER]) == ['本群暂未开启「成员查密授权」，请联系主人开启。']
     await toggle(h, 'member_query', True)
     for target in (OWNER, FIRST, SECOND):
         assert '确认' not in str(await h.say('授权', user=FIRST, mentions=[target]))
@@ -530,7 +607,8 @@ async def test_admin_emergency_dispatch_and_confirmed_exit_after_group_loses_sco
     p = h.ninja()
     await role(h)
     await toggle(h, 'emergency', False)
-    assert await h.say('忍3本群紧急模式', user=FIRST) == []
+    assert await h.say('忍3本群紧急模式', user=FIRST) == ['本群暂未开启「本群紧急模式」，请联系主人开启。']
+    assert (await p.emergency.status(BOT, group=GROUP))['state'] == 'inactive'
     await toggle(h, 'emergency', True)
     assert await h.say('忍3本群紧急模式', user=MEMBER) == []
 
@@ -647,7 +725,7 @@ async def test_single_target_batch_keeps_both_switch_versions(configured):
     service = admins(h)
     args = dict(bot=BOT, group=GROUP, actor=FIRST, permission='batch')
     await toggle(h, 'batch', False)
-    with pytest.raises(BusinessError, match='未开放'):
+    with pytest.raises(BusinessError, match='暂未开启「批量改密」'):
         await service.plan(**args)
     await toggle(h, 'batch', True)
     for switch in ('batch', 'single'):
@@ -655,7 +733,8 @@ async def test_single_target_batch_keeps_both_switch_versions(configured):
         assert old.authority.permission == 'batch' and old.all_accounts
         assert (await service.revalidate_plan(old, **args))()
         await toggle(h, switch, False)
-        with pytest.raises(BusinessError, match='未开放'):
+        label = '批量改密' if switch == 'batch' else '单账号改密'
+        with pytest.raises(BusinessError, match=f'暂未开启「{label}」'):
             await service.revalidate_plan(old, **args, item=h.primary['id'])
         await toggle(h, switch, True)
         with pytest.raises(TargetStateChangedError):
@@ -988,7 +1067,7 @@ async def test_fixed_shortcuts_win_for_admin_with_query_permission(configured, e
         assert SECRET not in str(answer)
         assert (await h.say('账号 ' + command, user=FIRST, event_type=event_type))[-1] == SECRET
     await toggle(h, 'single', False)
-    assert '未开放该管理权限' in str(await h.say('改密 账号A', user=FIRST, event_type=event_type))
+    assert await h.say('改密 账号A', user=FIRST, event_type=event_type) == ['本群暂未开启「单账号改密」，请联系主人开启。']
 
 
 @pytest.mark.parametrize('command', ['授权', '授权查密'])
