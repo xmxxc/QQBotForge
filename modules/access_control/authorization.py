@@ -471,16 +471,34 @@ class Authorization(AccessControl):
                 verified = facts.fact_current(target_fact) and target_fact['member']['status'] == 'present'
                 grants = self._matching_grants(state, function, group, member)
                 if operation == 'grant':
+                    joined = (
+                        not verified and (consumer, function) == ('ninja3', 'query')
+                        and state['functions'][function]['kind'] == 'explicit'
+                        and facts.pending_join_current(target_fact)
+                    )
                     if (
-                        not verified or group not in state['functions'][function]['groups']
+                        not (verified or joined) or group not in state['functions'][function]['groups']
+                        or target_fact['member'].get('bot') is True
                         or member in get_blacklist_map(bot, 'user') or group in get_blacklist_map(bot, 'group')
                         or self._denials(state, function, group, member)
                     ):
                         return None
                     data = {'mode': 'continuous', 'resource_scope': {'kind': 'all'}}
                     grant = self._new_grant(state, consumer, function, group, member, target_fact, data)
+                    if joined:
+                        grant['basis'] = 'native_join'
+                        grant['join'] = {k: target_fact['join'][k] for k in ('event_id', 'timestamp', 'sequence', 'session_id')}
                     for existing in grants:
-                        if existing.get('basis') != 'native_join' and all(
+                        if existing.get('basis') == 'native_join':
+                            join = target_fact.get('join')
+                            if (consumer, function) != ('ninja3', 'query') or not (
+                                join and existing['join']['event_id'] == join['event_id']
+                                or verified and existing['cycle'] == target_fact.get('confirmed_join_cycle')
+                            ):
+                                continue
+                        elif not verified:
+                            continue
+                        if all(
                             existing[field] == grant[field]
                             for field in ('cycle', 'function_scope', 'resource_scope', 'mode', 'invoke', 'expires_at')
                         ):

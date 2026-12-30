@@ -344,20 +344,51 @@ class OwnerCommands:
             if 'group' in t
             else f'主人在本群发送“{command} @成员”（消息 {event.message_id or "未知"}）'
         )
-        confirmed = await t['facts'].confirm_member(event.appid, t.get('group', event.group_id), t['member'], evidence=evidence[:1000])
+        confirmed = await t['facts'].confirm_member(
+            event.appid, t.get('group', event.group_id), t['member'], evidence=evidence[:1000], expected_version=proof['version'],
+        )
         if not confirmed.get('reliable'):
             await self.plugin.reply(event, f'{command}待处理：成员在群事实未能确认，请稍后重试')
             return None
-        return await t['facts'].fact(event.appid, t.get('group', event.group_id), t['member'])
+        current = await t['facts'].fact(event.appid, t.get('group', event.group_id), t['member'])
+        if current['version'] != confirmed['version'] or (current['member'] or {}).get('cycle') != confirmed['cycle']:
+            raise service.BusinessError('成员状态已变化，请重新确认')
+        return current
 
     async def grant(self, t):
+        from .group_admin import existing_query_grant, existing_query_message
+
         plugin, event, acl, member = self.plugin, t['event'], t['acl'], t['member']
         bot, group = event.appid, t.get('group', event.group_id)
+        who, where = t['who'], t['where']
+
+        def owner_current():
+            return (
+                plugin.group_admin.owner_allowed(event, group) and plugin.access_provider() is acl
+                and acl.group_state() is t['facts'] and not plugin.emergency.active(bot)
+            )
+
+        # An active automatic or delegated grant already covers this request.
+        # Merely asking again must not turn a pending join into a verified member.
+        decision = await acl.evaluate(bot, service.CONSUMER, service.FUNCTION, group, member, action='invoke')
+        if grant := existing_query_grant(decision):
+            await plugin.reply(
+                event, f'{who}在 {where} {existing_query_message(grant)}',
+                gate=lambda: owner_current() and acl.decision_current(bot, decision),
+            )
+            return
+        if not owner_current() or decision['reason'] in {'state_changed', 'group_facts_processing', 'group_facts_recovery_required', 'group_facts_unavailable'}:
+            raise service.BusinessError('群状态已变化，请稍后重试')
+        if decision['reason'] in {'denied', 'framework_denied'} and t['proof'].get('join'):
+            await plugin.reply(event, '该成员在拒绝名单中，当前不能查询。', gate=owner_current)
+            return
         proof = await self.confirm_present(t, '授权')
         if proof is None:
             return
         cycle = (proof['member'] or {}).get('cycle')
         snapshot = await acl.access_snapshot(bot, service.CONSUMER)
+        if not owner_current() or not t['facts'].fact_current(proof):
+            raise service.BusinessError('成员状态已变化，请重新确认')
         existing = next(
             (
                 g
@@ -365,19 +396,18 @@ class OwnerCommands:
                 if g['group'] == group
                 and g['member'] == member
                 and g['cycle'] == cycle
-                and g.get('mode') == 'continuous'
-                and g.get('resource_scope') == service.GRANT['resource_scope']
-                and g['expires_at'] is None
-                # An automatic join source lapses with its join basis; the owner's grant stands alone.
+                and all(g.get(key) == value for key, value in service.GRANT.items())
                 and g.get('basis') != 'native_join'
             ),
             None,
         )
-        source = existing or await acl.manage_access(bot, service.CONSUMER, 'grant', function=service.FUNCTION, group=group, member=member, **service.GRANT)
+        source = existing or await acl.manage_access(
+            bot, service.CONSUMER, 'grant', function=service.FUNCTION, group=group, member=member,
+            _expected_version=snapshot['version'], _expected_fact=proof, **service.GRANT,
+        )
         decision = await acl.evaluate(bot, service.CONSUMER, service.FUNCTION, group, member, action='invoke')
         opened = await plugin.store.get(bot, 'groups', group)
         log.info(f'[{bot}] 授权 group={group} member={member} source={source["id"]} existing={existing is not None}')
-        who, where = t['who'], t['where']
         lines = [f'{who}已有 {where} 的忍3查询授权' if existing else f'已授权 {who}在 {where} 查询忍3开放账号，长期有效']
         if decision['reason'] in {'denied', 'framework_denied'}:
             lines.append('该成员在拒绝名单中，拒绝优先，当前仍不能查询')
@@ -535,9 +565,13 @@ class OwnerCommands:
                 await self.plugin.reply(event, f'{head} 拥有忍3管理员查密资格，当前没有可查询的账号')
             return
         if decision['allowed'] and is_open and decision['reason'] == 'explicit':
-            basis = '入群自动授权' if all(s.get('basis') == 'native_join' for s in decision['sources'] if s['status'] == 'active') else '主人授权'
+            sources = [
+                '管理员授权' if source.get('granted_by') else '入群自动授权' if source.get('basis') == 'native_join' else '主人授权'
+                for source in decision['sources'] if source['status'] == 'active' and source['invoke']
+            ]
+            basis = '、'.join(dict.fromkeys(sources))
             if decision.get('join_recovered'):
-                basis = '原有入群自动授权已通过主人确认恢复' if basis == '入群自动授权' else '主人授权及已恢复的入群自动授权'
+                basis += '（已通过主人确认恢复）'
             until = decision['valid_until']
             basis += '，长期有效' if until is None else '，有效至 ' + time.strftime('%Y-%m-%d %H:%M', time.localtime(until))
             await self.plugin.reply(event, f'{head} 可以查询忍3账号：{basis}')

@@ -59,8 +59,59 @@ async def test_grant_reply_names_member_and_group(ninja):
     host = ninja
     await host.setup()
     assert await grant(host) == [f'已授权 {MEMBER}在 {GROUP} 查询忍3开放账号，长期有效']
-    assert await grant(host) == [f'{MEMBER}已有 {GROUP} 的忍3查询授权']
+    assert await grant(host) == [f'{MEMBER}在 {GROUP} 已有查密授权，无需重复授权。']
     assert SECRET in str(await host.say('账号 账号A', user='MEMBERA'))
+
+
+@pytest.mark.parametrize('kind', ['invoke_disabled', 'expired', 'partial'])
+async def test_owner_grant_does_not_confuse_narrow_or_expired_grants_with_full_access(ninja, kind):
+    host = ninja
+    await host.setup()
+    await host.state.confirm_member('bot-a', 'group-a', 'MEMBERA', evidence='synthetic owner verification')
+    host.access.clock = lambda: 1000
+    data = {'mode': 'continuous', 'resource_scope': {'kind': 'all'}}
+    if kind == 'invoke_disabled':
+        data['invoke'] = False
+    elif kind == 'expired':
+        data['expires_at'] = 900
+    else:
+        data['resource_scope'] = {'kind': 'resources', 'ids': []}
+    await host.access.manage_access('bot-a', 'ninja3', 'grant', function='query', group='group-a', member='MEMBERA', **data)
+    assert '已授权' in str(await grant(host))
+    assert '已有查密授权' in str(await grant(host))
+    assert len((await acl_state(host))[0]) == 2
+    assert SECRET in str(await host.say('账号 账号A', user='MEMBERA'))
+
+
+async def test_owner_grant_rechecks_access_before_writing(ninja, monkeypatch):
+    host = ninja
+    await host.setup()
+    original = host.access.manage_access
+
+    async def race(*args, **kwargs):
+        if args[2] == 'grant':
+            await original('bot-a', 'ninja3', 'deny', function='query', group='group-a', member='MEMBERA')
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(host.access, 'manage_access', race)
+    assert '授权状态已变化' in str(await grant(host))
+    assert not (await acl_state(host))[0]
+
+
+async def test_owner_duplicate_never_reports_a_grant_revoked_before_delivery(ninja, monkeypatch):
+    host = ninja
+    await host.setup()
+    await grant(host)
+    original = host.ninja().reply
+
+    async def race(event, content, **kwargs):
+        if '已有查密授权' in content:
+            await host.access.manage_access('bot-a', 'ninja3', 'revoke', function='query', group='group-a', member='MEMBERA')
+        return await original(event, content, **kwargs)
+
+    monkeypatch.setattr(host.ninja(), 'reply', race)
+    assert '授权刚刚变化' in str(await grant(host))
+    assert not (await acl_state(host))[0]
 
 
 async def test_known_names_are_displayed(ninja):

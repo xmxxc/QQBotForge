@@ -1366,7 +1366,7 @@ class OwnerMenu:
         skipped = sum(departed for _, members in groups for _, _, departed in members)
         scope = (
             f'将恢复全部 {len(groups)} 个群。请确认记录中的 {count - skipped} 人一直在群。'
-            f'\n跳过 {skipped} 名已退群成员。确认后会恢复原有的自动查密授权。'
+            f'\n跳过 {skipped} 名已退群成员。确认后会恢复这次入群期间仍有效的查密授权。'
         )
         stamp = sha256(json.dumps((snapshot['generation'], groups)).encode()).hexdigest()
         return scope, stamp
@@ -1436,9 +1436,9 @@ class OwnerMenu:
             reason = str(error) if isinstance(error, ValueError) else type(error).__name__
         if confirm:
             if ready:
-                result = f'✅ {len(groups)} 个群已恢复。已确认 {count} 人，跳过 {skipped} 名已退群成员。\n原来有效的自动查密授权已恢复。'
+                result = f'✅ {len(groups)} 个群已恢复。已确认 {count} 人，跳过 {skipped} 名已退群成员。\n原来仍有效的查密授权已恢复。'
             else:
-                result = f'恢复未完成，已确认 {count}/{total} 人。{reason or "群状态待核验"}\n自动查密授权尚未恢复，请重新确认。'
+                result = f'恢复未完成，已确认 {count}/{total} 人。{reason or "群状态待核验"}\n查密授权尚未恢复，请重新确认。'
             await self.reply(event, result)
         elif ready:
             await self.reply(event, f'{len(groups)} 个群已恢复。')

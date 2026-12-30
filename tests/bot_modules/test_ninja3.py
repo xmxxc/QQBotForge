@@ -136,7 +136,7 @@ async def test_owner_mention_grant_covers_future_accounts_and_member_queries_pub
     # A later account opened in this group is covered by the same grant; repeat grants add nothing.
     await host.setup(name='账号B', password='fake-b', description='说明B')
     assert await host.say('账号 账号B', user='MEMBERA', at_bot=False) == ['名称：账号B\n说明：说明B', 'fake-login', 'fake-b']
-    assert await grant(host) == ['显示名（…BERA）已有 未知群（…up-a） 的忍3查询授权']
+    assert await grant(host) == ['显示名（…BERA）在 未知群（…up-a） 已有查密授权，无需重复授权。']
     assert len(grants(await host.access.access_snapshot('bot-a', 'ninja3'))) == 1
     assert '账号查询 group=group-a member=MEMBERA result=sent' in caplog.text and SECRET not in caplog.text and 'fake-b' not in caplog.text
 

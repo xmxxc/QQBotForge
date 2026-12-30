@@ -235,9 +235,7 @@ async def test_delegated_query_authorization_uses_existing_sources(configured):
     assert await click(h, ok, user=FIRST) == ['已失效']
     snapshot = await h.access.access_snapshot(BOT, 'ninja3')
     assert [(g['member'], g.get('granted_by')) for g in snapshot['grants']] == [(MEMBER, FIRST)]
-    await h.say('授权', user=SECOND, mentions=[MEMBER])
-    assert '已有查询授权' in str(await click(h, button(h, '确认'), user=SECOND))
-    assert (await h.access.access_snapshot(BOT, 'ninja3'))['grants'] == snapshot['grants']
+    await assert_existing_grant(h, SECOND, MEMBER)
     assert SECRET in str(await h.say('账号 账号A', user=MEMBER))
     await h.say('撤销', user=SECOND, mentions=[MEMBER])
     stale = button(h, '确认')
@@ -282,7 +280,14 @@ async def test_delegated_noops_survive_access_reload_in_owner_snapshot(configure
     assert decision['allowed']
 
     h.access.clock = lambda: 200
-    await confirm('授权', SECOND, '已有查询授权')
+    # The QQ entry point now answers duplicates without writing. A second
+    # caller reaching the transactional API must still be idempotent and audited.
+    async with h.access.member_access_write(
+        BOT, 'ninja3', 'grant', function='query', group=GROUP, member=MEMBER, actor=SECOND,
+        version=(decision['generation'], decision['version']),
+        actor_fact=await h.state.fact(BOT, GROUP, SECOND), target_fact=await h.state.fact(BOT, GROUP, MEMBER),
+    ) as commit:
+        assert await commit() == {'id': source['id'], 'existing': True}
     assert h.access.decision_current(BOT, decision)
     await h.modules.disable('access_control', _persist=False)
     await h.modules.enable('access_control', _skip_deps=True, _persist=False)
@@ -406,7 +411,8 @@ async def test_revoke_denied_member_leaves_deny_and_other_group(configured, deni
     if denial == 'framework':
         set_blacklist_map(BOT, 'user', {**blacklist, MEMBER: 'synthetic denial'})
     try:
-        assert '确认授权' not in str(await h.say('授权', user=FIRST, mentions=[MEMBER]))
+        reply = str(await h.say('授权', user=FIRST, mentions=[MEMBER]))
+        assert '确认授权' not in reply and '已有查密授权' not in reply
         assert '确认撤销查密' in str(await h.say('撤销', user=FIRST, mentions=[MEMBER]))
         assert '已撤销本群查密来源' in str(await click(h, button(h, '确认'), user=FIRST))
         after = await h.access.access_snapshot(BOT, 'ninja3')
@@ -466,43 +472,143 @@ async def test_final_checks_run_after_acl_write_lock(configured, monkeypatch, ch
     assert (await h.access.access_snapshot(BOT, 'ninja3'))['grants'] == []
 
 
-async def test_admin_revokes_automatic_source_without_confirming_membership(configured):
-    h = configured
+async def assert_existing_grant(h, actor, member, *, automatic=False):
+    before = await h.access.access_snapshot(BOT, 'ninja3')
+    cards = len(h.sender.keyboards)
+    for name in ('授权', '授权查密'):
+        (reply,) = await h.say(name, user=actor, mentions=[member])
+        assert '已有查密授权' in reply and '确认授权' not in reply
+        assert ('入群' in reply) == automatic
+        assert len(h.sender.keyboards) == cards
+    assert await h.access.access_snapshot(BOT, 'ninja3') == before
+
+
+async def join_newcomer(h, *, automatic=False):
     await role(h)
     await toggle(h, 'member_query', True)
-    assert (await h.ninja_api('POST', 'groups', {'group': GROUP, 'auto_grant': True}))[0] == 200
+    if automatic:
+        assert (await h.ninja_api('POST', 'groups', {'group': GROUP, 'auto_grant': True}))[0] == 200
     newcomer = 'NEWCOMER'
     h.lifecycle('GROUP_MEMBER_ADD', sequence=2, timestamp=1000, member=newcomer)
     await lifecycle_done(h, 2)
     proof = await h.state.fact(BOT, GROUP, newcomer)
-    assert not proof['usable'] and proof['join']
+    assert not proof['usable'] and h.state.join_current(proof)
+    return newcomer
+
+
+async def test_admin_revokes_then_restores_a_newcomer_without_confirming_membership(configured):
+    h = configured
+    newcomer = await join_newcomer(h, automatic=True)
     assert SECRET in str(await h.say('账号 账号A', user=newcomer))
-    assert '仅可操作' in str(await h.say('授权', user=FIRST, mentions=[newcomer]))
+    await assert_existing_grant(h, FIRST, newcomer, automatic=True)
     assert '确认撤销查密' in str(await h.say('撤销', user=FIRST, mentions=[newcomer]))
     assert '已撤销本群查密来源' in str(await click(h, button(h, '确认'), user=FIRST))
     assert SECRET not in str(await h.say('账号 账号A', user=newcomer))
     snapshot = await h.access.access_snapshot(BOT, 'ninja3')
     (source,) = snapshot['revocations']
     assert (source['basis'], source['revoked_by']) == ('native_join', FIRST)
+    assert '确认授权查密' in str(await h.say('授权查密', user=FIRST, mentions=[newcomer]))
+    ok = button(h, '确认')
+    assert '已授权查密' in str(await click(h, ok, user=FIRST))
+    assert await click(h, ok, user=FIRST) == ['已失效']
+    restored = await h.access.access_snapshot(BOT, 'ninja3')
+    (grant,) = restored['grants']
+    assert grant['id'] != source['id'] and grant['granted_by'] == FIRST
+    assert grant['cycle'] == source['cycle'] and restored['revocations'] == snapshot['revocations']
+    await assert_existing_grant(h, FIRST, newcomer)
+    assert SECRET in str(await h.say('账号 账号A', user=newcomer))
     assert not (await h.state.fact(BOT, GROUP, newcomer))['usable']
 
 
-async def test_explicit_grant_does_not_reuse_native_join_source(configured):
+async def test_verified_newcomer_keeps_one_effective_automatic_source(configured):
+    h = configured
+    newcomer = await join_newcomer(h, automatic=True)
+    await h.state.confirm_member(BOT, GROUP, newcomer, evidence='synthetic owner verification')
+    await assert_existing_grant(h, FIRST, newcomer, automatic=True)
+    assert SECRET in str(await h.say('账号 账号A', user=newcomer))
+
+
+@pytest.mark.parametrize('limited', ['one_account', 'expires', 'expired', 'no_invoke'])
+async def test_partial_or_expiring_grants_do_not_hide_a_full_grant_offer(configured, limited):
     h = configured
     await role(h)
     await toggle(h, 'member_query', True)
-    assert (await h.ninja_api('POST', 'groups', {'group': GROUP, 'auto_grant': True}))[0] == 200
-    newcomer = 'NEWCOMER'
-    h.lifecycle('GROUP_MEMBER_ADD', sequence=2, timestamp=1000, member=newcomer)
-    await lifecycle_done(h, 2)
-    await h.state.confirm_member(BOT, GROUP, newcomer, evidence='synthetic owner verification')
+    h.access.clock = lambda: 100
+    scope = {'mode': 'continuous', 'resource_scope': {'kind': 'all'}}
+    if limited == 'one_account':
+        scope['resource_scope'] = {'kind': 'resources', 'ids': [h.primary['id']]}
+    elif limited == 'no_invoke':
+        scope['invoke'] = False
+    else:
+        scope['expires_at'] = 101 if limited == 'expires' else 99
+    await h.access.manage_access(BOT, 'ninja3', 'grant', function='query', group=GROUP, member=MEMBER, **scope)
+    before = await h.access.access_snapshot(BOT, 'ninja3')
+    assert '确认授权查密' in str(await h.say('授权', user=FIRST, mentions=[MEMBER]))
+    assert await h.access.access_snapshot(BOT, 'ninja3') == before
+    assert '已授权查密' in str(await click(h, button(h, '确认'), user=FIRST))
+    assert len((await h.access.access_snapshot(BOT, 'ninja3'))['grants']) == 2
+    await assert_existing_grant(h, FIRST, MEMBER)
+
+
+async def test_pending_join_cannot_override_a_group_policy(configured):
+    h = configured
+    newcomer = await join_newcomer(h, automatic=True)
+    await h.access.manage_access(BOT, 'ninja3', 'policy', function='query', policy={'kind': 'group', 'groups': [GROUP]})
+    before = await h.access.access_snapshot(BOT, 'ninja3')
+    assert before['grants'] and not (await h.access.evaluate(BOT, 'ninja3', 'query', GROUP, newcomer, action='invoke'))['allowed']
+    cards = len(h.sender.keyboards)
+    (reply,) = await h.say('授权', user=FIRST, mentions=[newcomer])
+    assert '已有查密授权' not in reply and '确认授权查密' not in reply
+    assert len(h.sender.keyboards) == cards
+    assert await h.access.access_snapshot(BOT, 'ninja3') == before
+
+
+async def test_manual_newcomer_grant_requires_fresh_confirmation_each_cycle(configured):
+    h = configured
+    newcomer = await join_newcomer(h)
+    assert not (await h.access.access_snapshot(BOT, 'ninja3'))['grants']
+    assert '确认授权查密' in str(await h.say('授权', user=FIRST, mentions=[newcomer]))
+    stale = button(h, '确认')
+    h.lifecycle('GROUP_MEMBER_REMOVE', sequence=3, timestamp=1001, member=newcomer)
+    await lifecycle_done(h, 3)
+    assert '已退群' in str(await h.say('授权', user=FIRST, mentions=[newcomer]))
+    h.lifecycle('GROUP_MEMBER_ADD', sequence=4, timestamp=1002, member=newcomer)
+    await lifecycle_done(h, 4)
+    assert '已授权查密' not in str(await click(h, stale, user=FIRST))
+    assert not (await h.access.access_snapshot(BOT, 'ninja3'))['grants']
+    assert SECRET not in str(await h.say('账号 账号A', user=newcomer))
     assert '确认授权查密' in str(await h.say('授权', user=FIRST, mentions=[newcomer]))
     assert '已授权查密' in str(await click(h, button(h, '确认'), user=FIRST))
-    grants = (await h.access.access_snapshot(BOT, 'ninja3'))['grants']
-    auto, explicit = grants
-    assert auto['basis'] == 'native_join'
-    assert explicit.get('basis') != 'native_join' and explicit['granted_by'] == FIRST
-    assert auto['cycle'] == explicit['cycle']
+    assert SECRET in str(await h.say('账号 账号A', user=newcomer))
+    h.lifecycle('GROUP_MEMBER_REMOVE', sequence=5, timestamp=1003, member=newcomer)
+    await lifecycle_done(h, 5)
+    assert not (await h.access.access_snapshot(BOT, 'ninja3'))['grants']
+    assert SECRET not in str(await h.say('账号 账号A', user=newcomer))
+
+
+async def test_stale_join_basis_neither_grants_nor_reports_existing(configured):
+    h = configured
+    newcomer = await join_newcomer(h, automatic=True)
+    before = await h.access.access_snapshot(BOT, 'ninja3')
+    # Isolate loss of the native basis without disturbing the administrator's role.
+    h.state.join_epochs[BOT] = h.state.join_epochs.get(BOT, 0) + 1
+    assert not (await h.state.fact(BOT, GROUP, newcomer))['join']
+    cards = len(h.sender.keyboards)
+    (reply,) = await h.say('授权', user=FIRST, mentions=[newcomer])
+    assert '请主人先确认在群' in reply and '已有查密授权' not in reply
+    assert len(h.sender.keyboards) == cards
+    assert await h.access.access_snapshot(BOT, 'ninja3') == before
+    assert SECRET not in str(await h.say('账号 账号A', user=newcomer))
+
+
+async def test_expired_join_between_offer_and_click_blocks_grant(configured):
+    h = configured
+    newcomer = await join_newcomer(h)
+    assert '确认授权查密' in str(await h.say('授权查密', user=FIRST, mentions=[newcomer]))
+    ok = button(h, '确认')
+    h.state.join_epochs[BOT] = h.state.join_epochs.get(BOT, 0) + 1
+    assert '已授权查密' not in str(await click(h, ok, user=FIRST))
+    assert not (await h.access.access_snapshot(BOT, 'ninja3'))['grants']
 
 
 async def test_account_scope_plans_and_independent_emergency(configured):

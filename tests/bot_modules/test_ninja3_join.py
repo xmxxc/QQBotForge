@@ -206,6 +206,33 @@ async def test_trusted_join_grants_this_cycle_leave_revokes_and_rejoin_is_a_new_
     assert not await autos(host) and await host.say('账号列表', user='MEMBERJ') == REFUSED
 
 
+@pytest.mark.parametrize('private', [False, True])
+async def test_owner_does_not_replace_active_join_grant_or_verify_newcomer(menu, private):
+    host, frames = menu, Frames(menu)
+    await host.setup()
+    await auto(host)
+    await settle(host, frames.feed('GROUP_MEMBER_ADD', 'MEMBERJ'))
+    initial = await host.access.access_snapshot('bot-a', 'ninja3')
+    proof = await host.state.fact('bot-a', 'group-a', 'MEMBERJ')
+    if private:
+        await private_group(host)
+        await press(host, '授权管理', group='')
+        await press(host, '成员列表', group='')
+        reply = await press(host, '授权', group='')
+    else:
+        reply = await host.say('授权', user='owner-a', mentions=['MEMBERJ'])
+    assert '已有查密授权（入群自动授权）' in str(reply)
+    current = await host.state.fact('bot-a', 'group-a', 'MEMBERJ')
+    assert not current['usable'] and current['member'] == proof['member'] and current['join'] == proof['join']
+    assert await host.access.access_snapshot('bot-a', 'ninja3') == initial
+    assert await host.say('账号 账号A', user='MEMBERJ') == CREDENTIALS
+    await host.access.manage_access('bot-a', 'ninja3', 'deny', function='query', group='group-a', member='MEMBERJ')
+    assert '当前不能查询' in str(await host.say('授权', user='owner-a', mentions=['MEMBERJ']))
+    assert (await host.access.access_snapshot('bot-a', 'ninja3'))['grants'] == initial['grants']
+    assert not (await host.state.fact('bot-a', 'group-a', 'MEMBERJ'))['usable']
+    assert await host.say('账号 账号A', user='MEMBERJ') == DENIED
+
+
 async def test_auto_grant_stays_in_its_bot_group_and_consumer_and_never_lifts_denial(ninja):
     from core.plugin._blacklist import get_blacklist_map, set_blacklist_map
 
@@ -516,8 +543,13 @@ async def test_reloads_restart_and_new_session_require_owner_confirmation(ninja,
         assert_listed(host, await host.say('账号列表', user='MEMBERJ'))
     else:
         assert await host.say('账号列表', user='MEMBERJ') == REFUSED
-    # An explicit owner's grant still remains a separate source.
-    assert await host.say('授权', user='owner-a', mentions=['MEMBERJ']) == ['已授权 显示名（…BERJ）在 未知群（…up-a） 查询忍3开放账号，长期有效']
+    # A restored source already covers the request. An inactive one does not.
+    reply = await host.say('授权', user='owner-a', mentions=['MEMBERJ'])
+    if verification == 'owner':
+        assert '已有查密授权（入群自动授权）' in str(reply)
+    else:
+        assert reply == ['已授权 显示名（…BERJ）在 未知群（…up-a） 查询忍3开放账号，长期有效']
+    assert len((await host.access.access_snapshot('bot-a', 'ninja3'))['grants']) == (1 if verification == 'owner' else 2)
     assert_listed(host, await host.say('账号列表', user='MEMBERJ'))
     await host.state.confirm_member('bot-a', 'group-a', 'MEMBERJ', evidence='owner confirmed after baseline')
     assert (await host.access.evaluate('bot-a', 'ninja3', 'query', 'group-a', 'MEMBERJ', action='invoke'))['join_recovered']
