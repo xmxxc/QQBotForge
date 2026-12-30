@@ -683,7 +683,7 @@ class GroupAdmins:
                     queryable = await self.plugin.queryable_accounts(bot, group, member)
             service.log.info(f'[{bot}] {label} group={group} actor={actor} member={member} result={result.get("id") or result.get("revoked") or "unchanged"}')
             if granting:
-            status = '已有查密授权' if result.get('existing') else '已授权查密'
+                status = '已有查密授权' if result.get('existing') else '已授权查密'
             else:
                 status = '已撤销本群查密来源' if result['revoked'] else '没有可撤销的本群查密来源'
                 if remaining['allowed']:
