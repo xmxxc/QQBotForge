@@ -380,13 +380,14 @@ class OwnerCommands:
         # Merely asking again must not turn a pending join into a verified member.
         decision = await acl.evaluate(bot, service.CONSUMER, service.FUNCTION, group, member, action='invoke')
         stamp = t.get('grant_stamp')
-        if stamp and stamp[2:] != (decision['generation'], decision['version']):
-            raise TargetStateChangedError
         if grant := existing_query_grant(decision):
             await plugin.reply(
                 event, f'{who}在 {where} {existing_query_message(grant)}',
                 gate=lambda: owner_current() and acl.decision_current(bot, decision),
             )
+            return
+        if stamp and stamp[2:] != (decision['generation'], decision['version']):
+            await plugin.reply(event, '名单状态已变化，请重新选择成员。')
             return
         if not owner_current() or decision['reason'] in {'state_changed', 'group_facts_processing', 'group_facts_recovery_required', 'group_facts_unavailable'}:
             raise service.BusinessError('群状态已变化，请稍后重试')

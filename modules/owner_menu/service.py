@@ -234,9 +234,10 @@ class OwnerMenu:
             await self.listing(event, group, session['stamp'][0], 0)
             return
         if action[0] == 'member' and action[1] == '授权':
-            if not session.get('stamp') or tuple(session['stamp'][1:]) != await self.stamp(event.appid, group):
+            if not session.get('stamp') or tuple(session['stamp'][1:3]) != (await self.stamp(event.appid, group))[:2]:
                 await self.unavailable(event, '名单状态已变化，请重新选择成员')
                 return
+            # A repeated click may report an active grant, but never recreate a revoked one.
             action = (*action, tuple(session['stamp'][1:]))
         pending = set(self.confirmations.pending)
         from plugins.ninja3.owner_commands import TargetStateChangedError

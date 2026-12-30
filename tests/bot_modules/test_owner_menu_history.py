@@ -131,9 +131,17 @@ async def test_history_grant_reloads_current_acl_and_serializes_repeats(menu):
     h.texts()
     original = (await h.access.access_snapshot('bot-a', 'ninja3'))['grants']
     assert len(original) == 1
+    await h.click(data, user='owner-a')
+    assert '已有查密授权' in str(h.texts())
+    assert (await h.access.access_snapshot('bot-a', 'ninja3'))['grants'] == original
     await h.access.manage_access('bot-a', 'ninja3', 'revoke', function='query', group='group-a', member='member-0')
     await h.click(data, user='owner-a')
-    h.texts()
+    assert '名单状态已变化' in str(h.texts())
+    assert not (await h.access.access_snapshot('bot-a', 'ninja3'))['grants']
+    await private_group(h)
+    await press(h, '授权管理', group='')
+    await press(h, '成员列表', group='')
+    assert '已授权' in str(await press(h, '授权', group=''))
     current = (await h.access.access_snapshot('bot-a', 'ninja3'))['grants']
     assert len(current) == 1 and current[0]['id'] != original[0]['id']
 
